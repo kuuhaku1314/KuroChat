@@ -1,0 +1,149 @@
+import type { ChatRequest, Model, ReasoningEffort } from "@kuroneko/protocol";
+import { defaultVoice } from "@kuroneko/protocol/voice";
+import type { Voice } from "@kuroneko/protocol/voice";
+import type { Citation } from "@kuroneko/protocol/citations";
+import { readWebImages, type WebImage, type WebImageEditRecipe } from "@kuroneko/protocol/web-images";
+import { maxArtifactReferences, type Artifact } from "@kuroneko/protocol/artifacts";
+import { customInstructionsContextUnits, maxTextPartLength, messageContextUnits, textContextLimit } from "@kuroneko/protocol/context-budget";
+import { maxDocumentsPerDevice } from "@kuroneko/protocol/documents";
+import { imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
+import type { ChatImage } from "./images";
+import type { ChatDocument } from "./documents";
+
+export type Status = "completed" | "streaming" | "interrupted" | "stopped" | "failed";
+export const voiceAutoplayModes = ["voice", "off"] as const;
+export type Conversation = {
+  id: string;
+  title: string;
+  modelKey: string;
+  createdAt: number;
+  updatedAt: number;
+  customInstructions: string;
+  reasoningEffort?: ReasoningEffort;
+};
+export type Message = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  status: Status;
+  error: string | null;
+  createdAt: number;
+  image?: ChatImage;
+  imageGeneration?: boolean;
+  // Null identifies a non-web image operation. Older replies have no record of the source.
+  webImageEdit?: WebImageEditRecipe | null;
+  document?: ChatDocument;
+  citations?: Citation[];
+  webImages?: WebImage[];
+  artifacts?: Artifact[];
+  searchSuggestionsHtml?: string;
+  reasoningEffort?: ReasoningEffort;
+  resumeRequestId?: string;
+};
+export type Preferences = {
+  theme: "system" | "light" | "dark";
+  font: "normal" | "large" | "extra";
+  defaultModelKey: string;
+  searchMode: ChatRequest["searchMode"];
+  reasoningEffort?: ChatRequest["reasoningEffort"];
+  voice: Voice;
+  voiceAutoplay: typeof voiceAutoplayModes[number];
+  customInstructions: string;
+};
+export const defaultPreferences: Preferences = {
+  theme: "system", font: "normal", defaultModelKey: "", searchMode: "auto",
+  voice: defaultVoice, voiceAutoplay: "off", customInstructions: "",
+};
+
+export const initialTitle = (text: string) => Array.from(text.trim().replace(/\s+/g, " ")).slice(0, 28).join("");
+export const liveSearchHistoryNotice = "Gemini 联网回复和来源仅在本次打开的对话中显示。";
+
+export function createId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+const encoder = new TextEncoder();
+
+type ContextAttachment = ({ image: ChatImage } | { document: ChatDocument }) & { index: number; messageId?: string };
+
+export class ContextLimitError extends Error {
+  constructor(message = "加上这条消息会超出上下文上限。请缩短消息或新建对话。") {
+    super(message);
+  }
+}
+
+export function recentArtifactReferences(previous: Message[], modelKey: string, now = Date.now()) {
+  // Gemini's file reader can explain an expired reference when the user asks about it.
+  const includeExpired = modelKey.startsWith("gemini-");
+  const ids = previous.flatMap(({ role, status, artifacts }) => role === "assistant" && status === "completed"
+    ? artifacts?.filter(({ expiresAt }) => includeExpired || expiresAt > now).map(({ id }) => id) ?? [] : []);
+  return [...new Set(ids)].slice(-maxArtifactReferences);
+}
+
+export function buildContext(
+  previous: Message[], prompt: string, model: Model,
+  { image, document, customInstructions, continueIncomplete, retryImage }: {
+    image?: ChatImage; document?: ChatDocument; customInstructions?: string; continueIncomplete?: boolean; retryImage?: boolean;
+  } = {},
+) {
+  let inputUnits = customInstructionsContextUnits(customInstructions);
+  let attachmentUnits = 0;
+  let imageCount = 0;
+  let fileCount = 0;
+  let omittedImages = false;
+  let omittedDocuments = false;
+  let webImageReferences: WebImage[] | undefined;
+  const canReadWebImages = model.vision && model.webImageReading === true && !retryImage;
+  const messages: ChatRequest["messages"] = [];
+  const attachments: ContextAttachment[] = [];
+  function append(role: Message["role"], value: string, effort?: ReasoningEffort) {
+    const text = value.trim();
+    if (text.length > maxTextPartLength) throw new ContextLimitError();
+    inputUnits += encoder.encode(text).byteLength + messageContextUnits;
+    // The total can only grow as more messages are appended.
+    if (inputUnits > model.maxInputBytes) throw new ContextLimitError();
+    messages.push({ role, parts: [{ type: "text", text }],
+      ...(effort && effort !== "default" ? { reasoningEffort: effort } : {}),
+    });
+  }
+  function attach(item: Pick<Message, "image" | "document">, messageId?: string) {
+    const index = messages.length;
+    if (item.image) {
+      if (!model.vision) { omittedImages = true; return; }
+      if (++imageCount > maxContextImages) throw new ContextLimitError("对话最多可引用三张图片，请新建对话继续添加。");
+      attachments.push({ image: item.image, index, messageId });
+      attachmentUnits += imageContextUnits;
+    } else if (item.document) {
+      if (!model.files) { omittedDocuments = true; return; }
+      if (++fileCount > maxDocumentsPerDevice) throw new ContextLimitError("此对话的文件数量已达上限，请新建对话。");
+      attachments.push({ document: item.document, index, messageId });
+      attachmentUnits += item.document.inputTokens ?? 0;
+    }
+  }
+  for (let index = 0; index + 1 < previous.length; index += 2) {
+    const user = previous[index];
+    const assistant = previous[index + 1];
+    if (user.role !== "user" || assistant.role !== "assistant") continue;
+    const continuing = continueIncomplete && index + 2 === previous.length && !assistant.resumeRequestId;
+    if (assistant.searchSuggestionsHtml || (assistant.status !== "completed" && !continuing)) continue;
+    const images = assistant.webImages?.length ? readWebImages(assistant.webImages) : undefined;
+    const reply = assistant.text.trim() || (assistant.image && assistant.imageGeneration ? "已生成图片。" :
+      assistant.artifacts?.length ? "已生成文件。" : images?.length ? `已找到 ${images.length} 张网页图片。` : "");
+    if (!reply) continue;
+    attach(user, user.id);
+    append("user", user.text, user.reasoningEffort);
+    append("assistant", reply);
+    if (canReadWebImages && assistant.status === "completed" && images?.length) webImageReferences = images;
+  }
+  attach({ image, document });
+  append("user", prompt);
+  if (inputUnits > textContextLimit(model.maxInputBytes, attachmentUnits)) {
+    throw new ContextLimitError("附件和聊天上下文合计超出上限，请拆小文件或新建对话。");
+  }
+  return { messages, inputUnits, attachments, omittedImages, omittedDocuments, webImageReferences };
+}

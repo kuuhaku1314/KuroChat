@@ -1,0 +1,298 @@
+import { Capacitor, registerPlugin } from "@capacitor/core";
+import { reasoningEffort } from "@kuroneko/protocol";
+import type { ReasoningEffort } from "@kuroneko/protocol";
+import { decodeWebReferences, encodeWebReferences } from "./web-references";
+import { readArtifacts } from "@kuroneko/protocol/artifacts";
+import { readWebImageEdit } from "@kuroneko/protocol/web-images";
+import { maxCustomInstructionsLength } from "@kuroneko/protocol/context-budget";
+import type { Conversation, Message, Preferences } from "./chat-model";
+import { defaultPreferences } from "./chat-model";
+import { documentFiles, readDocument } from "./documents";
+import type { ChatDocument } from "./documents";
+import { imageFiles, readImageMetadata } from "./images";
+
+type Value = string | number | null;
+type Statement = { sql: string; params?: Value[] };
+type BackupCounts = { conversations: number; messages: number };
+type Cancelled = { cancelled: true };
+export type BackupExport = BackupCounts | Cancelled;
+export type BackupImport = (BackupCounts & { skipped: number; instructionsRestored: boolean }) | Cancelled;
+type NativeStorage = {
+  query(input: Statement): Promise<{ rows: unknown[] }>;
+  transaction(input: { statements: Statement[] }): Promise<void>;
+  getToken(): Promise<{ token: string | null }>;
+  setToken(input: { token: string }): Promise<void>;
+  clearToken(): Promise<void>;
+  copy(input: { text: string }): Promise<void>;
+  exportBackup(): Promise<BackupExport>;
+  importBackup(): Promise<BackupImport>;
+  saveImage(input: { id: string; name: string; mimeType: string; original: boolean }): Promise<{ cancelled: boolean }>;
+  saveArtifact(input: { id: string; name: string; mimeType: string }): Promise<{ cancelled: boolean }>;
+};
+
+const native = Capacitor.isNativePlatform();
+const Native = registerPlugin<NativeStorage>("KuronekoStorage");
+const browserKey = "kuroneko-chat-local-v1";
+const tokenKey = "kuroneko-chat-preview-token";
+type Snapshot = { conversations: Conversation[]; messages: Record<string, Message[]>; preferences: Preferences };
+
+function readBrowser(): Snapshot {
+  const raw = localStorage.getItem(browserKey);
+  return raw ? JSON.parse(raw) : { conversations: [], messages: {}, preferences: defaultPreferences };
+}
+
+function writeBrowser(update: (data: Snapshot) => void) {
+  const data = readBrowser();
+  update(data);
+  localStorage.setItem(browserKey, JSON.stringify(data));
+}
+
+function readCustomInstructions(value: unknown): string {
+  return typeof value === "string" ? value.trim().slice(0, maxCustomInstructionsLength) : "";
+}
+
+async function query<T>(sql: string, params: Value[] = []) {
+  const { rows } = await Native.query({ sql, params });
+  return rows as T[];
+}
+
+const transaction = (...statements: Statement[]) => Native.transaction({ statements });
+
+function storedArtifacts(json: string | null) {
+  if (!json) return;
+  try { return readArtifacts(JSON.parse(json)); }
+  catch { return; }
+}
+
+async function attachments(conversationId?: string) {
+  if (!native) {
+    const { messages } = readBrowser();
+    const relevant = conversationId ? messages[conversationId] ?? [] : Object.values(messages).flat();
+    return {
+      images: relevant.flatMap(({ image }) => image ? [image.id] : []),
+      documents: relevant.flatMap(({ document }) => document ? [document] : []),
+    };
+  }
+  const rows = await query<{ imageJson: string | null; documentJson: string | null }>(
+    `SELECT image_json AS imageJson,document_json AS documentJson FROM messages
+     WHERE (image_json IS NOT NULL OR document_json IS NOT NULL)${conversationId ? " AND conversation_id=?" : ""}`,
+    conversationId ? [conversationId] : [],
+  );
+  const images: string[] = [];
+  const documents: ChatDocument[] = [];
+  for (const { imageJson, documentJson } of rows) {
+    const image = readImageMetadata(imageJson);
+    const document = readDocument(documentJson);
+    if (image) images.push(image.id);
+    if (document) documents.push(document);
+  }
+  return { images, documents };
+}
+
+export const storage = {
+  exportBackup: () => Native.exportBackup(),
+  importBackup: () => Native.importBackup(),
+  saveImage: (input: Parameters<NativeStorage["saveImage"]>[0]) => Native.saveImage(input),
+  saveArtifact: (input: Parameters<NativeStorage["saveArtifact"]>[0]) => Native.saveArtifact(input),
+  async open() {
+    if (native) {
+      const { customInstructions } = await storage.preferences();
+      await transaction(
+        { sql: "UPDATE messages SET status='interrupted' WHERE status='streaming'" },
+        { sql: "UPDATE conversations SET custom_instructions=? WHERE custom_instructions IS NULL", params: [customInstructions] },
+      );
+      const { images, documents } = await attachments();
+      await Promise.all([imageFiles.prune(new Set(images)), documentFiles.prune(new Set(documents.map(({ id }) => id)))]);
+    } else {
+      writeBrowser((data) => {
+        const customInstructions = readCustomInstructions(data.preferences?.customInstructions);
+        for (const conversation of data.conversations) conversation.customInstructions ??= customInstructions;
+        for (const messages of Object.values(data.messages)) {
+          for (const message of messages) if (message.status === "streaming") message.status = "interrupted";
+        }
+      });
+    }
+  },
+  async conversations() {
+    const list = native ? (await query<Conversation & { effort: string | null }>(`
+      SELECT id,title,model_key AS modelKey,created_at AS createdAt,updated_at AS updatedAt,
+             custom_instructions AS customInstructions,reasoning_effort AS effort
+      FROM conversations ORDER BY updated_at DESC
+    `)).map(({ effort, ...conversation }) => ({ ...conversation, reasoningEffort: reasoningEffort.safeParse(effort).data }))
+      : readBrowser().conversations;
+    return [...list].sort((left, right) => right.updatedAt - left.updatedAt);
+  },
+  async messages(conversationId: string) {
+    if (!native) return (readBrowser().messages[conversationId] ?? []).map(message =>
+      message.webImageEdit == null ? message : { ...message, webImageEdit: readWebImageEdit(message.webImageEdit) });
+    const rows = await query<Omit<Message, "imageGeneration" | "reasoningEffort"> & {
+      imageJson: string | null; citationsJson: string | null; documentJson: string | null; artifactsJson: string | null;
+      imageGeneration: number; effort: string | null;
+    }>(`
+      SELECT id,role,text,status,error,created_at AS createdAt,image_json AS imageJson,
+             citations_json AS citationsJson,document_json AS documentJson,image_generation AS imageGeneration,
+             reasoning_effort AS effort,resume_request_id AS resumeRequestId,artifacts_json AS artifactsJson
+      FROM messages WHERE conversation_id=? ORDER BY ordinal
+    `, [conversationId]);
+    return rows.map(({ imageJson, citationsJson, documentJson, artifactsJson, imageGeneration, effort, ...message }) => ({
+      ...message, image: readImageMetadata(imageJson), imageGeneration: imageGeneration === 1,
+      ...decodeWebReferences(citationsJson), document: readDocument(documentJson),
+      artifacts: storedArtifacts(artifactsJson),
+      reasoningEffort: reasoningEffort.safeParse(effort).data,
+    }));
+  },
+  async pendingReplies() {
+    if (native) return query<{ conversationId: string; id: string }>(`
+      SELECT conversation_id AS conversationId,id FROM messages WHERE resume_request_id IS NOT NULL ORDER BY ordinal DESC
+    `);
+    return Object.entries(readBrowser().messages).flatMap(([conversationId, messages]) =>
+      messages.filter(({ resumeRequestId }) => resumeRequestId).map(({ id }) => ({ conversationId, id })));
+  },
+  async preferences(): Promise<Preferences> {
+    let saved: Partial<Preferences>;
+    if (native) {
+      const [row] = await query<{ value: string }>("SELECT value FROM settings WHERE key='preferences'");
+      saved = row ? JSON.parse(row.value) : {};
+    } else {
+      saved = readBrowser().preferences;
+    }
+    const voiceAutoplay = saved?.voiceAutoplay;
+    return {
+      ...defaultPreferences, ...saved,
+      voiceAutoplay: voiceAutoplay === "voice" || voiceAutoplay === "off" ? voiceAutoplay : defaultPreferences.voiceAutoplay,
+      customInstructions: readCustomInstructions(saved?.customInstructions),
+    };
+  },
+  async savePreferences(preferences: Preferences) {
+    if (native) return transaction({
+      sql: "INSERT OR REPLACE INTO settings (key,value) VALUES ('preferences',?)", params: [JSON.stringify(preferences)],
+    });
+    writeBrowser((data) => { data.preferences = preferences; });
+  },
+  async begin(
+    conversation: Conversation, user: Message, reply: Message, regenerate: boolean,
+    updatedDocuments: ReadonlyMap<string, ChatDocument>,
+  ) {
+    if (native) {
+      const addMessage = (message: Message): Statement => ({
+        sql: "INSERT INTO messages (id,conversation_id,role,text,status,error,created_at,image_json,document_json,image_generation,reasoning_effort,resume_request_id,citations_json) "
+          + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params: [message.id, conversation.id, message.role, message.text, message.status, message.error, message.createdAt,
+          message.image ? JSON.stringify(message.image) : null, message.document ? JSON.stringify(message.document) : null,
+          message.imageGeneration ? 1 : 0, message.reasoningEffort ?? null, message.resumeRequestId ?? null,
+          encodeWebReferences(message.citations, message.webImages, message.webImageEdit)],
+      });
+      return transaction(
+        {
+          sql: "INSERT OR IGNORE INTO conversations "
+            + "(id,title,model_key,created_at,updated_at,reasoning_effort,custom_instructions) VALUES (?,?,?,?,?,?,?)",
+          params: [conversation.id, conversation.title, conversation.modelKey, conversation.createdAt, conversation.updatedAt,
+            conversation.reasoningEffort ?? null, conversation.customInstructions],
+        },
+        {
+          sql: "UPDATE conversations SET updated_at=? WHERE id=?",
+          params: [conversation.updatedAt, conversation.id],
+        },
+        ...(regenerate ? [{
+          sql: "UPDATE messages SET reasoning_effort=?, document_json=? WHERE id=? AND conversation_id=?",
+          params: [user.reasoningEffort ?? null, user.document ? JSON.stringify(user.document) : null, user.id, conversation.id],
+        }, {
+          sql: "UPDATE messages SET text=?,status=?,error=?,citations_json=?,artifacts_json=NULL,resume_request_id=? WHERE id=? AND conversation_id=?",
+          params: [reply.text, reply.status, reply.error, encodeWebReferences(reply.citations, reply.webImages, reply.webImageEdit),
+            reply.resumeRequestId ?? null, reply.id, conversation.id],
+        }] : [addMessage(user), addMessage(reply)]),
+        ...Array.from(updatedDocuments, ([id, document]) => ({
+          sql: "UPDATE messages SET document_json=? WHERE id=? AND conversation_id=?",
+          params: [JSON.stringify(document), id, conversation.id],
+        })),
+      );
+    }
+    writeBrowser((data) => {
+      const index = data.conversations.findIndex(({ id }) => id === conversation.id);
+      if (index === -1) data.conversations.push(conversation);
+      else data.conversations[index].updatedAt = conversation.updatedAt;
+      const messages = data.messages[conversation.id] ??= [];
+      for (const message of messages) {
+        const updated = updatedDocuments.get(message.id);
+        if (updated) message.document = updated;
+      }
+      if (regenerate) {
+        const prior = messages.findIndex(({ id }) => id === user.id);
+        if (prior >= 0 && messages[prior + 1]?.id === reply.id) messages.splice(prior, 2, user, reply);
+      } else messages.push(user, reply);
+    });
+  },
+  async checkpoint(reply: Message) {
+    if (native) return transaction({
+      sql: "UPDATE messages SET text=?,status=?,error=?,citations_json=?,image_json=?,image_generation=?,resume_request_id=?,artifacts_json=? WHERE id=?",
+      params: [reply.text, reply.status, reply.error, encodeWebReferences(reply.citations, reply.webImages, reply.webImageEdit),
+        reply.image ? JSON.stringify(reply.image) : null, reply.imageGeneration ? 1 : 0, reply.resumeRequestId ?? null,
+        reply.artifacts?.length ? JSON.stringify(reply.artifacts) : null, reply.id],
+    });
+    writeBrowser((data) => {
+      for (const messages of Object.values(data.messages)) {
+        const index = messages.findIndex(({ id }) => id === reply.id);
+        if (index !== -1) { messages[index] = reply; break; }
+      }
+    });
+  },
+  async rename(id: string, title: string, expectedTitle?: string) {
+    if (native) {
+      const sql = "UPDATE conversations SET title=? WHERE id=?";
+      await transaction(expectedTitle === undefined
+        ? { sql, params: [title, id] }
+        : { sql: sql + " AND title=?", params: [title, id, expectedTitle] });
+      if (expectedTitle === undefined) return true;
+      const [item] = await query<{ title: string }>("SELECT title FROM conversations WHERE id=?", [id]);
+      return item?.title === title;
+    }
+    let saved = false;
+    writeBrowser((data) => {
+      const conversation = data.conversations.find((item) => item.id === id);
+      if (conversation && (expectedTitle === undefined || conversation.title === expectedTitle)) {
+        conversation.title = title;
+        saved = true;
+      }
+    });
+    return saved;
+  },
+  async setReasoning(id: string, effort: ReasoningEffort) {
+    if (native) return transaction({ sql: "UPDATE conversations SET reasoning_effort=? WHERE id=?", params: [effort, id] });
+    writeBrowser((data) => {
+      const conversation = data.conversations.find((item) => item.id === id);
+      if (conversation) conversation.reasoningEffort = effort;
+    });
+  },
+  async remove(id: string) {
+    const { images, documents } = await attachments(id);
+    if (native) await transaction({ sql: "DELETE FROM conversations WHERE id=?", params: [id] });
+    else writeBrowser((data) => {
+      data.conversations = data.conversations.filter((item) => item.id !== id);
+      delete data.messages[id];
+    });
+    await Promise.all([...images.map(imageFiles.remove), ...documents.map(documentFiles.remove)]);
+    return documents;
+  },
+  async clear() {
+    const { images, documents } = await attachments();
+    if (native) await transaction({ sql: "DELETE FROM conversations" });
+    else writeBrowser((data) => { data.conversations = []; data.messages = {}; });
+    await Promise.all([...images.map(imageFiles.remove), ...documents.map(documentFiles.remove)]);
+    return documents;
+  },
+  async token() {
+    return native ? (await Native.getToken()).token : sessionStorage.getItem(tokenKey);
+  },
+  async pair(token: string) {
+    if (native) return Native.setToken({ token });
+    sessionStorage.setItem(tokenKey, token);
+  },
+  async unpair() {
+    if (native) return Native.clearToken();
+    sessionStorage.removeItem(tokenKey);
+  },
+  async copy(text: string) {
+    if (native) return Native.copy({ text });
+    await navigator.clipboard.writeText(text);
+  },
+};

@@ -1,0 +1,25 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "kuroneko-chat-gateway-local",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "GLOBAL_DAILY_UNITS": "10000000",
+    "OPENAI_FILE_OUTPUT_ENABLED": "true",
+    "GEMINI_CODE_EXECUTION_ENABLED": "true"
+  },
+  "durable_objects": { "bindings": [{ "name": "REPLIES", "class_name": "ReplyJob" }] },
+  "migrations": [{ "tag": "reply-jobs-v1", "new_sqlite_classes": ["ReplyJob"] }],
+  "r2_buckets": [
+    { "binding": "ARTIFACTS", "bucket_name": "kurochat-artifacts-local" },
+    { "binding": "APP_RELEASES", "bucket_name": "kurochat-app-releases-local" }
+  ],
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "kuroneko-local",
+    "database_id": "1b4ab52b-7a59-4493-af77-9dd1461696f1",
+    "migrations_dir": "migrations"
+  }]
+}

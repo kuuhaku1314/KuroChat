@@ -1,0 +1,141 @@
+import type { ChatEvent, ChatRequest, Model, ReasoningEffort, Usage } from "@kuroneko/protocol";
+import { defaultTextContextUnits } from "@kuroneko/protocol/context-budget";
+import type { DocumentMime } from "@kuroneko/protocol/documents";
+import type { Artifact } from "@kuroneko/protocol/artifacts";
+import type { InlineImage } from "@kuroneko/protocol/images";
+
+// Provider completion events may repeat the full answer and all search or tool metadata.
+export const maxProviderEventChars = 1024 * 1024;
+
+export type ResolvedDocument = { providerId: string; mimeType: DocumentMime; inputTokens: number };
+export type OutputFile = { containerId: string; fileId: string; name: string };
+export type InlineArtifact = { name: string; bytes: Uint8Array };
+export type ProviderImageSource = InlineImage | { type: "webImage"; imageUrl: string };
+export type ProviderEvent = ChatEvent<"status" | "delta"> | (ChatEvent<"done"> & {
+  imagePrompt?: string; editImage?: boolean; webEditImageNumber?: number; outputFiles?: OutputFile[]; inlineArtifacts?: InlineArtifact[];
+});
+export type ProviderInput = {
+  request: ChatRequest;
+  messageId: string;
+  inputBytes: number;
+  documents?: ReadonlyMap<string, ResolvedDocument>;
+  webImageReadLimit?: number;
+  webImageEditing?: boolean;
+  reserveWebImageRead?(count: number): Promise<boolean>;
+  artifacts?: ReadonlyMap<string, Artifact>;
+  readArtifactTexts?(ids: string[], signal: AbortSignal): Promise<{ name: string; text: string }[]>;
+  stageArtifact?(id: string, signal: AbortSignal): Promise<string>;
+  openSandbox?(fileIds: string[]): Promise<string>;
+};
+export type ProviderFiles = {
+  upload(body: ReadableStream<Uint8Array>, mimeType: DocumentMime, size: number, signal: AbortSignal):
+    Promise<ResolvedDocument & { expiresAt: number }>;
+  remove(id: string, signal: AbortSignal): Promise<void>;
+};
+export type ChatProvider = {
+  model: Model;
+  supportedReasoningEfforts?: readonly ReasoningEffort[];
+  files?: ProviderFiles;
+  generateImage?(prompt: string, signal: AbortSignal, source?: ProviderImageSource): Promise<Uint8Array<ArrayBuffer>>;
+  title?: {
+    maxOutputTokens: number;
+    generate(input: string, signal: AbortSignal): Promise<{ title?: string; usage?: Usage }>;
+  };
+  outputBudget?(effort: ReasoningEffort): number;
+  additionalReservation?(request: ChatRequest, initialUnits: number, webImageReadLimit?: number): number;
+  generate(input: ProviderInput, signal: AbortSignal): AsyncIterable<ProviderEvent>;
+};
+
+export function combineUsage(total: Usage, next: Usage | undefined): Usage | undefined {
+  if (!next) return;
+  const usage = { inputTokens: total.inputTokens + next.inputTokens, outputTokens: total.outputTokens + next.outputTokens };
+  if (!Number.isSafeInteger(usage.inputTokens + usage.outputTokens)) return;
+  return {
+    ...usage,
+    ...(total.cachedInputTokens !== undefined || next.cachedInputTokens !== undefined
+      ? { cachedInputTokens: (total.cachedInputTokens ?? 0) + (next.cachedInputTokens ?? 0) } : {}),
+    ...(total.cacheWriteInputTokens !== undefined || next.cacheWriteInputTokens !== undefined
+      ? { cacheWriteInputTokens: (total.cacheWriteInputTokens ?? 0) + (next.cacheWriteInputTokens ?? 0) } : {}),
+  };
+}
+
+export function continuationReservation(rounds: number, initialUnits: number, outputBudget: number) {
+  const replayedOutput = rounds * (rounds + 1) / 2 * (outputBudget + 512);
+  return (rounds + 1) * 2_048 + rounds * initialUnits + replayedOutput;
+}
+
+export class ProviderError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly usage?: Usage;
+  constructor(code: string, message: string, retryable = false, usage?: Usage) {
+    super(message);
+    this.code = code;
+    this.retryable = retryable;
+    this.usage = usage;
+  }
+}
+
+const encoder = new TextEncoder();
+const mockReply = [
+  "你好！🐈‍⬛ 这是",
+  " KuroChat 的本地模拟回复。\n\n",
+  "这条消息可用来检查以下功能。\n\n",
+  "- **中文与 Markdown**\n",
+  "- 流式显示、停止和复制\n\n",
+  "```js\n",
+  "console.log('你好，Kuroneko');\n",
+  "```",
+];
+
+function delay(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+export const mockProvider: ChatProvider = {
+  model: {
+    key: "mock",
+    label: "本地模拟",
+    searchModes: ["off"],
+    reasoningEfforts: ["default"],
+    vision: true,
+    files: false,
+    maxInputBytes: defaultTextContextUnits,
+    maxOutputTokens: 512,
+  },
+  async *generate({ request, messageId, inputBytes }, signal) {
+    const hasImage = request.messages.some(({ parts }) => parts.some(({ type }) => type === "inlineImage"));
+    const reply = hasImage ? [
+      "收到图片及问题。🐈‍⬛ ",
+      "这是本地模拟回复，可以用来检查选图、发送与历史预览。",
+    ] : mockReply;
+    yield { event: "status", data: { phase: "thinking" } };
+    await delay(150, signal);
+    yield { event: "status", data: { phase: "generating" } };
+    for (const text of reply) {
+      await delay(110, signal);
+      yield { event: "delta", data: { itemId: messageId, partIndex: 0, text } };
+    }
+    yield {
+      event: "done",
+      data: {
+        finishReason: "stop",
+        usage: {
+          inputTokens: Math.ceil(inputBytes / 4) + request.messages.length * 4,
+          outputTokens: Math.ceil(encoder.encode(reply.join("")).length / 4),
+        },
+      },
+    };
+  },
+};

@@ -1,0 +1,34 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "kurochat-gateway",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "api.example.com", "custom_domain": true }],
+  "vars": {
+    "GLOBAL_DAILY_UNITS": "10000000",
+    "MOCK_ENABLED": "false",
+    "WEB_SEARCH_PROVIDER": "openai",
+    "OPENAI_ENABLED": "true",
+    "OPENAI_VISION": "true",
+    "OPENAI_IMAGE_ENABLED": "true",
+    "OPENAI_FILE_OUTPUT_ENABLED": "true",
+    "OPENAI_VOICE_ENABLED": "true",
+    "GEMINI_ENABLED": "false",
+    "GEMINI_CODE_EXECUTION_ENABLED": "false",
+    "RESUMABLE_CHAT": "true"
+  },
+  "durable_objects": { "bindings": [{ "name": "REPLIES", "class_name": "ReplyJob" }] },
+  "migrations": [{ "tag": "reply-jobs-v1", "new_sqlite_classes": ["ReplyJob"] }],
+  "r2_buckets": [
+    { "binding": "ARTIFACTS", "bucket_name": "example-kurochat-artifacts" },
+    { "binding": "APP_RELEASES", "bucket_name": "example-kurochat-android-releases" }
+  ],
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "example-kurochat",
+    "database_id": "11111111-1111-4111-8111-111111111111",
+    "migrations_dir": "migrations"
+  }]
+}

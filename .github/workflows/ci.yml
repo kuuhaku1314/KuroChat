@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"'
+      - run: npm run android:debug
+      - name: Check notices in the APK
+        shell: python
+        run: |
+          from zipfile import ZipFile
+          with ZipFile("apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk") as apk:
+              notices = apk.read("assets/public/THIRD_PARTY_NOTICES.txt").decode()
+              for text in ("lucide-react", "Cole Bemis", "katex", "Khan Academy"):
+                  assert text in notices, text
+              for file, text in (("KaTeX-Fonts", "SIL OPEN FONT LICENSE"), ("Android", "Apache Cordova"), ("KuroChat", "MIT License")):
+                  assert text in apk.read(f"assets/public/licenses/{file}.txt").decode(), file

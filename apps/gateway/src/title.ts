@@ -1,0 +1,58 @@
+import { titleRequestSchema, titleResponseSchema } from "@kuroneko/protocol";
+import type { Usage } from "@kuroneko/protocol";
+import { fail } from "./context.ts";
+import type { GatewayContext } from "./context.ts";
+import { modelGrant } from "./model-access.ts";
+import { lunaModel } from "./openai-models.ts";
+import { ProviderError } from "./provider.ts";
+import { availableProviders } from "./providers.ts";
+import { reserve, settle } from "./repository.ts";
+import { titleInstructions } from "./title-prompt.ts";
+
+export async function generateTitle(c: GatewayContext) {
+  const parsed = titleRequestSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return fail(c, 400, "INVALID_TITLE_REQUEST", "标题请求格式有误。");
+  const device = c.get("device");
+  const { conversationId, modelKey, ...exchange } = parsed.data;
+  const supported = availableProviders(c.env).filter(({ model }) => device.modelKeys.includes(modelGrant(model.key)));
+  const key = modelKey && modelGrant(modelKey) !== "openai" ? modelKey : lunaModel.key;
+  const provider = supported.find(({ model }) => model.key === key)
+    ?? (modelKey === undefined ? supported.find(({ title }) => title) : undefined);
+  if (!provider?.title) {
+    return fail(c, 403, "TITLE_FORBIDDEN", "这台设备暂时无法生成标题。");
+  }
+  const input = JSON.stringify(exchange);
+  const requestId = "title:" + conversationId;
+  const db = c.env.DB;
+  const globalUnits = Number(c.env.GLOBAL_DAILY_UNITS);
+  if (!Number.isSafeInteger(globalUnits) || globalUnits < 1) throw new Error("Invalid gateway quota configuration");
+  const units = new TextEncoder().encode(titleInstructions + input).byteLength + provider.title.maxOutputTokens + 256;
+  const reserved = await reserve(db, {
+    deviceId: device.id, requestId, modelKey: provider.model.key, units, globalUnits, now: Date.now(),
+  });
+  if (reserved === "revoked") return fail(c, 401, "DEVICE_UNAUTHORIZED", "请重新配对设备。");
+  if (reserved === "forbidden") return fail(c, 403, "TITLE_FORBIDDEN", "这台设备暂时无法生成标题。");
+  if (reserved === "duplicate") return fail(c, 409, "DUPLICATE_REQUEST", "已为这段对话请求过标题。");
+  if (reserved === "busy") return fail(c, 409, "TITLE_IN_PROGRESS", "另一个标题正在生成。", true);
+  if (reserved !== "reserved") return fail(c, 429, "DAILY_QUOTA", "今日额度已达上限。");
+
+  const deadline = AbortSignal.timeout(10_000);
+  let usage: Usage | undefined;
+  try {
+    const result = await provider.title.generate(input, AbortSignal.any([deadline, c.req.raw.signal]));
+    usage = result.usage;
+    if (typeof result.title !== "string") return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。", true);
+    const checked = titleResponseSchema.safeParse(JSON.parse(result.title));
+    if (!checked.success) return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。", true);
+    return c.json(checked.data);
+  } catch (error) {
+    if (error instanceof ProviderError) usage ??= error.usage;
+    return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。", true);
+  } finally {
+    const settlement = settle(db, device.id, requestId, usage).catch(() => {
+      console.error(JSON.stringify({ requestId: c.get("requestId"), code: "TITLE_SETTLEMENT_FAILED" }));
+    });
+    c.executionCtx.waitUntil(settlement);
+    await settlement;
+  }
+}

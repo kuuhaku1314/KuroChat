@@ -1,0 +1,142 @@
+# 网关配置与本地联调
+
+KuroChat 网关负责设备配对、模型调用和用量结算。日常开发可以只用本地模拟模型。要在自己的域名上提供网关，按自托管教程创建 Worker、D1 和 R2。[自托管部署](deployment.md)
+
+## 启动本地网关
+
+在仓库根目录运行以下命令。Wrangler 将本地数据库和对象存储的状态写入 `apps/gateway/.wrangler/`。
+
+```sh
+npm ci
+npm run db:init:local
+npm run pair:local -- --models mock "测试设备"
+npm run dev:gateway
+```
+
+网关监听 `http://127.0.0.1:8788`。若需要同时启动网关、聊天界面并自动生成模拟设备的配对码，在已安装依赖的仓库根目录直接运行 `npm run dev`。
+
+## 设备配对与聊天流
+
+在另一个 PowerShell 终端兑换上一步的配对码。配对码有效期为 24 小时，每枚只能兑换一次。若还要在 App 里配对，请另发一枚。[设备管理](devices.md)
+
+```powershell
+$gateway = 'http://127.0.0.1:8788'
+$code = Read-Host '输入配对码'
+$pair = Invoke-RestMethod -Method Post -Uri "$gateway/v1/pair" -ContentType 'application/json' -Body (@{code=$code} | ConvertTo-Json)
+$headers = @{ Authorization = "Bearer $($pair.token)" }
+Invoke-RestMethod -Uri "$gateway/v1/config?grounding=1&artifacts=1" -Headers $headers
+```
+
+用同一终端发送第一条测试消息。`requestId` 标识一次生成，后续在同一会话提问时沿用 `conversationId`，并带上先前已完成的问答。
+
+```powershell
+$body = @{
+  requestId = [guid]::NewGuid().ToString()
+  conversationId = [guid]::NewGuid().ToString()
+  modelKey = 'mock'
+  messages = @(@{ role = 'user'; parts = @(@{ type = 'text'; text = '你好' }) })
+} | ConvertTo-Json -Depth 8 -Compress
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$body | curl.exe --no-buffer --silent --show-error -H "Authorization: $($headers.Authorization)" -H 'Content-Type: application/json' --data-binary '@-' "$gateway/v1/chat/stream"
+Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
+```
+
+正常文本回复以 `start` 开始，`delta` 携带增量文字，`done` 携带最终用量和可选的引用、搜图结果或下载文件。状态显示用 `status`，图片分片用 `image`，已经开始的流以 `error` 报告失败。[共享协议](../packages/protocol/src/index.ts)
+
+### 断线续传
+
+网关配置中 `resumableChat` 为真时，App 用 `POST /v1/chat/stream?resume=1` 启动可补收的任务。关闭 App 或连接中断后，任务仍可继续。重新打开时用同一设备凭证和原请求编号请求 `GET /v1/chat/stream/:id`，读取已有事件。主动停止使用 `DELETE /v1/chat/stream/:id`。回复完成后可补收 7 天。Gemini 启用原生联网的请求使用实时连接，其搜索来源和建议随本次回复展示。[回复任务实现](../apps/gateway/src/reply-job.ts)
+
+### 配额
+
+设备默认每天 1,000 次请求、1,000 万 token。网关示例配置的全局上限为每天 1,000 万 token，可通过 `GLOBAL_DAILY_UNITS` 调整。生图和语音分别计数，各限每设备每天 100 次、全局每天 300 次。图片编辑占一次生图额度，转写与朗读共用语音额度。各项按 UTC 自然日统计。网关预留用量，再根据上游返回的输入和输出 token 结算。未取得最终用量时保留预留值。缓存命中的输入也计入额度。实际费用见供应商账单。[用量结算](../apps/gateway/src/repository.ts)
+
+## 启用模型供应商
+
+首次配置时，将 `apps/gateway/.dev.vars.example` 复制为同目录的 `.dev.vars`，填写选定供应商的 Key 并重启网关。本地使用 `npm run dev:gateway:proxy` 可以让 Node 的出站请求读取终端的 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY`。生产环境的能力开关写在 Worker 配置的 `vars` 中，Key 作为 Worker Secret 发布。[本地变量示例](../apps/gateway/.dev.vars.example) · [生产配置示例](../apps/gateway/wrangler.production.example.json)
+
+| 能力 | OpenAI | Gemini |
+| --- | --- | --- |
+| 文字和文档问答 | `OPENAI_ENABLED=true` 和 `OPENAI_API_KEY` | `GEMINI_ENABLED=true` 和 `GEMINI_API_KEY` |
+| 图片理解 | `OPENAI_VISION=true` | 默认开启，可设 `GEMINI_VISION=false` |
+| 图片生成和编辑 | `OPENAI_IMAGE_ENABLED=true`，可指定 `OPENAI_IMAGE_MODEL` | `GEMINI_IMAGE_ENABLED=true`，可指定 `GEMINI_IMAGE_MODEL` |
+| 代码执行和文件导出 | `OPENAI_FILE_OUTPUT_ENABLED=true` 并绑定 `ARTIFACTS` | `GEMINI_CODE_EXECUTION_ENABLED=true`、绑定 `ARTIFACTS` 并选用支持的模型 |
+| 语音转写和朗读 | `OPENAI_VOICE_ENABLED=true` | 当前适配器仅提供文字和图像交互 |
+
+为测试设备指定供应商后，在单独的终端启动聊天界面。只用一家时将 `--models` 改为 `openai` 或 `gemini`。设置中的设备名称可在配对后修改。[本地聊天](http://127.0.0.1:5179/)
+
+```sh
+npm run pair:local -- --models openai,gemini "开发设备"
+npm run dev:mobile
+```
+
+### 从服务端管理模型目录
+
+省略 `MODEL_CATALOG` 时，网关使用内置 OpenAI 清单和 `GEMINI_MODEL` 指定的 Gemini 型号。可在 Worker 的 `vars.MODEL_CATALOG` 填入完整的 JSON 对象以替换清单。本地的 `.dev.vars` 接受相同内容的 JSON 字符串。例如下面只开放一个 OpenAI 模型，并关闭其联网搜索。
+
+```json
+{
+  "defaultModelKey": "openai-terra",
+  "models": [
+    {
+      "provider": "openai",
+      "key": "openai-terra",
+      "id": "gpt-6.1-terra",
+      "label": "GPT-6.1 Terra",
+      "reasoningEfforts": ["low", "medium", "high"],
+      "defaultReasoningEffort": "medium",
+      "capabilities": { "search": false }
+    }
+  ]
+}
+```
+
+`id` 是上游型号，`key` 是已有会话保存的引用。新型号使用新键。OpenAI 键使用 `openai` 或 `openai-` 前缀，Gemini 键为型号 ID 中的句点替换成连字符。App 从 `GET /v1/config` 取得该设备可用的模型、思考档位和能力。某项能力未出现时，依次检查供应商开关、设备配对权限、模型目录和依赖的 R2 绑定。[模型目录字段](../apps/gateway/src/model-catalog.ts) · [内置 OpenAI 模型](../apps/gateway/src/openai-models.ts)
+
+## 选择联网搜索供应商
+
+`WEB_SEARCH_PROVIDER` 决定哪些会话可以使用各自供应商的原生搜索。App 中的「联网搜索」控制当前请求是否向模型提供搜索能力。
+
+| 值 | 可使用的搜索 |
+| --- | --- |
+| `openai` | OpenAI 会话使用 Web Search |
+| `gemini` | Gemini 会话使用 Google Search Grounding |
+| `native` | 两类会话各自使用原生搜索 |
+| `off` | 全部关闭 |
+
+省略这个变量时，OpenAI 默认提供搜索，Gemini 由 `GEMINI_SEARCH_ENABLED` 控制。可在模型目录中用 `capabilities.search: false` 关闭单个模型的搜索。联调时可以问一个需要当前资料的问题，点开回复中的引用核对来源。搜图、解读和编辑的调用方式见[提示词与工具](prompt-and-tools.md)。
+
+## Vercel OpenAI 转发
+
+默认由 Worker 直接调用 OpenAI。需要中转时使用仓库中的 Vercel Function。它接收聊天、附件、图像、语音和容器的指定接口，通过服务间令牌鉴权并重新构造 OpenAI 请求头。[转发函数](../deploy/vercel/api/openai-responses.js)
+
+1. 在 Vercel 导入仓库，把项目 **Root Directory** 设为 `deploy/vercel`。
+2. 在 Vercel 的 Production 环境填写 `OPENAI_API_KEY` 和 `OPENAI_TEXT_RELAY_TOKEN`，然后部署。转发令牌可在本机运行 `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` 生成。
+3. 在 Worker 的 `vars` 中设置 `OPENAI_TEXT_RELAY_ORIGIN`，值为中转项目的 HTTPS 源地址，例如 `https://relay.example.org`。Worker 保留 OpenAI 的启用配置与 Key，在生产密钥文件中填写与 Vercel 一致的 `OPENAI_TEXT_RELAY_TOKEN`。运行 `npm run selfhost -- deploy --apply`。
+4. 检查 Worker 能否访问 `/api/openai-responses`。中转函数已配置且可达时，无令牌访问会返回 HTTP 401。若响应是 Vercel 登录页面，请检查该项目的 Deployment Protection。
+
+本地也可把相同的中转地址和令牌写入 `apps/gateway/.dev.vars`。清除 `OPENAI_TEXT_RELAY_ORIGIN` 后重启网关或重新部署即可恢复直连。[中转变量示例](../deploy/vercel/.env.example)
+
+## 文件问答与上下文上限
+
+每个上传文件最多 4 MiB，支持 PDF、TXT、CSV 和 Markdown，文本采用 UTF-8。App 保存本地原件，网关用供应商接口上传文件并记录归属、引用、输入 token 数和过期时间。同一设备在同一模型下可以复用有效引用，过期后可从本地原件重传。[文档限制](../packages/protocol/src/documents.ts)
+
+- 每个文档最多 12,000 个输入 token。每次请求最多携带 3 张图片和 12 份文档。每张图片预留 4,096 个上下文单位。有效远程文件的设备上限为 12 份，全局上限为 64 份。
+- 普通文字预算为 12,288 单位。文字按 UTF-8 字节保守估算，另计消息结构和自定义指令。文字与附件合计最多 24,000 单位。到达上限后 App 提示新建会话。[上下文预算](../packages/protocol/src/context-budget.ts)
+- 测试时可在 CSV 中放入一个独有的记录编号，请模型查出对应数值，再追问上一轮的记录。上传走 `POST /v1/attachments?id=<uuid>&modelKey=<key>`，请求体为文件原始字节，Content-Type 填对应 MIME 类型，Content-Length 填文件字节数。[附件接口](../apps/gateway/src/attachments.ts)
+
+### 运行 Python、处理文件和下载
+
+OpenAI 在使用代码执行时建立 1 GB 容器，网关取回输出文件后清理容器。容器另设 5 分钟闲置期限。支持代码执行的 Gemini 模型使用 Google 的原生工具，可返回图表、导出 Markdown 和处理已有文本产物。支持的产物取决于模型与适配器。[OpenAI 容器管理](../apps/gateway/src/openai-artifacts.ts) · [Gemini 文件处理](../apps/gateway/src/gemini-artifacts.ts)
+
+文件产物在私有 R2 桶 `ARTIFACTS` 保存 7 天，每轮最多 3 份，每份最多 4 MiB。下载使用设备凭证，请求 `GET /v1/artifacts/:id`。在同一会话可以继续处理最近的 4 份导出文件。例如先让模型生成一个 CSV，然后要求「从刚才的 CSV 删除第二条数据记录，给我新版」。[产物格式与限额](../packages/protocol/src/artifacts.ts)
+
+## OpenAI 图片生成
+
+开启 `OPENAI_IMAGE_ENABLED` 后，App 可直接发送「画一只在键盘上睡觉的黑猫」。网关调用配置的图像模型，以分片返回一张 1024 × 1024 的 JPEG。单独联调文生图也可使用 `POST /v1/images/generate`。图像接口开始调用后，失败或取消也占用一次图片额度。[图像生成实现](../apps/gateway/src/openai-image.ts)
+
+编辑搜索结果可说「把刚才搜到的第二张改成水彩画」。对保留编辑来源的回复，点「重新生成」会沿用原图链接和编辑指令，直接再调用一次图像编辑。「继续编辑」以上次的成品作为输入。原图失效时，App 保留已有成品并提示重新上传。[图像工具与示例](prompt-and-tools.md#搜索与图像)
+
+## OpenAI 语音
+
+`POST /v1/audio/transcribe?id=<uuid>` 接收最长 45 秒、16 kHz 单声道 PCM WAV。App 将转写结果放入输入框，发送后作为普通文字消息参与对话。`POST /v1/audio/speech` 使用所选音色朗读回复开头最多 1,200 个字符，返回 MP3。语音回复自动朗读默认关闭。开启后仅对语音提问返回的文字触发。设置中的音色试听使用随包附带的示例。[语音设置与限额](../packages/protocol/src/voice.ts) · [朗读模型、语速与指令](../apps/gateway/src/openai-voice.ts)

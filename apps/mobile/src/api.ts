@@ -1,0 +1,319 @@
+import { deviceNameSchema, maxSearchSuggestionsHtml, titleResponseSchema } from "@kuroneko/protocol";
+import type { ChatRequest, DeviceUsage, GatewayConfig, GatewayError, PairResponse, SpeechRequest, TitleRequest } from "@kuroneko/protocol";
+import { readCitations } from "@kuroneko/protocol/citations";
+import { readWebImageEdit, readWebImages, type WebImageEditRecipe } from "@kuroneko/protocol/web-images";
+import { maxArtifactBytes, readArtifacts } from "@kuroneko/protocol/artifacts";
+import type { Artifact } from "@kuroneko/protocol/artifacts";
+import { androidReleaseSchema } from "@kuroneko/protocol/android-release";
+import { maxDocumentTokens } from "@kuroneko/protocol/documents";
+import { imageChunkBytes, inlineImageMime, maxInlineImageBytes } from "@kuroneko/protocol/images";
+import { readEvents } from "@kuroneko/protocol/sse";
+import { voiceMaxSpeechBytes } from "@kuroneko/protocol/voice";
+import type { ChatDocument } from "./documents";
+
+declare const __GATEWAY__: string;
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+export class ChatConnectionError extends Error {}
+
+type ResponseProgress = {
+  onDelta(text: string): void;
+  onStatus(phase: string, webImageEdit?: WebImageEditRecipe | null): void;
+};
+
+// A final event can contain citations, escaped search suggestions and file metadata together.
+const maxChatEventChars = 256 * 1024;
+const bodyHeaders = { "Content-Type": "application/json" };
+const authorize = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+async function request(path: string, init: RequestInit) {
+  const response = await fetch(__GATEWAY__ + path, { ...init, cache: "no-store", redirect: "error" });
+  if (response.ok) return response;
+  const body = await response.json().catch(() => null) as GatewayError | null;
+  const fallback = response.status === 401 ? "设备需重新配对。" : `服务暂时不可用（HTTP ${response.status}）。`;
+  throw new ApiError(typeof body?.safeMessage === "string" ? body.safeMessage : fallback, response.status, body?.code);
+}
+
+async function timedRequest<T>(path: string, init: RequestInit, timeoutMs: number, read: (response: Response) => Promise<T>) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await request(path, { ...init, signal: controller.signal });
+    return await read(response);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function json<T>(path: string, init: RequestInit) {
+  return timedRequest(path, init, 12_000, (response) => response.json() as Promise<T>);
+}
+
+export const pairDevice = (code: string) => json<PairResponse>("/v1/pair", {
+  method: "POST", headers: bodyHeaders, body: JSON.stringify({ code }),
+});
+export const fetchConfig = (token: string) => json<GatewayConfig>("/v1/config?grounding=1&artifacts=1", { headers: authorize(token) });
+export const fetchUsage = (token: string) => json<DeviceUsage>("/v1/usage", { headers: authorize(token) });
+export function fetchAndroidRelease() {
+  return timedRequest("/v1/app-update", {}, 12_000, async (response) =>
+    response.status === 204 ? null : androidReleaseSchema.parse(await response.json()));
+}
+export function fetchArtifact(artifact: Artifact, token: string) {
+  return timedRequest("/v1/artifacts/" + artifact.id, { headers: authorize(token) }, 30_000,
+    (response) => readArtifact(response, artifact));
+}
+
+async function readArtifact(response: Response, artifact: Artifact) {
+  const length = response.headers.get("Content-Length");
+  if (!response.body || artifact.size > maxArtifactBytes || (length !== null && Number(length) !== artifact.size)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("文件大小与导出记录不一致。");
+  }
+  const reader = response.body.getReader();
+  const contents = new Uint8Array(artifact.size);
+  let received = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (received + value.byteLength > artifact.size) throw new Error("文件大小与导出记录不一致。");
+      contents.set(value, received);
+      received += value.byteLength;
+    }
+    if (received !== artifact.size) throw new Error("文件没有下载完整，请重试。");
+    return new Blob([contents], { type: artifact.mimeType });
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+export async function updateDeviceName(label: string, token: string) {
+  const result = await json<unknown>("/v1/device/name", {
+    method: "POST", headers: { ...bodyHeaders, ...authorize(token) }, body: JSON.stringify({ label }),
+  });
+  return deviceNameSchema.parse(result).label;
+}
+export async function fetchTitle(body: TitleRequest, token: string) {
+  const result = await json<unknown>("/v1/chat/title", {
+    method: "POST", headers: { ...bodyHeaders, ...authorize(token) }, body: JSON.stringify(body),
+  });
+  return titleResponseSchema.parse(result).title;
+}
+
+async function voiceRequest<T>(path: string, init: RequestInit, signal: AbortSignal, read: (response: Response) => Promise<T>) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const timeout = setTimeout(cancel, 65_000);
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  try {
+    return await read(await request(path, { ...init, method: "POST", signal: controller.signal }));
+  } catch (error) {
+    if (controller.signal.aborted && !signal.aborted) throw new Error("等待语音超时，请重试。");
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+export function transcribe(id: string, recording: Blob, token: string, signal: AbortSignal) {
+  return voiceRequest(`/v1/audio/transcribe?id=${id}`, {
+    body: recording, headers: { ...authorize(token), "Content-Type": "audio/wav" },
+  }, signal, async (response) => {
+    const data = await response.json();
+    if (typeof data?.text !== "string") throw new Error("无法读取转写结果，请重试。");
+    const text = data.text.trim();
+    if (!text) throw new Error("没有听清语音，请重新录制。");
+    return text;
+  });
+}
+
+export function synthesize(body: SpeechRequest, token: string, signal: AbortSignal) {
+  return voiceRequest("/v1/audio/speech", {
+    body: JSON.stringify(body), headers: { ...bodyHeaders, ...authorize(token), Accept: "audio/mpeg" },
+  }, signal, async (response) => {
+    const audio = await response.blob();
+    if (audio.type !== "audio/mpeg" || !audio.size || audio.size > voiceMaxSpeechBytes) throw new Error("朗读音频不可用，请重试。");
+    return audio;
+  });
+}
+
+async function documentTokens(response: Response, id: string): Promise<number> {
+  const body = await response.json();
+  if (body?.attachmentId !== id || !Number.isSafeInteger(body.inputTokens) || body.inputTokens < 0 || body.inputTokens > maxDocumentTokens) {
+    throw new Error("无法确认服务器附件，请重试。");
+  }
+  return body.inputTokens;
+}
+
+export async function ensureDocument(file: ChatDocument, modelKey: string, token: string, signal: AbortSignal, blob: () => Promise<Blob>) {
+  // The original attachment route defaults to Luna.
+  const model = modelKey === "openai" ? "" : `modelKey=${encodeURIComponent(modelKey)}`;
+  try {
+    const existing = await request(`/v1/attachments/${file.id}${model ? `?${model}` : ""}`, { headers: authorize(token), signal });
+    return await documentTokens(existing, file.id);
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== "ATTACHMENT_UNAVAILABLE") throw error;
+  }
+  const original = await blob();
+  if (original.size !== file.size) throw new Error("文件内容已改变，请重新选择。");
+  const uploaded = await request(`/v1/attachments?id=${file.id}${model ? `&${model}` : ""}`, {
+    method: "POST", headers: { ...authorize(token), "Content-Type": file.mimeType }, body: original, signal,
+  });
+  return documentTokens(uploaded, file.id);
+}
+
+export async function deleteUploadedDocument(id: string, token: string) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const response = await request(`/v1/attachments/${id}`, {
+      method: "DELETE", headers: authorize(token), signal: controller.signal,
+    });
+    await response.body?.cancel();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+const invalidImage = () => new ApiError("服务返回的图片不可用，请重试。", 502, "IMAGE_INVALID_RESULT");
+
+function decodeImageChunk(base64: unknown) {
+  if (typeof base64 !== "string" || !base64 || base64.length > imageChunkBytes * 4 / 3) throw invalidImage();
+  let binary: string;
+  try { binary = atob(base64); } catch { throw invalidImage(); }
+  const chunk = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) chunk[index] = binary.charCodeAt(index);
+  return chunk;
+}
+
+export function streamChat(body: ChatRequest, token: string, signal: AbortSignal, progress: ResponseProgress, resumable = false) {
+  return receiveChat(body.requestId, Boolean(body.imageMode), signal, progress, (connection) => request(
+    resumable ? "/v1/chat/stream?grounding=1&resume=1" : "/v1/chat/stream?grounding=1", {
+      method: "POST", headers: { ...bodyHeaders, ...authorize(token), Accept: "text/event-stream" },
+      body: JSON.stringify(body), signal: connection,
+    }), true);
+}
+
+export function resumeChat(requestId: string, token: string, signal: AbortSignal, progress: ResponseProgress) {
+  return receiveChat(requestId, true, signal, progress, (connection) => request(`/v1/chat/stream/${requestId}`, {
+    headers: { ...authorize(token), Accept: "text/event-stream" }, signal: connection,
+  }), false);
+}
+
+export async function cancelChat(requestId: string, token: string) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12_000);
+  try {
+    await request(`/v1/chat/stream/${requestId}`, { method: "DELETE", headers: authorize(token), signal: controller.signal });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function receiveChat(
+  requestId: string, allowImage: boolean, signal: AbortSignal, progress: ResponseProgress,
+  open: (signal: AbortSignal) => Promise<Response>, retryOpen: boolean,
+) {
+  let controller = new AbortController();
+  const cancel = () => controller.abort();
+  let timedOut = false;
+  let connecting = true;
+  let retried = false;
+  let timer: ReturnType<typeof setTimeout>;
+  const arm = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, ms);
+  };
+  const connect = () => {
+    arm(25_000);
+    return open(controller.signal);
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  try {
+    let response: Response;
+    try {
+      response = await connect();
+    } catch (error) {
+      if (!retryOpen || signal.aborted || (!timedOut && !(error instanceof TypeError))) throw error;
+      // The gateway deduplicates the same request ID if the first attempt arrived.
+      retried = true;
+      timedOut = false;
+      controller = new AbortController();
+      response = await connect();
+    }
+    connecting = false;
+    if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+      throw new ApiError("服务返回的流格式有误。", 502);
+    }
+    arm(40_000);
+    let started = false;
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let imageBytes = 0;
+    for await (const { event, data } of readEvents(response.body, () => arm(40_000), maxChatEventChars)) {
+      let payload;
+      try { payload = JSON.parse(data); }
+      catch { throw new ApiError("服务返回了无法读取的流式事件。", 502); }
+      if (event === "error") {
+        throw new ApiError(typeof payload?.safeMessage === "string" ? payload.safeMessage : "生成失败。", 502, payload?.code);
+      }
+      if (event === "start") {
+        if (started || payload?.requestId !== requestId) throw new ApiError("回复编号不匹配。", 502);
+        started = true;
+      } else if (started) {
+        if (event === "status" && typeof payload?.phase === "string") {
+          progress.onStatus(payload.phase, allowImage ? readEditState(payload.webImageEdit) : undefined);
+        }
+        if (event === "delta" && typeof payload?.text === "string") progress.onDelta(payload.text);
+        if (event === "image") {
+          if (!allowImage || payload?.index !== chunks.length || (chunks.length && chunks[chunks.length - 1].length !== imageChunkBytes)) {
+            throw invalidImage();
+          }
+          const chunk = decodeImageChunk(payload.base64);
+          imageBytes += chunk.length;
+          if (!chunk.length || imageBytes > maxInlineImageBytes) throw invalidImage();
+          chunks.push(chunk);
+        }
+        if (event === "done") {
+          if ((payload?.imageBytes ?? 0) !== imageBytes) throw invalidImage();
+          return {
+            citations: readCitations(payload?.citations),
+            webImages: readWebImages(payload?.webImages),
+            webImageEdit: imageBytes ? readEditState(payload?.webImageEdit) : undefined,
+            artifacts: readArtifacts(payload?.artifacts),
+            searchSuggestionsHtml: typeof payload?.searchSuggestionsHtml === "string" &&
+              payload.searchSuggestionsHtml.length <= maxSearchSuggestionsHtml ? payload.searchSuggestionsHtml : undefined,
+            image: imageBytes ? new Blob(chunks, { type: inlineImageMime }) : undefined,
+          };
+        }
+      }
+    }
+    throw new ChatConnectionError("连接已中断。");
+  } catch (error) {
+    if (timedOut) throw new ChatConnectionError(connecting
+      ? "连接聊天服务超时，请检查网络后重新生成。"
+      : "回复传输超时，已收到的内容会保留。");
+    if (retried && error instanceof ApiError && error.code === "DUPLICATE_REQUEST") {
+      throw new Error("原请求已送达，但回复连接中断。可在稍后重新生成。");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer!);
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+// Only an explicit null identifies a known non-web image. Old or invalid metadata stays unknown.
+function readEditState(value: unknown) {
+  return value === null ? null : readWebImageEdit(value);
+}

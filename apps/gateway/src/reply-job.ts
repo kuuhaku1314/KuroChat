@@ -1,0 +1,207 @@
+import { DurableObject } from "cloudflare:workers";
+import type { ChatEvent } from "@kuroneko/protocol";
+import { generationLimitMs, replyEvent, reserveReply, runReply } from "./chat.ts";
+import type { ReplyInput } from "./chat.ts";
+import { gatewayError } from "./context.ts";
+import type { GatewayEnv } from "./context.ts";
+import { settle } from "./repository.ts";
+
+const replyLifetime = 7 * 86_400_000;
+const inputChunkLength = 32_768;
+const encoder = new TextEncoder();
+const heartbeat = encoder.encode(": keep-alive\n\n");
+const zeroUsage = { inputTokens: 0, outputTokens: 0 };
+type State = { phase: "queued" | "running" | "finished"; requestId: string; deviceId?: string; expiresAt: number; imageOnly?: boolean };
+
+function chunkKey(prefix: string, index: number) {
+  return prefix + String(index).padStart(8, "0");
+}
+
+export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
+  private clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  private pulse?: ReturnType<typeof setInterval>;
+  private sequence = 0;
+  private generation?: AbortController;
+
+  async fetch(request: Request): Promise<Response> {
+    const requestId = new URL(request.url).pathname.slice(1);
+    if (request.method === "DELETE") {
+      await this.ctx.blockConcurrencyWhile(() => this.stop(requestId));
+      return new Response(null, { status: 204 });
+    }
+    if (request.method === "POST") {
+      const existing = this.ctx.storage.kv.get<State>("state");
+      if (!existing) {
+        const input = await request.json<ReplyInput>();
+        const rejected = await this.ctx.blockConcurrencyWhile(() => this.accept(input));
+        if (rejected) return rejected;
+      }
+    }
+    const state = this.ctx.storage.kv.get<State>("state");
+    if (!state || state.expiresAt <= Date.now()) {
+      return Response.json(gatewayError(requestId, "REPLY_UNAVAILABLE", "服务端的暂存回复已过期或不存在。"), { status: 404 });
+    }
+    return this.follow(state.phase === "finished");
+  }
+
+  private async accept(input: ReplyInput) {
+    if (this.ctx.storage.kv.get("state")) return;
+    const rejected = await reserveReply(this.env, input);
+    if (rejected) return rejected;
+    const state: State = {
+      phase: "queued", requestId: input.request.requestId, deviceId: input.deviceId, expiresAt: Date.now() + replyLifetime,
+      ...(input.request.webImageEditRetry ? { imageOnly: true } : {}),
+    };
+    try {
+      const encoded = JSON.stringify(input);
+      await this.ctx.storage.transaction(async (txn) => {
+        await txn.put("state", state);
+        const batchLength = 100 * inputChunkLength;
+        for (let start = 0; start < encoded.length; start += batchLength) {
+          const entries: Record<string, string> = {};
+          for (let offset = start; offset < Math.min(encoded.length, start + batchLength); offset += inputChunkLength) {
+            entries[chunkKey("in:", offset / inputChunkLength)] = encoded.slice(offset, offset + inputChunkLength);
+          }
+          await txn.put(entries);
+        }
+        await txn.setAlarm(Date.now());
+      });
+    } catch (error) {
+      await settle(this.env.DB, input.deviceId, state.requestId, zeroUsage);
+      throw error;
+    }
+  }
+
+  private follow(finished: boolean) {
+    let client: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        client = controller;
+        for (const [, frame] of this.ctx.storage.kv.list<string>({ prefix: "out:" })) controller.enqueue(encoder.encode(frame));
+        if (finished) controller.close();
+        else {
+          this.clients.add(controller);
+          this.pulse ??= setInterval(() => this.broadcast(heartbeat), 15_000);
+        }
+      },
+      cancel: () => this.removeClient(client),
+    });
+    return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform" } });
+  }
+
+  private removeClient(client: ReadableStreamDefaultController<Uint8Array>) {
+    this.clients.delete(client);
+    if (this.clients.size) return;
+    if (this.pulse !== undefined) clearInterval(this.pulse);
+    this.pulse = undefined;
+  }
+
+  private broadcast(frame: Uint8Array) {
+    for (const client of this.clients) {
+      try { client.enqueue(frame); }
+      catch { this.removeClient(client); }
+    }
+  }
+
+  private append(event: ChatEvent) {
+    const frame = replyEvent(event);
+    this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
+    this.broadcast(encoder.encode(frame));
+  }
+
+  private removeInput() {
+    for (const [key] of this.ctx.storage.kv.list({ prefix: "in:" })) this.ctx.storage.kv.delete(key);
+  }
+
+  private async finish(state: State, event: ChatEvent<"done" | "error">) {
+    const frame = replyEvent(event);
+    const expiresAt = state.deviceId ? Date.now() + replyLifetime : state.expiresAt;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
+      this.ctx.storage.kv.put("state", { ...state, phase: "finished", expiresAt });
+      this.removeInput();
+    });
+    this.broadcast(encoder.encode(frame));
+    for (const client of this.clients) {
+      try { client.close(); }
+      catch { /* The HTTP subscriber may have disconnected. */ }
+      finally { this.removeClient(client); }
+    }
+    await this.ctx.storage.setAlarm(expiresAt);
+  }
+
+  private async stop(requestId: string) {
+    const state = this.ctx.storage.kv.get<State>("state");
+    if (state?.phase === "finished") return;
+    if (this.generation) {
+      this.generation.abort();
+      return;
+    }
+    if (state?.deviceId) await settle(this.env.DB, state.deviceId, requestId, state.phase === "queued" || state.imageOnly ? zeroUsage : undefined);
+    this.sequence = Array.from(this.ctx.storage.kv.list({ prefix: "out:" })).length;
+    await this.finish(state ?? { phase: "queued", requestId, expiresAt: Date.now() + 180_000 }, {
+      event: "error", data: gatewayError(requestId, "GENERATION_STOPPED", "已停止生成。"),
+    });
+  }
+
+  async alarm() {
+    const state = this.ctx.storage.kv.get<State>("state");
+    if (!state) return;
+    if (state.expiresAt <= Date.now()) {
+      await this.ctx.storage.deleteAll();
+      return;
+    }
+    if (state.phase === "finished") {
+      await this.ctx.storage.setAlarm(state.expiresAt);
+      return;
+    }
+    if (this.generation) return;
+    if (state.phase === "running") {
+      // A restart can interrupt an in-flight model call. Keep its journal without sending another paid request.
+      await settle(this.env.DB, state.deviceId!, state.requestId, state.imageOnly ? zeroUsage : undefined);
+      this.sequence = Array.from(this.ctx.storage.kv.list({ prefix: "out:" })).length;
+      await this.finish(state, { event: "error", data: gatewayError(state.requestId, "GENERATION_INTERRUPTED", "服务端生成中断，已保留收到的内容。", true) });
+      return;
+    }
+    // Preserve the quota lease if alarm delivery is delayed past the start window.
+    if (Date.now() > state.expiresAt - replyLifetime + 20_000) {
+      await settle(this.env.DB, state.deviceId!, state.requestId, zeroUsage);
+      await this.finish(state, { event: "error", data: gatewayError(state.requestId, "GENERATION_INTERRUPTED", "生成任务未能及时启动，请重试。", true) });
+      return;
+    }
+
+    const encoded = Array.from(this.ctx.storage.kv.list<string>({ prefix: "in:" }), ([, chunk]) => chunk).join("");
+    const input = JSON.parse(encoded) as ReplyInput;
+    const controller = new AbortController();
+    this.generation = controller;
+    let delta: ChatEvent<"delta"> | undefined;
+    let lastDelta = 0;
+    const flushDelta = () => {
+      if (!delta) return;
+      this.append(delta);
+      delta = undefined;
+      lastDelta = Date.now();
+    };
+    try {
+      await this.ctx.storage.transaction(async (txn) => {
+        await txn.put("state", { ...state, phase: "running" });
+        await txn.setAlarm(Date.now() + generationLimitMs + 15_000);
+      });
+      this.removeInput();
+      await runReply(this.env, input, controller, (event) => {
+        if (event.event === "delta") {
+          if (delta && (delta.data.itemId !== event.data.itemId || delta.data.partIndex !== event.data.partIndex)) flushDelta();
+          if (delta) delta.data.text += event.data.text;
+          else delta = { ...event, data: { ...event.data } };
+          if (Date.now() - lastDelta >= 75 || delta.data.text.length >= 8_192) flushDelta();
+          return;
+        }
+        flushDelta();
+        if (event.event === "done" || event.event === "error") return this.finish(state, event);
+        this.append(event);
+      });
+    } finally {
+      this.generation = undefined;
+    }
+  }
+}

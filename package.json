@@ -1,0 +1,34 @@
+{
+  "name": "kuroneko-chat",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/*", "packages/*"],
+  "engines": {
+    "node": ">=24.5.0"
+  },
+  "scripts": {
+    "dev": "node tools/dev.mjs",
+    "dev:probe": "npm run dev --workspace @kuroneko/probe",
+    "dev:gateway": "npm run dev --workspace @kuroneko/gateway",
+    "dev:gateway:proxy": "npm run dev:proxy --workspace @kuroneko/gateway",
+    "dev:mobile": "npm run dev --workspace @kuroneko/mobile",
+    "android:sync": "npm run android:sync --workspace @kuroneko/mobile",
+    "android:debug": "npm run android:debug --workspace @kuroneko/mobile",
+    "android:release": "node apps/mobile/scripts/android-release.mjs",
+    "android:publish": "node --use-env-proxy apps/mobile/scripts/android-publish.mjs",
+    "selfhost": "node apps/gateway/scripts/selfhost.mjs",
+    "db:init:local": "npm run db:init:local --workspace @kuroneko/gateway",
+    "pair:local": "npm run pair:local --workspace @kuroneko/gateway --",
+    "pair:production": "npm run pair:production --workspace @kuroneko/gateway --",
+    "devices:local": "node apps/gateway/scripts/devices.mjs local",
+    "devices:production": "node apps/gateway/scripts/devices.mjs production",
+    "test": "node --test tests/*.test.mjs",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "precheck:probe": "node apps/probe/scripts/sync-sse.mjs",
+    "check:probe": "node tools/check-probe.mjs",
+    "deploy:probe": "npm run deploy --workspace @kuroneko/probe"
+  }
+}

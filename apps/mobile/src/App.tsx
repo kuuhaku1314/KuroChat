@@ -1,0 +1,910 @@
+import { App as NativeApp } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
+import {
+  AlertCircle, ArrowUp, ChevronDown, ClipboardPaste, Globe2,
+  Lightbulb, LoaderCircle, Mic, Plus, Settings, ShieldCheck, Square, SquarePen, WifiOff, X,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ClipboardEvent, DragEvent, FormEvent, ReactNode } from "react";
+import type { DeviceUsage } from "@kuroneko/protocol";
+import { voiceMaxSeconds } from "@kuroneko/protocol/voice";
+import { fetchUsage } from "./api";
+import { BrandMark } from "./BrandMark";
+import type { Conversation } from "./chat-model";
+import { ChatContent } from "./ChatContent";
+import { effortMeta, formatDuration } from "./copy";
+import { DocumentBadge } from "./DocumentBadge";
+import { documentMime, prepareDocument } from "./documents";
+import type { PreparedDocument } from "./documents";
+import { ImagePreview } from "./ImagePreview";
+import { imageFiles, prepareImage } from "./images";
+import type { ChatImage, PreparedImage } from "./images";
+import {
+  BackupPanel, ConfirmPanel, ConversationInfoPanel, DeviceNamePanel, HistoryPanel, ImageLightbox,
+  InstructionsPanel, ManagePanel, ModelPanel, Panel, PanelClosing, panelExitMs, ReasoningPanel, SettingsPanel,
+} from "./Panels";
+import { storage } from "./storage";
+import { errorText, useChat } from "./use-chat";
+import { useAppUpdate } from "./use-app-update";
+import { useVoice, voicePreviewId } from "./use-voice";
+
+type Overlay =
+  | "history"
+  | "models"
+  | "info"
+  | "reasoning"
+  | "settings"
+  | "device-name"
+  | "instructions"
+  | "backup"
+  | "manage"
+  | "delete"
+  | "clear"
+  | "disconnect"
+  | "update"
+  | "image";
+
+const emptyDraft = { text: "", fromVoice: false };
+
+function includesOverlay(current: Overlay | null, panel: Overlay) {
+  if (current === panel) return true;
+  if (current === "device-name") return panel === "settings";
+  if (current === "delete") return panel === "history" || panel === "manage";
+  return current === "manage" && panel === "history";
+}
+
+function Pairing({ pair }: { pair(code: string): Promise<void> }) {
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [pasted, setPasted] = useState(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const cleaned = code.trim();
+    if (!cleaned || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await pair(cleaned);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pasteCode() {
+    setError("");
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) {
+        setCode(text.trim().slice(0, 64));
+        setPasted(true);
+        setTimeout(() => setPasted(false), 1800);
+      } else {
+        setError("剪贴板里还没有配对码，请先复制后再粘贴。");
+      }
+    } catch {
+      setError("无法自动读取剪贴板，请长按输入框手动粘贴。");
+    }
+  }
+
+  return (
+    <main className="pair-screen">
+      <div className="pair-card">
+        <div className="pair-hero">
+          <div className="pair-halo">
+            <BrandMark size="lg" />
+          </div>
+          <h1>欢迎使用 KuroChat</h1>
+          <p className="pair-lead">私人 AI 聊天助手。输入一次配对码即可开始聊天，无需账号密码。</p>
+        </div>
+
+        <form onSubmit={(event) => void submit(event)}>
+          <label htmlFor="pair-code">一次性设备配对码</label>
+          <div className="pair-input-wrap">
+            <input
+              id="pair-code"
+              type="text"
+              value={code}
+              maxLength={64}
+              onChange={(event) => {
+                setCode(event.target.value);
+                if (error) setError("");
+              }}
+              placeholder="例如 knp_…"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              enterKeyHint="go"
+            />
+            {typeof navigator !== "undefined" && Boolean(navigator.clipboard?.readText) && (
+              <button type="button" className="paste-button" onClick={() => void pasteCode()} disabled={busy}>
+                <ClipboardPaste size={15} strokeWidth={2} aria-hidden="true" />
+                <span>{pasted ? "已粘贴" : "粘贴"}</span>
+              </button>
+            )}
+          </div>
+          {error && <p className="form-error" role="alert">{error}</p>}
+          <button className="primary-button pair-submit" type="submit" disabled={!code.trim() || busy}>
+            {busy && <LoaderCircle size={17} className="spin" aria-hidden="true" />}
+            <span>{busy ? "正在验证配对…" : "连接这台设备"}</span>
+          </button>
+        </form>
+
+        <div className="pair-footnote">
+          <ShieldCheck size={15} strokeWidth={2} aria-hidden="true" />
+          <span>配对码 24 小时内有效。聊天记录保存在本机，回复在服务端暂存 7 天以便断线补收。提问和附件会发送给模型服务处理。</span>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+export default function App() {
+  const chat = useChat();
+  const updates = useAppUpdate();
+  const [{ overlay, exiting }, updateOverlay] = useState<{ overlay: Overlay | null; exiting: Overlay | null }>({
+    overlay: null, exiting: null,
+  });
+  const setOverlay = useCallback((next: Overlay | null) => {
+    const animate = !document.hidden && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    updateOverlay((previous) => {
+      const current = previous.overlay;
+      if (current === next) return previous;
+      return { overlay: next, exiting: animate && current && !includesOverlay(next, current) ? current : null };
+    });
+  }, []);
+  useEffect(() => {
+    if (!exiting) return;
+    const timer = setTimeout(() => updateOverlay((current) =>
+      current.exiting === exiting ? { ...current, exiting: null } : current), panelExitMs);
+    return () => clearTimeout(timer);
+  }, [exiting]);
+
+  function renderPanel(name: Overlay, children: ReactNode) {
+    const active = includesOverlay(overlay, name);
+    if (!active && !includesOverlay(exiting, name)) return null;
+    return <PanelClosing value={!active}>{children}</PanelClosing>;
+  }
+
+  const [managed, setManaged] = useState<Conversation | null>(null);
+  const [draft, setDraft] = useState(emptyDraft);
+  const [attachmentDraft, setAttachmentDraft] = useState<PreparedImage | PreparedDocument | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [viewImage, setViewImage] = useState<{ image: ChatImage; jpeg?: Blob; generated?: boolean } | null>(null);
+  const [actionError, setActionError] = useState("");
+  const [usage, setUsage] = useState<DeviceUsage | null>(null);
+  const [usageError, setUsageError] = useState("");
+  const [recordSeconds, setRecordSeconds] = useState(0);
+
+  const voice = useVoice(chat.token, (text) => {
+    setDraft((previous) => ({
+      text: [previous.text.trimEnd(), text].filter(Boolean).join("\n").slice(0, 16400),
+      fromVoice: true,
+    }));
+  }, setActionError);
+
+  const previewActive = voice.playback?.id === voicePreviewId;
+  const stopSpeech = voice.stopSpeech;
+  const input = useRef<HTMLTextAreaElement>(null);
+  const attachmentInput = useRef<HTMLInputElement>(null);
+  const draftRevision = useRef(0);
+  const voicePreferences = useRef(chat.preferences);
+  voicePreferences.current = chat.preferences;
+  const overlayRef = useRef(overlay);
+  overlayRef.current = overlay;
+  const backupRunning = useRef(false);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = chat.preferences.theme;
+    document.documentElement.dataset.font = chat.preferences.font;
+
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const syncThemeColor = () => {
+      const dark = chat.preferences.theme === "dark" || (chat.preferences.theme === "system" && media.matches);
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+      if (meta) meta.content = dark ? "#212121" : "#ffffff";
+    };
+    syncThemeColor();
+    media.addEventListener?.("change", syncThemeColor);
+    return () => media.removeEventListener?.("change", syncThemeColor);
+  }, [chat.preferences.font, chat.preferences.theme]);
+
+  useEffect(() => {
+    if (previewActive && overlay !== "settings") stopSpeech();
+  }, [overlay, previewActive, stopSpeech]);
+
+  useEffect(() => {
+    if (voice.capture !== "recording") {
+      setRecordSeconds(0);
+      return;
+    }
+    setRecordSeconds(0);
+    const started = Date.now();
+    const timer = setInterval(() => {
+      setRecordSeconds(Math.min(voiceMaxSeconds, Math.floor((Date.now() - started) / 1000)));
+    }, 250);
+    return () => clearInterval(timer);
+  }, [voice.capture]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const listener = NativeApp.addListener("backButton", () => {
+      if (backupRunning.current) return;
+      if (overlayRef.current === "instructions" || overlayRef.current === "backup" || overlayRef.current === "device-name") setOverlay("settings");
+      else if (overlayRef.current === "delete") setOverlay("manage");
+      else if (overlayRef.current === "manage") setOverlay("history");
+      else if (overlayRef.current === "clear" || overlayRef.current === "disconnect") setOverlay("settings");
+      else if (overlayRef.current) setOverlay(null);
+      else if (document.activeElement instanceof HTMLElement && document.activeElement.matches("textarea, input")) {
+        document.activeElement.blur();
+      } else void NativeApp.minimizeApp();
+    });
+    return () => { void listener.then((handle) => handle.remove()); };
+  }, [setOverlay]);
+
+  useEffect(() => {
+    const field = input.current;
+    if (!field) return;
+    field.style.height = "auto";
+    field.style.height = `${Math.min(156, field.scrollHeight)}px`;
+  }, [draft.text, chat.token]);
+
+  function act(action: () => Promise<unknown>, next: Overlay | null = null) {
+    setActionError("");
+    void action().then(() => setOverlay(next)).catch((error) => {
+      setActionError(errorText(error));
+      setOverlay(null);
+    });
+  }
+
+  function discardDraft() {
+    voice.cancelRecording();
+    voice.stopSpeech();
+    ++draftRevision.current;
+    setDraft(emptyDraft);
+    setAttachmentDraft(null);
+    setPreparing(false);
+  }
+
+  function select(id: string | null) {
+    discardDraft();
+    act(() => chat.select(id));
+  }
+
+  async function chooseAttachment(file: File) {
+    const revision = draftRevision.current;
+    setPreparing(true);
+    setActionError("");
+    try {
+      const mime = documentMime(file.name);
+      if (mime && !chat.model?.files) throw new Error("当前助手暂不支持读取文件，可以切换到支持文件的助手。");
+      if (!mime && !chat.model?.vision) throw new Error("当前助手暂不支持图片，请选择 PDF、TXT、CSV 或 Markdown 文件。");
+      const attachment = mime ? await prepareDocument(file, mime) : await prepareImage(file);
+      if (draftRevision.current === revision) setAttachmentDraft(attachment);
+    } catch (error) {
+      if (draftRevision.current === revision) setActionError(errorText(error));
+    } finally {
+      if (draftRevision.current === revision) setPreparing(false);
+    }
+  }
+
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (!canSend || !accepts) return;
+    const files = event.clipboardData?.files;
+    if (files && files.length > 0) {
+      const file = files[0];
+      if (file.type.startsWith("image/") || documentMime(file.name)) {
+        event.preventDefault();
+        void chooseAttachment(file);
+      }
+    }
+  }
+
+  async function selectImageForEdit(image: ChatImage, generated?: boolean) {
+    const revision = draftRevision.current;
+    setOverlay(null);
+    setPreparing(true);
+    try {
+      const blob = await imageFiles.exportBlob(image, !generated);
+      if (revision !== draftRevision.current) return;
+      await chooseAttachment(new File([blob], image.name, { type: blob.type }));
+      if (revision === draftRevision.current) input.current?.focus();
+    } catch {
+      if (revision === draftRevision.current) {
+        setPreparing(false);
+        setActionError("找不到这张图片，请重新选择。");
+      }
+    }
+  }
+
+  function handleDragOver(event: DragEvent<HTMLFormElement>) {
+    if (!canSend || !accepts) return;
+    if (event.dataTransfer.types.includes("Files")) {
+      event.preventDefault();
+      if (!dragging) setDragging(true);
+    }
+  }
+
+  function handleDrop(event: DragEvent<HTMLFormElement>) {
+    setDragging(false);
+    if (!canSend || !accepts) return;
+    const file = event.dataTransfer.files?.[0];
+    if (file) {
+      event.preventDefault();
+      void chooseAttachment(file);
+    }
+  }
+
+  function showSettings() {
+    voice.cancelRecording();
+    voice.stopSpeech();
+    setActionError("");
+    setUsage(null);
+    setUsageError("");
+    setOverlay("settings");
+    if (chat.token) void fetchUsage(chat.token).then(setUsage).catch(() => setUsageError("暂不可用"));
+  }
+
+  async function sendMessage(text: string, regenerate = false, attachment?: PreparedImage | PreparedDocument, fromVoice = false, continueIncomplete = false) {
+    voice.stopSpeech();
+    const sent = await chat.send(text, regenerate, attachment, continueIncomplete);
+    if (!fromVoice || !sent || !sent.reply?.text.trim() || sent.reply.imageGeneration || !chat.model?.voice || document.hidden ||
+        overlayRef.current) return sent;
+    const { voice: selectedVoice, voiceAutoplay } = voicePreferences.current;
+    if (voiceAutoplay === "voice") {
+      void voice.play(sent.reply.id, sent.reply.text, selectedVoice);
+    }
+    return sent;
+  }
+
+  function submit() {
+    if (!canSend || !hasDraft) return;
+    const value = draft;
+    const attachment = attachmentDraft;
+    const revision = draftRevision.current;
+    setDraft(emptyDraft);
+    setAttachmentDraft(null);
+    setActionError("");
+    void sendMessage(value.text, false, attachment ?? undefined, value.fromVoice).then((sent) => {
+      if (!sent && draftRevision.current === revision) {
+        setDraft((current) => current.text ? current : value);
+        setAttachmentDraft((current) => current ?? attachment);
+      }
+    });
+  }
+
+  function suggest(text: string) {
+    setDraft({ text, fromVoice: false });
+    requestAnimationFrame(() => {
+      const field = input.current;
+      if (field) {
+        field.focus();
+        field.setSelectionRange(text.length, text.length);
+      }
+    });
+  }
+
+  const uploading = chat.phase === "uploading";
+  const activeRun = chat.busyId !== null && (chat.busyId === chat.activeId || (chat.activeId === null && uploading));
+  const draftImage = attachmentDraft && "image" in attachmentDraft ? attachmentDraft : null;
+  const draftDocument = attachmentDraft && "document" in attachmentDraft ? attachmentDraft.document : null;
+  const incompatible = Boolean((draftImage && !chat.model?.vision) || (draftDocument && !chat.model?.files));
+  const speechLoading = Boolean(voice.playback && !voice.playback.url);
+  const awaitingReply = Boolean(chat.messages[chat.messages.length - 1]?.resumeRequestId);
+  const canSend = Boolean(chat.config && chat.model && !chat.busyId && !chat.loadingHistory && !chat.contextFull &&
+    !preparing && !incompatible && !voice.capture && !speechLoading && !awaitingReply);
+  const canRecord = !chat.busyId && !chat.loadingHistory && !chat.contextFull && !preparing && !speechLoading && !awaitingReply;
+  const hasDraft = Boolean(draft.text.trim() || attachmentDraft);
+  const accepts = [
+    chat.model?.vision ? "image/jpeg,image/png,image/webp" : "",
+    chat.model?.files ? "application/pdf,text/plain,text/csv,application/csv,text/markdown,.pdf,.txt,.csv,.md,.markdown" : "",
+  ].filter(Boolean).join(",");
+  const searchOptions = chat.model?.searchModes ?? ["off"];
+  const search = searchOptions.includes(chat.preferences.searchMode) ? chat.preferences.searchMode : searchOptions[0];
+  const searchEnabled = search !== "off";
+  const hasReasoningChoices = Boolean(chat.model && chat.model.reasoningEfforts.length > 1);
+  const close = () => {
+    if (voice.playback?.id === voicePreviewId) voice.stopSpeech();
+    setOverlay(null);
+  };
+  const unavailableModel = Boolean(chat.config && chat.activeId && !chat.model && !chat.loadingHistory);
+  const error = actionError || (unavailableModel ? "此对话绑定的模型暂不可用，可以开启新对话继续。" :
+    chat.contextFull ? "这段对话内容已经比较长了，请开启新对话继续聊。" : chat.notice);
+  const composerPlaceholder = chat.contextFull
+    ? "这段对话已满，请开启新对话继续"
+    : "询问 KuroChat";
+
+  if (updates.starting || updates.release) {
+    return (
+      <main className="pair-screen" aria-live="polite">
+        <div className="status-card update-required">
+          <div className="pair-halo"><BrandMark size="lg" /></div>
+          {updates.release ? <>
+            <h2>请更新 KuroChat</h2>
+            <p>安装 {updates.release.versionName} 后继续使用。</p>
+            {updates.release.notes && <p className="update-notes">{updates.release.notes}</p>}
+            <button type="button" className="primary-button" disabled={updates.checking || updates.progress !== null}
+              onClick={() => void updates.install()}>
+              {updates.progress === null ? "下载安装" : updates.progress === 100 ? "正在验证安装包…" : `正在下载 ${updates.progress}%`}
+            </button>
+            {updates.status && <p role="status">{updates.status}</p>}
+            <button type="button" className="text-link-button" disabled={updates.checking || updates.progress !== null}
+              onClick={() => void updates.check(true)}>{updates.checking ? "正在检查…" : "重新检查"}</button>
+          </> : <p className="loading-line"><LoaderCircle size={17} className="spin" aria-hidden="true" /><span>正在检查应用版本…</span></p>}
+        </div>
+      </main>
+    );
+  }
+
+  if (!chat.ready) {
+    return (
+      <main className="pair-screen" aria-live="polite">
+        <div className="status-card">
+          <div className="pair-halo"><BrandMark size="lg" /></div>
+          {chat.startupError ? (
+            <>
+              <h2>暂时无法打开聊天记录</h2>
+              <p>{chat.startupError}</p>
+              <button type="button" className="primary-button" onClick={() => void chat.initialize()}>重新打开</button>
+            </>
+          ) : (
+            <>
+              <p className="loading-line"><LoaderCircle size={17} className="spin" aria-hidden="true" /><span>正在打开 KuroChat…</span></p>
+            </>
+          )}
+        </div>
+      </main>
+    );
+  }
+
+  if (!chat.token) return <Pairing pair={chat.pair} />;
+
+  return (
+    <main className="chat-app">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="topbar-left">
+            <button type="button" className="top-circle-btn" aria-label="打开历史对话" onClick={() => setOverlay("history")}>
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M3.5 7.25H16.5M3.5 12.75H11.5" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+              </svg>
+            </button>
+          </div>
+
+          <div className="top-center">
+            <button
+              type="button"
+              className="model-pill"
+              aria-label={chat.activeId ? "查看当前对话助手与思考深度" : "切换聊天助手"}
+              disabled={Boolean(chat.busyId) || !chat.config || !chat.model}
+              onClick={() => setOverlay(chat.activeId ? "info" : "models")}
+            >
+              <span className="model-pill-name">{chat.model?.label ?? "KuroChat"}</span>
+              {hasReasoningChoices && chat.reasoningEffort !== "default" && (
+                <span className="model-pill-tag">{effortMeta[chat.reasoningEffort].short}</span>
+              )}
+              {chat.config && chat.model && <ChevronDown size={15} strokeWidth={2} className="model-pill-arrow" />}
+            </button>
+          </div>
+
+          <div className="topbar-actions">
+            <button type="button" className={chat.activeId ? "top-circle-btn desktop-only" : "top-circle-btn"}
+              aria-label="打开设置" onClick={showSettings}>
+              <Settings size={19} strokeWidth={1.85} />
+            </button>
+            {chat.activeId && (
+              <button type="button" className="top-circle-btn" aria-label="开启新对话" onClick={() => select(null)}>
+                <SquarePen size={19} strokeWidth={1.85} />
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {chat.connectionError && (
+        <div className="connection-bar warn" role="status">
+          <WifiOff size={15} strokeWidth={2} aria-hidden="true" />
+          <span>{chat.connectionError}</span>
+          <button type="button" onClick={chat.reconnect}>重新连接</button>
+        </div>
+      )}
+      {!chat.config && !chat.connectionError && (
+        <div className="connection-bar" role="status">
+          <LoaderCircle size={15} className="spin" aria-hidden="true" />
+          <span>正在连接服务…</span>
+        </div>
+      )}
+      {chat.config && chat.activeId && !chat.model && (
+        <div className="connection-bar warn" role="status">
+          <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
+          <span>这段对话原先使用的助手暂不可用</span>
+          <button type="button" onClick={() => select(null)}>开启新对话</button>
+        </div>
+      )}
+
+      <ChatContent
+        messages={chat.messages}
+        conversationId={chat.activeId}
+        phase={chat.phase}
+        busyId={chat.busyId}
+        ready={Boolean(chat.model) && !chat.loadingHistory && !voice.capture && !speechLoading}
+        contextFull={chat.contextFull}
+        model={chat.model}
+        token={chat.token}
+        imageReady={Boolean(chat.model?.chatImageGeneration)}
+        searchReady={searchEnabled}
+        playback={chat.model?.voice ? voice.playback : null}
+        stopPlayback={voice.stopSpeech}
+        suggest={suggest}
+        openImage={(image, generated) => { setViewImage({ image, generated }); setOverlay("image"); }}
+        openModels={() => { if (chat.config && !chat.busyId) setOverlay("models"); }}
+        regenerate={(prompt) => void sendMessage(prompt, true)}
+        continueReply={() => void sendMessage("请接着上一条回复继续写。", false, undefined, false, true)}
+      />
+
+      <div className="composer-area">
+        {error && (
+          <div className={actionError ? "composer-banner error" : "composer-banner"} role="status">
+            <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
+            <span className="banner-text">{error}</span>
+            {!actionError && (chat.contextFull || (chat.activeId && chat.contextLimited)) && (
+              <button type="button" className="banner-action" onClick={() => select(null)}>开启新对话</button>
+            )}
+            {actionError && (
+              <button type="button" className="banner-dismiss" aria-label="关闭提示" onClick={() => setActionError("")}>
+                <X size={14} strokeWidth={2.2} />
+              </button>
+            )}
+          </div>
+        )}
+        {uploading && (
+          <div className="composer-banner" role="status">
+            <LoaderCircle size={15} className="spin" aria-hidden="true" />
+            <span className="banner-text">正在上传文件并读取内容…</span>
+          </div>
+        )}
+        {chat.busyId && !activeRun && !uploading && (
+          <div className="composer-banner" role="status">
+            <LoaderCircle size={15} className="spin" aria-hidden="true" />
+            <span className="banner-text">另一个对话正在回复中，请稍候…</span>
+          </div>
+        )}
+        {preparing && (
+          <div className="composer-banner" role="status">
+            <LoaderCircle size={15} className="spin" aria-hidden="true" />
+            <span className="banner-text">正在整理附件…</span>
+          </div>
+        )}
+        {voice.capture && (
+          <div className={voice.capture === "recording" ? "composer-banner voice-bar recording" : "composer-banner voice-bar"} role="status">
+            <div className="voice-bar-left">
+              {voice.capture === "recording" ? (
+                <>
+                  <span className="voice-waves" aria-hidden="true"><i /><i /><i /></span>
+                  <span>正在聆听</span>
+                  <span className={recordSeconds >= voiceMaxSeconds - 10 ? "voice-timer warn" : "voice-timer"}>
+                    {formatDuration(recordSeconds)} / {formatDuration(voiceMaxSeconds)}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <LoaderCircle size={15} className="spin" aria-hidden="true" />
+                  <span>{voice.capture === "transcribing" ? "正在把语音转为文字…" : "正在打开麦克风…"}</span>
+                </>
+              )}
+            </div>
+            <div className="voice-bar-actions">
+              {voice.capture === "recording" && (
+                <button type="button" className="voice-done-btn" onClick={() => void voice.finish()}>说完了</button>
+              )}
+              <button type="button" className="banner-action muted" onClick={voice.cancelRecording}>取消</button>
+            </div>
+          </div>
+        )}
+        {incompatible && chat.model && (
+          <div className="composer-banner error" role="status">
+            <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
+            <span className="banner-text">当前助手不支持这个附件，请切换助手或先移除附件。</span>
+          </div>
+        )}
+
+        <form
+          className={dragging ? "composer dragging" : "composer"}
+          onSubmit={(event) => { event.preventDefault(); submit(); }}
+          onDragOver={handleDragOver}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+        >
+          {draftImage && (
+            <div className="draft-chip">
+              <button
+                type="button"
+                className="draft-image-btn"
+                aria-label={`预览待发送图片 ${draftImage.image.name}`}
+                onClick={() => { setViewImage({ image: draftImage.image, jpeg: draftImage.jpeg }); setOverlay("image"); }}
+              >
+                <span className="draft-image-thumb"><ImagePreview image={draftImage.image} jpeg={draftImage.jpeg} /></span>
+                <span className="draft-chip-name">{draftImage.image.name}</span>
+              </button>
+              <button className="draft-remove" type="button" aria-label="移除图片" onClick={() => setAttachmentDraft(null)}>
+                <X size={15} strokeWidth={2.2} />
+              </button>
+            </div>
+          )}
+          {draftDocument && (
+            <div className="draft-chip doc">
+              <DocumentBadge document={draftDocument} />
+              <button className="draft-remove" type="button" aria-label="移除文件" onClick={() => setAttachmentDraft(null)}>
+                <X size={15} strokeWidth={2.2} />
+              </button>
+            </div>
+          )}
+
+          <textarea
+            ref={input}
+            value={draft.text}
+            onChange={(event) => {
+              const text = event.currentTarget.value;
+              setDraft({ text, fromVoice: Boolean(text.trim()) && draft.fromVoice });
+            }}
+            onPaste={handlePaste}
+            rows={1}
+            maxLength={16400}
+            disabled={chat.contextFull || unavailableModel}
+            placeholder={composerPlaceholder}
+            aria-label="输入消息"
+            enterKeyHint="enter"
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !Capacitor.isNativePlatform()) {
+                event.preventDefault();
+                submit();
+              }
+            }}
+          />
+
+          <div className="composer-actions">
+            <div className="composer-tools">
+              {accepts && (
+                <>
+                  <input ref={attachmentInput} type="file" hidden accept={accepts} onChange={(event) => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = "";
+                    if (file) void chooseAttachment(file);
+                  }} />
+                  <button
+                    className="tool-icon-btn plus-btn"
+                    type="button"
+                    title={chat.model?.files ? "添加图片或文件" : "添加图片"}
+                    aria-label={chat.model?.files ? "添加图片或文件" : "添加图片"}
+                    disabled={!canSend}
+                    onClick={() => attachmentInput.current?.click()}
+                  >
+                    <Plus size={20} strokeWidth={1.9} />
+                  </button>
+                </>
+              )}
+
+              {searchOptions.length > 1 && (
+                <button
+                  className={searchEnabled ? "tool-pill search-on" : "tool-pill"}
+                  type="button"
+                  aria-pressed={searchEnabled}
+                  title={searchEnabled ? "已开启联网搜索，点击关闭" : "点击开启联网搜索"}
+                  aria-label={searchEnabled ? "关闭联网搜索" : "开启联网搜索"}
+                  disabled={Boolean(chat.busyId) || chat.contextFull}
+                  onClick={() => {
+                    const next = searchEnabled
+                      ? "off"
+                      : (searchOptions.includes("auto") ? "auto" : searchOptions.find((mode) => mode !== "off") ?? "off");
+                    void chat.savePreferences({ ...chat.preferences, searchMode: next }).catch((error) => setActionError(errorText(error)));
+                  }}
+                >
+                  <Globe2 size={15} strokeWidth={1.9} />
+                  <span>联网搜索</span>
+                </button>
+              )}
+
+              {hasReasoningChoices && (
+                <button
+                  className={chat.reasoningEffort === "default" ? "tool-pill" : "tool-pill on"}
+                  type="button"
+                  title={`思考深度：${effortMeta[chat.reasoningEffort].label}`}
+                  aria-label={`思考深度：${effortMeta[chat.reasoningEffort].label}`}
+                  disabled={Boolean(chat.busyId) || chat.contextFull}
+                  onClick={() => setOverlay("reasoning")}
+                >
+                  <Lightbulb size={15} strokeWidth={1.9} />
+                  <span>{effortMeta[chat.reasoningEffort].short}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="composer-right">
+              {draft.text.length > 12000 && (
+                <span className="char-count" aria-live="polite">{draft.text.length}/16400</span>
+              )}
+              {chat.model?.voice && (
+                <button
+                  className={voice.capture === "recording" ? "tool-icon-btn voice-mic recording" : "tool-icon-btn voice-mic"}
+                  type="button"
+                  title={voice.capture === "recording" ? "停止录音并转为文字" : "按一下说话输入"}
+                  aria-label={voice.capture === "recording" ? "停止录音并转为文字" : "语音输入"}
+                  disabled={!canRecord || voice.capture === "requesting" || voice.capture === "transcribing"}
+                  onClick={() => void (voice.capture === "recording" ? voice.finish() : voice.record())}
+                >
+                  {voice.capture === "recording" ? <Square size={15} fill="currentColor" /> : <Mic size={19} strokeWidth={1.9} />}
+                </button>
+              )}
+              {activeRun ? (
+                <button className="send-button stop" type="button" aria-label="停止回复" title="停止回复" onClick={chat.stop}>
+                  <Square size={15} fill="currentColor" />
+                </button>
+              ) : (
+                <button className="send-button" type="submit" aria-label="发送消息" title="发送消息" disabled={!canSend || !hasDraft}>
+                  <ArrowUp size={20} strokeWidth={2.3} />
+                </button>
+              )}
+            </div>
+          </div>
+        </form>
+      </div>
+
+      {renderPanel("history",
+        <HistoryPanel
+          conversations={chat.conversations}
+          activeId={chat.activeId}
+          device={chat.config?.device.label}
+          connected={Boolean(chat.config) && !chat.connectionError}
+          close={close}
+          select={select}
+          settings={showSettings}
+          action={(item) => { setManaged(item); setOverlay("manage"); }}
+        />,
+      )}
+      {chat.config && !chat.activeId && renderPanel("models",
+        <ModelPanel
+          models={chat.config.models}
+          current={chat.model?.key}
+          defaultKey={chat.defaultModel?.key}
+          close={close}
+          choose={(key) => act(() => chat.chooseModel(key))}
+        />,
+      )}
+      {chat.model && renderPanel("info",
+        <ConversationInfoPanel
+          model={chat.model}
+          reasoningEffort={chat.reasoningEffort}
+          busy={Boolean(chat.busyId)}
+          chooseReasoning={(effort) => {
+            void chat.chooseReasoning(effort).catch((error) => { setActionError(errorText(error)); close(); });
+          }}
+          startNewChat={() => {
+            discardDraft();
+            act(() => chat.select(null), "models");
+          }}
+          close={close}
+        />,
+      )}
+      {chat.model && chat.model.reasoningEfforts.length > 1 && renderPanel("reasoning",
+        <ReasoningPanel
+          efforts={chat.model.reasoningEfforts}
+          current={chat.reasoningEffort}
+          activeConversation={Boolean(chat.activeId)}
+          busy={Boolean(chat.busyId)}
+          choose={(effort) => {
+            void chat.chooseReasoning(effort).catch((error) => { setActionError(errorText(error)); close(); });
+          }}
+          close={close}
+        />,
+      )}
+      {renderPanel("settings",
+        <SettingsPanel
+          preferences={chat.preferences}
+          models={chat.config?.models ?? []}
+          model={chat.model}
+          activeConversation={Boolean(chat.activeId)}
+          defaultModelKey={chat.defaultModel?.key}
+          device={chat.config?.device.label}
+          usage={usage}
+          usageError={usageError}
+          busy={Boolean(chat.busyId)}
+          close={close}
+          reasoningEffort={chat.reasoningEffort}
+          chooseReasoning={(effort) => {
+            void chat.chooseReasoning(effort).catch((error) => { setActionError(errorText(error)); close(); });
+          }}
+          voicePreview={{
+            play: () => voice.preview(chat.preferences.voice),
+            playback: voice.playback?.id === voicePreviewId ? voice.playback : null,
+            error: actionError,
+          }}
+          save={(preferences) => {
+            if (preferences.voice !== chat.preferences.voice || preferences.voiceAutoplay !== chat.preferences.voiceAutoplay) voice.stopSpeech();
+            void chat.savePreferences(preferences).catch((error) => { setActionError(errorText(error)); close(); });
+          }}
+          instructions={() => setOverlay("instructions")}
+          renameDevice={() => setOverlay("device-name")}
+          backup={Capacitor.getPlatform() === "android" ? () => setOverlay("backup") : undefined}
+          checkUpdates={updates.supported ? () => { setOverlay("update"); void updates.check(true); } : undefined}
+          clear={() => setOverlay("clear")}
+          disconnect={() => setOverlay("disconnect")}
+        />,
+      )}
+      {updates.supported && renderPanel("update",
+        <Panel title="应用更新" subtitle={updates.version ? `当前版本 ${updates.version}` : undefined} close={close}>
+          <div className="update-panel">
+            {updates.status && <p role="status">{updates.status}</p>}
+            <button type="button" className="text-link-button" disabled={updates.checking}
+              onClick={() => void updates.check(true)}>{updates.checking ? "正在检查…" : "重新检查"}</button>
+          </div>
+        </Panel>,
+      )}
+      {chat.config && renderPanel("device-name",
+        <DeviceNamePanel value={chat.config.device.label} close={() => setOverlay("settings")} save={chat.renameDevice} />,
+      )}
+      {renderPanel("instructions",
+        <InstructionsPanel
+          value={chat.preferences.customInstructions}
+          close={() => setOverlay("settings")}
+          save={(customInstructions) => chat.savePreferences({ ...chat.preferences, customInstructions })}
+        />,
+      )}
+      {renderPanel("backup",
+        <BackupPanel
+          close={() => setOverlay("settings")}
+          setBusy={(value) => { backupRunning.current = value; }}
+          save={storage.exportBackup}
+          restore={chat.restoreBackup}
+        />,
+      )}
+      {managed && renderPanel("manage",
+        <ManagePanel
+          item={managed}
+          busy={chat.busyId === managed.id}
+          close={() => setOverlay("history")}
+          rename={(value) => act(() => chat.rename(managed.id, value), "history")}
+          remove={() => setOverlay("delete")}
+        />,
+      )}
+      {managed && renderPanel("delete",
+        <ConfirmPanel
+          title="删除这条对话？"
+          description="删除后，本机保存的这条对话内容和相关附件都将移除，无法恢复。"
+          confirmLabel="确认删除"
+          close={() => setOverlay("manage")}
+          confirm={() => act(async () => {
+            await chat.remove(managed.id);
+            if (chat.activeId === managed.id) discardDraft();
+          }, "history")}
+        />,
+      )}
+      {renderPanel("clear",
+        <ConfirmPanel
+          title="清空全部聊天记录？"
+          description="这台设备上的所有对话历史与本地图片、文件都将被清空，操作后无法恢复。"
+          confirmLabel="确认清空"
+          close={() => setOverlay("settings")}
+          confirm={() => act(async () => { await chat.clear(); discardDraft(); })}
+        />,
+      )}
+      {renderPanel("disconnect",
+        <ConfirmPanel
+          title="解除本机配对？"
+          description="解除后将退出当前连接，下次使用时需要向家人索取新的配对码。"
+          confirmLabel="确认解除"
+          close={() => setOverlay("settings")}
+          confirm={() => act(async () => { await chat.disconnect(); discardDraft(); })}
+        />,
+      )}
+      {viewImage && renderPanel("image",
+        <ImageLightbox {...viewImage} close={close}
+          edit={chat.model?.imageEditing && canSend && !viewImage.jpeg
+            ? () => void selectImageForEdit(viewImage.image, viewImage.generated) : undefined} />,
+      )}
+    </main>
+  );
+}

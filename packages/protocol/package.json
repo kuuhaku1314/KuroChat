@@ -1,0 +1,21 @@
+{
+  "name": "@kuroneko/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./citations": "./src/citations.ts",
+    "./artifacts": "./src/artifacts.ts",
+    "./android-release": "./src/android-release.ts",
+    "./context-budget": "./src/context-budget.ts",
+    "./documents": "./src/documents.ts",
+    "./images": "./src/images.ts",
+    "./voice": "./src/voice.ts",
+    "./web-images": "./src/web-images.ts",
+    "./sse": "./src/sse.js"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}

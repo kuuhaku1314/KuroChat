@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "regions": ["sin1"],
+  "fluid": true,
+  "functions": {
+    "api/openai-responses.js": {
+      "maxDuration": 180,
+      "supportsCancellation": true
+    }
+  }
+}

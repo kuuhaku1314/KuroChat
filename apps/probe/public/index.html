@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <title>网络自检 · KuroChat</title>
+    <link rel="stylesheet" href="/probe.css">
+    <script type="module" src="/page.js"></script>
+  </head>
+  <body>
+    <main>
+      <header class="brand">
+        <span class="brand-mark" aria-hidden="true"><span></span></span>
+        <span>KuroChat</span>
+      </header>
+      <section aria-labelledby="title" class="intro">
+        <h1 id="title">网络自检</h1>
+        <p>检查这部手机能否连接服务，并持续接收流式回复。测试只发送固定样本。</p>
+      </section>
+
+      <form id="settings" class="card">
+        <label id="token-field" class="field">
+          <span>测试口令</span>
+          <input id="token" type="text" inputmode="text" autocapitalize="none" autocorrect="off"
+            autocomplete="off" spellcheck="false" maxlength="128" placeholder="长按粘贴测试口令">
+        </label>
+        <div class="fields">
+          <label class="field">
+            <span>当前网络</span>
+            <select id="network">
+              <option value="unspecified">未标记</option>
+              <option value="wifi">Wi-Fi</option>
+              <option value="cellular">移动数据</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>测试时长</span>
+            <select id="duration">
+              <option value="120">2 分钟</option>
+              <option value="300">5 分钟</option>
+            </select>
+          </label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="primary" id="start">开始自检</button>
+          <button type="button" id="stop" hidden>停止</button>
+        </div>
+      </form>
+
+      <section class="card results" aria-labelledby="results-title">
+        <div class="row">
+          <h2 id="results-title">测试结果</h2>
+          <button type="button" id="save" class="compact" disabled>导出 JSON</button>
+        </div>
+        <dl class="steps">
+          <div><dt>HTTPS 连接</dt><dd id="health">待测试</dd></div>
+          <div><dt>POST 请求</dt><dd id="post">待测试</dd></div>
+          <div><dt>SSE 首事件</dt><dd id="first">待测试</dd></div>
+        </dl>
+        <div class="row progress-label">
+          <label for="progress">已收到的流事件</label>
+          <output id="count">0 / 120</output>
+        </div>
+        <progress id="progress" value="0" max="120"></progress>
+        <dl class="stats">
+          <div><dt>P95 间隔</dt><dd id="interval">—</dd></div>
+          <div><dt>最长间隔</dt><dd id="longest">—</dd></div>
+          <div><dt>断开次数</dt><dd id="disconnects">—</dd></div>
+        </dl>
+        <p id="status" class="status" role="status">测试时请保持页面在前台。</p>
+        <noscript><p>请启用 JavaScript 后再测试。</p></noscript>
+      </section>
+    </main>
+  </body>
+</html>

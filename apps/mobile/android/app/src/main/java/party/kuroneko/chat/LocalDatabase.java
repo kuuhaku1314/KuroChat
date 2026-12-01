@@ -1,0 +1,48 @@
+package party.kuroneko.chat;
+
+import android.content.Context;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+
+final class LocalDatabase extends SQLiteOpenHelper {
+    LocalDatabase(Context context) {
+        this(context, "kuroneko-chat.db");
+    }
+
+    LocalDatabase(Context context, String name) {
+        super(context, name, null, 10);
+    }
+
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        db.setForeignKeyConstraintsEnabled(true);
+    }
+
+    @Override
+    public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+                + "model_key TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+                + "reasoning_effort TEXT, custom_instructions TEXT)");
+        db.execSQL("CREATE TABLE messages (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "id TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, "
+                + "role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, "
+                + "status TEXT NOT NULL CHECK (status IN ('completed','streaming','interrupted','stopped','failed')), "
+                + "error TEXT, created_at INTEGER NOT NULL, image_json TEXT, citations_json TEXT, document_json TEXT, "
+                + "image_generation INTEGER NOT NULL DEFAULT 0, reasoning_effort TEXT, resume_request_id TEXT, artifacts_json TEXT)");
+        db.execSQL("CREATE INDEX message_thread ON messages (conversation_id, ordinal)");
+        db.execSQL("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    }
+
+    @Override
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE messages ADD COLUMN image_json TEXT");
+        if (oldVersion < 3) db.execSQL("ALTER TABLE messages ADD COLUMN citations_json TEXT");
+        if (oldVersion < 4) db.execSQL("ALTER TABLE messages ADD COLUMN document_json TEXT");
+        if (oldVersion < 5) db.execSQL("ALTER TABLE messages ADD COLUMN image_generation INTEGER NOT NULL DEFAULT 0");
+        if (oldVersion < 6) db.execSQL("ALTER TABLE messages ADD COLUMN reasoning_effort TEXT");
+        if (oldVersion < 7) db.execSQL("ALTER TABLE conversations ADD COLUMN reasoning_effort TEXT");
+        if (oldVersion < 8) db.execSQL("ALTER TABLE messages ADD COLUMN resume_request_id TEXT");
+        if (oldVersion < 9) db.execSQL("ALTER TABLE conversations ADD COLUMN custom_instructions TEXT");
+        if (oldVersion < 10) db.execSQL("ALTER TABLE messages ADD COLUMN artifacts_json TEXT");
+    }
+}

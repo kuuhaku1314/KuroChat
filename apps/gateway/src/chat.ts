@@ -1,0 +1,387 @@
+import { chatRequestSchema, requestIdSchema } from "@kuroneko/protocol";
+import type { ChatEvent, ChatRequest, Usage } from "@kuroneko/protocol";
+import type { Artifact } from "@kuroneko/protocol/artifacts";
+import { attachmentContextUnits, customInstructionsContextUnits, messageContextUnits, textContextLimit } from "@kuroneko/protocol/context-budget";
+import { imageChunkBytes, imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
+import type { WebImageEditRecipe } from "@kuroneko/protocol/web-images";
+import { stream } from "hono/streaming";
+import { resolveAttachment } from "./attachments.ts";
+import { artifactKey, artifactMetadata, isTextArtifact, readArtifactTexts, saveArtifact } from "./artifacts.ts";
+import { fail, gatewayError } from "./context.ts";
+import type { GatewayContext, GatewayEnv } from "./context.ts";
+import { validInlineImage } from "./inline-image.ts";
+import { editingSource } from "./image-edit.ts";
+import { modelGrant } from "./model-access.ts";
+import { createSandbox, deleteSandbox, retrieveOutputFile, stageArtifact } from "./openai-artifacts.ts";
+import { createOpenAIFiles } from "./openai-files.ts";
+import { openAIFetch } from "./openai-relay.ts";
+import { webImageCatalog } from "./openai-web-image-inspection.ts";
+import { ProviderError } from "./provider.ts";
+import type { ChatProvider, ProviderEvent, ProviderImageSource, ResolvedDocument } from "./provider.ts";
+import { availableProviders } from "./providers.ts";
+import { claimChatImage, extendChatReservation, reserve, settle } from "./repository.ts";
+
+const encoder = new TextEncoder();
+const searchReservationUnits = 8_192;
+const imageToolReservationUnits = 512;
+
+export type ReplyInput = {
+  deviceId: string;
+  request: ChatRequest;
+  inputBytes: number;
+  documents: [string, ResolvedDocument][];
+  artifacts?: Artifact[];
+  artifactTextBudget?: number;
+  webImageReadLimit?: number;
+  webImageEditing?: boolean;
+  webImageRoundUnits?: number;
+  units: number;
+};
+
+export const generationLimitMs = 150_000;
+const sandboxLimitMs = 120_000;
+
+export async function runReply(
+  env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, artifactTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, units }: ReplyInput,
+  controller: AbortController, emit: (event: ChatEvent) => void | Promise<unknown>,
+) {
+  const messageId = crypto.randomUUID();
+  const requestId = request.requestId;
+  const { DB: db } = env;
+  const retry = request.webImageEditRetry;
+  let usage: Usage | undefined = retry ? { inputTokens: 0, outputTokens: 0 } : undefined;
+  let settled = false;
+  const staged: string[] = [];
+  let sandboxId: string | undefined;
+  let sandboxTimeout: ReturnType<typeof setTimeout> | undefined;
+  const started = Date.now();
+  const timeout = setTimeout(() => controller.abort(new DOMException("Generation timed out", "TimeoutError")), generationLimitMs);
+  const { signal } = controller;
+  try {
+    await emit({ event: "start", data: { requestId, messageId, modelKey: request.modelKey } });
+    const provider = availableProviders(env).find(({ model }) => model.key === request.modelKey);
+    if (!provider) throw new ProviderError("UNKNOWN_MODEL", "该模型当前不可用。");
+    const bucket = request.fileOutput && provider.model.fileOutput ? env.ARTIFACTS : undefined;
+    const key = bucket && modelGrant(request.modelKey) === "openai" ? env.OPENAI_API_KEY?.trim() : undefined;
+    const fetcher = key ? openAIFetch(env) : fetch;
+    const readLimit = provider.model.webImageReading ? webImageReadLimit ?? 0 : 0;
+    const job = { request, messageId, inputBytes, documents: new Map(documents),
+      webImageReadLimit: readLimit,
+      webImageEditing: Boolean(webImageEditing && canEditWebImages(provider, request)),
+      reserveWebImageRead: readLimit && webImageRoundUnits !== undefined ? async (count: number) => {
+        signal.throwIfAborted();
+        if (!Number.isSafeInteger(count) || count < 1 || count > readLimit) return false;
+        return extendChatReservation(db, deviceId, requestId, request.modelKey, units,
+          webImageRoundUnits + count * imageContextUnits, Number(env.GLOBAL_DAILY_UNITS), Date.now());
+      } : undefined,
+      artifacts: new Map(artifacts?.map((artifact) => [artifact.id, artifact])),
+      readArtifactTexts: bucket && artifactTextBudget !== undefined ? (ids: string[], signal: AbortSignal) =>
+        readArtifactTexts(bucket, deviceId, request.conversationId, ids.map((id) => artifacts?.find((file) => file.id === id)), artifactTextBudget, signal) : undefined,
+      stageArtifact: bucket && key ? async (id: string, signal: AbortSignal) => {
+        if (!artifacts?.some((artifact) => artifact.id === id)) throw new ProviderError("ARTIFACT_UNAVAILABLE", "引用的文件不可用。");
+        const uploaded = await stageArtifact(key, fetcher, bucket, deviceId, id, signal);
+        staged.push(uploaded);
+        return uploaded;
+      } : undefined,
+      openSandbox: bucket && key ? async (fileIds: string[]) => {
+        signal.throwIfAborted();
+        sandboxTimeout = setTimeout(() => controller.abort(new DOMException("File processing timed out", "TimeoutError")), sandboxLimitMs);
+        sandboxId = await createSandbox(key, fetcher, fileIds);
+        return sandboxId;
+      } : undefined,
+    };
+    if (request.fileOutput && !bucket) throw new ProviderError("FILE_OUTPUT_FORBIDDEN", "该模型暂未开放文件导出。");
+    if (request.editSource !== undefined && !provider.model.imageEditing) throw new ProviderError("IMAGE_EDIT_FORBIDDEN", "该模型暂未开放图片编辑。");
+    if (retry && !provider.model.webImageEditRetry) throw new ProviderError("IMAGE_EDIT_FORBIDDEN", "该模型暂未开放网页图片编辑。");
+    // A saved edit already has the exact brief and source chosen on the first turn.
+    const events: Iterable<ProviderEvent> | AsyncIterable<ProviderEvent> = retry
+      ? [{ event: "done", data: { finishReason: "stop", usage }, imagePrompt: retry.prompt }]
+      : provider.generate(job, signal);
+    for await (const event of events) {
+      signal.throwIfAborted();
+      if (event.event === "done") {
+        usage = event.data.usage;
+        if (event.imagePrompt) {
+          if (!request.imageMode || !provider.generateImage) throw new ProviderError("IMAGE_FORBIDDEN", "这台设备未开通生图。");
+          let source: ProviderImageSource | undefined;
+          let webImageEdit: WebImageEditRecipe | null = retry ?? null;
+          if (event.webEditImageNumber !== undefined) {
+            const number = event.webEditImageNumber;
+            const image = job.webImageEditing && Number.isSafeInteger(number) && number >= 1
+              ? request.webImageReferences?.[number - 1] : undefined;
+            if (!image) throw new ProviderError("IMAGE_EDIT_SOURCE_REQUIRED", "所选网页图片不可用，请重新选择。");
+            webImageEdit = { image, prompt: event.imagePrompt };
+          }
+          if (webImageEdit) {
+            source = { type: "webImage", imageUrl: webImageEdit.image.imageUrl };
+          } else if (event.editImage) {
+            source = editingSource(request);
+            if (!source) throw new ProviderError("IMAGE_EDIT_SOURCE_REQUIRED", "找不到要编辑的图片，请重新选择。");
+          }
+          // Android 0.1.14 drops web references when retrying a reply marked as an image.
+          // Keep an unsuccessful edit eligible for an ordinary retry with the original gallery.
+          await emit({ event: "status", data: { phase: webImageEdit ? "reading_web_images" : "image", webImageEdit } });
+          signal.throwIfAborted();
+          if (!await claimChatImage(db, deviceId, requestId, request.modelKey, Date.now())) {
+            throw new ProviderError("DAILY_IMAGE_QUOTA", "今日生图次数已达上限，或设备的生图权限已变更。");
+          }
+          signal.throwIfAborted();
+          const bytes = await provider.generateImage(event.imagePrompt, signal, source);
+          if (webImageEdit) await emit({ event: "status", data: { phase: "image", webImageEdit } });
+          for (let offset = 0; offset < bytes.length; offset += imageChunkBytes) {
+            signal.throwIfAborted();
+            const chunk = bytes.subarray(offset, offset + imageChunkBytes);
+            await emit({ event: "image", data: { index: offset / imageChunkBytes, base64: btoa(String.fromCharCode(...chunk)) } });
+          }
+          event.data.imageBytes = bytes.length;
+          event.data.webImageEdit = webImageEdit;
+        }
+        if (bucket && (event.outputFiles?.length || event.inlineArtifacts?.length)) {
+          const saved: Artifact[] = [];
+          try {
+            for (const file of event.outputFiles ?? []) {
+              if (!key) throw new ProviderError("ARTIFACT_TRANSFER_FAILED", "暂时无法保存导出文件，请重试。", true);
+              const bytes = await retrieveOutputFile(key, fetcher, file, signal);
+              saved.push(await saveArtifact(bucket, deviceId, request.conversationId, file.name, bytes));
+            }
+            for (const file of event.inlineArtifacts ?? []) {
+              signal.throwIfAborted();
+              saved.push(await saveArtifact(bucket, deviceId, request.conversationId, file.name, file.bytes));
+            }
+          } catch (error) {
+            await Promise.allSettled(saved.map(({ id }) => bucket.delete(artifactKey(deviceId, id))));
+            throw error;
+          }
+          event.data.artifacts = saved;
+        }
+        await settle(db, deviceId, requestId, usage);
+        settled = true;
+        await emit({ event: "done", data: event.data });
+        return;
+      }
+      await emit(event);
+    }
+    throw new Error("Provider ended before done");
+  } catch (cause) {
+    if (cause instanceof ProviderError) usage ??= cause.usage;
+    const error = signal.reason?.name === "TimeoutError"
+      ? gatewayError(requestId, "GENERATION_TIMEOUT", "生成超时，请重试。", true)
+      : signal.aborted
+        ? gatewayError(requestId, "GENERATION_STOPPED", "已停止生成。")
+        : cause instanceof ProviderError
+          ? gatewayError(requestId, cause.code, cause.message, cause.retryable)
+          : gatewayError(requestId, "GENERATION_FAILED", "生成未完成，请重试。", true);
+    if (!settled) {
+      try {
+        await settle(db, deviceId, requestId, usage);
+        settled = true;
+      } catch {
+        console.error(JSON.stringify({ requestId, code: "SETTLEMENT_FAILED" }));
+      }
+    }
+    await emit({ event: "error", data: error });
+  } finally {
+    clearTimeout(timeout);
+    if (sandboxTimeout !== undefined) clearTimeout(sandboxTimeout);
+    const key = env.OPENAI_API_KEY?.trim();
+    if (key && (staged.length || sandboxId)) {
+      const cleanupTransport = openAIFetch(env);
+      const files = createOpenAIFiles(key, request.modelKey, cleanupTransport);
+      const cleanup = await Promise.allSettled([
+        ...(sandboxId ? [deleteSandbox(key, cleanupTransport, sandboxId)] : []),
+        ...staged.map((id) => files.remove(id, AbortSignal.timeout(5000))),
+      ]);
+      if (cleanup.some(({ status }) => status === "rejected")) console.warn(JSON.stringify({ requestId, code: "FILE_CLEANUP_FAILED" }));
+    }
+    console.info(JSON.stringify({ requestId, status: settled && usage ? "completed" : "unknown", elapsedMs: Date.now() - started, usage }));
+  }
+}
+
+function legacyStream(c: GatewayContext, input: ReplyInput) {
+  c.header("Content-Type", "text/event-stream; charset=utf-8");
+  return stream(c, async (writer) => {
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const signal = c.req.raw.signal;
+    writer.onAbort(cancel);
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) cancel();
+    const heartbeat = setInterval(() => { void writer.write(": keep-alive\n\n"); }, 15_000);
+    const task = runReply(c.env, input, controller, (event) => {
+      if (!writer.aborted && !signal?.aborted) return writer.write(replyEvent(event));
+    }).finally(() => {
+      clearInterval(heartbeat);
+      signal?.removeEventListener("abort", cancel);
+    });
+    c.executionCtx.waitUntil(task);
+    await task;
+  });
+}
+
+export function replyEvent({ event, data }: ChatEvent) {
+  return ["event: " + event, "data: " + JSON.stringify(data), "", ""].join("\n");
+}
+
+export async function reserveReply(env: GatewayEnv["Bindings"], { request, deviceId, units }: ReplyInput) {
+  const globalUnits = Number(env.GLOBAL_DAILY_UNITS);
+  if (!Number.isSafeInteger(globalUnits) || globalUnits < 1) throw new Error("Invalid gateway quota configuration");
+  const now = Date.now();
+  const result = await reserve(env.DB, { requestId: request.requestId, deviceId, modelKey: request.modelKey, units, globalUnits, now });
+  if (result === "reserved") return;
+  const errors = {
+    revoked: [401, "DEVICE_UNAUTHORIZED", "请重新配对设备。"],
+    forbidden: [403, "MODEL_FORBIDDEN", "这台设备未开通该模型。"],
+    duplicate: [409, "DUPLICATE_REQUEST", "该请求已提交。"],
+    busy: [409, "GENERATION_IN_PROGRESS", "正在生成回复，请稍后重试。"],
+    quota: [429, "DAILY_QUOTA", "今日额度已达上限。"],
+  } as const;
+  const [status, code, message] = errors[result];
+  return Response.json(gatewayError(request.requestId, code, message, result === "busy"), {
+    status, headers: status === 429 ? { "Retry-After": String(Math.ceil((86_400_000 - now % 86_400_000) / 1_000)) } : undefined,
+  });
+}
+
+function replyStub(c: GatewayContext, requestId: string) {
+  const namespace = c.env.REPLIES;
+  return namespace?.get(namespace.idFromName(c.get("device").id + ":" + requestId));
+}
+
+export async function chatReply(c: GatewayContext) {
+  const parsed = requestIdSchema.safeParse(c.req.param("id"));
+  if (!parsed.success) return fail(c, 400, "INVALID_REQUEST_ID", "回复编号有误。");
+  const requestId = parsed.data;
+  c.set("requestId", requestId);
+  c.header("X-Request-Id", requestId);
+  const stub = replyStub(c, requestId);
+  if (!stub) return fail(c, 404, "REPLY_UNAVAILABLE", "服务端暂存的回复已过期或不存在。");
+  const url = new URL("https://reply.internal/" + requestId);
+  return stub.fetch(url, { method: c.req.method });
+}
+
+
+function canEditWebImages(provider: ChatProvider, request: ChatRequest) {
+  return Boolean(request.webImageReferences?.length && request.imageMode === "auto" && provider.model.webImageEditRetry);
+}
+
+function budgetWebImages(request: ChatRequest, provider: ChatProvider, imageSlots: number, textRoom: number, contextRoom: number) {
+  const images = request.webImageReferences;
+  if (images?.length && modelGrant(request.modelKey) === "openai" && request.imageMode !== "retry") {
+    const editing = canEditWebImages(provider, request);
+    const limit = provider.model.webImageReading ? Math.min(images.length, imageSlots, Math.floor(contextRoom / imageContextUnits)) : 0;
+    for (let count = limit; count >= 0; count--) {
+      const catalogUnits = encoder.encode(webImageCatalog(images, count, editing)).byteLength;
+      if (catalogUnits <= textRoom && catalogUnits + count * imageContextUnits <= contextRoom) {
+        return { count, catalogUnits, editing };
+      }
+    }
+    if (editing) {
+      const catalogUnits = encoder.encode(webImageCatalog(images, 0)).byteLength;
+      if (catalogUnits <= textRoom) return { count: 0, catalogUnits, editing: false };
+    }
+  }
+  // Optional reference metadata must fit before it can be forwarded with the user's question.
+  delete request.webImageReferences;
+  return { count: 0, catalogUnits: 0, editing: false };
+}
+
+export async function chat(c: GatewayContext) {
+  const raw: unknown = await c.req.json().catch(() => null);
+  const parsed = chatRequestSchema.safeParse(raw);
+  if (!parsed.success) return fail(c, 400, "INVALID_CHAT", "聊天请求格式有误，请检查消息和模型设置。");
+
+  const request = parsed.data;
+  c.set("requestId", request.requestId);
+  c.header("X-Request-Id", request.requestId);
+  const provider = availableProviders(c.env).find(({ model }) => model.key === request.modelKey);
+  if (!provider) return fail(c, 400, "UNKNOWN_MODEL", "该模型当前不可用。");
+  const device = c.get("device");
+  if (!device.modelKeys.includes(modelGrant(request.modelKey))) return fail(c, 403, "MODEL_FORBIDDEN", "这台设备未开通该模型。");
+  const model = provider.model;
+  if (!model.imageSearch || request.searchMode === "off") delete request.imageSearch;
+  if (request.fileOutput && !model.fileOutput) return fail(c, 403, "FILE_OUTPUT_FORBIDDEN", "该模型暂未开放文件导出。");
+  if (request.editSource !== undefined && (!model.imageEditing || !validInlineImage(editingSource(request)?.data ?? ""))) {
+    return fail(c, 400, "IMAGE_EDIT_SOURCE_REQUIRED", "找不到可编辑的图片，或图片格式有误。");
+  }
+  const liveSearch = model.liveSearch && request.searchMode !== "off";
+  if (liveSearch && c.req.query("grounding") !== "1") {
+    return fail(c, 400, "UNSUPPORTED_CAPABILITY", "请更新 App 后再使用 Gemini 联网搜索。");
+  }
+  if (request.reasoningEffort === "default" && (!model.reasoningEfforts.includes("default") || !Object.hasOwn(raw as object, "reasoningEffort"))) {
+    request.reasoningEffort = model.defaultReasoningEffort ?? model.reasoningEfforts[0] ?? "default";
+  }
+  const historyEfforts = provider.supportedReasoningEfforts ?? model.reasoningEfforts;
+  if (!model.searchModes.includes(request.searchMode) || !model.reasoningEfforts.includes(request.reasoningEffort) ||
+      request.messages.some(({ reasoningEffort }) => reasoningEffort && reasoningEffort !== "default" && !historyEfforts.includes(reasoningEffort))) {
+    return fail(c, 400, "UNSUPPORTED_CAPABILITY", "该模型不支持所选的搜索或推理设置。");
+  }
+  if (request.imageMode && !model.chatImageGeneration) {
+    return fail(c, 403, "IMAGE_FORBIDDEN", "这台设备未开通聊天生图。");
+  }
+  if (request.webImageEditRetry && !model.webImageEditRetry) {
+    return fail(c, 403, "IMAGE_EDIT_FORBIDDEN", "该模型暂未开放网页图片编辑。");
+  }
+  let inputBytes = 0;
+  let attachmentUnits = 0;
+  let contextImages = 0;
+  const documentIds: string[] = [];
+  for (const message of request.messages) {
+    for (const part of message.parts) {
+      if (part.type === "text") {
+        inputBytes += encoder.encode(part.text).byteLength;
+      } else if (part.type === "inlineImage") {
+        if (!model.vision) return fail(c, 400, "VISION_UNSUPPORTED", "该模型未开放图片问答。");
+        if (!validInlineImage(part.data)) return fail(c, 400, "INVALID_IMAGE", "图片不是有效的 JPEG，或超出了尺寸限制。");
+        attachmentUnits += imageContextUnits;
+        contextImages++;
+      } else {
+        if (!model.files || !provider.files) return fail(c, 400, "FILES_UNSUPPORTED", "该模型未开放文件问答。");
+        documentIds.push(part.attachmentId);
+      }
+    }
+  }
+  const documents = new Map<string, ResolvedDocument>();
+  const distinctIds = [...new Set(documentIds)];
+  const resolved = await Promise.all(distinctIds.map((id) => resolveAttachment(c.env.DB, device.id, id, request.modelKey)));
+  for (let index = 0; index < distinctIds.length; index++) {
+    const document = resolved[index];
+    if (!document) return fail(c, 404, "ATTACHMENT_UNAVAILABLE", "附件需要重新上传。");
+    documents.set(distinctIds[index], document);
+  }
+  for (const id of documentIds) attachmentUnits += documents.get(id)!.inputTokens;
+
+  const textUnits = inputBytes + request.messages.length * messageContextUnits + customInstructionsContextUnits(request.customInstructions);
+  if (textUnits > textContextLimit(model.maxInputBytes, attachmentUnits)) {
+    return attachmentUnits > 0
+      ? fail(c, 413, "FILE_CONTEXT_LIMIT", "附件和聊天上下文超出上限，请拆小文件或新建对话。")
+      : fail(c, 413, "CONTEXT_LIMIT", "聊天上下文已达上限，请新建对话。");
+  }
+
+  const bucket = c.env.ARTIFACTS;
+  const artifacts = bucket && request.artifactReferences?.length ? (await Promise.all([...new Set(request.artifactReferences)]
+    .map((id) => artifactMetadata(bucket, device.id, id, request.conversationId)))).filter((item) => item !== undefined) : undefined;
+  const remainingContext = attachmentContextUnits - textUnits - attachmentUnits;
+  const artifactTextBudget = request.artifactReferences?.length && modelGrant(request.modelKey) === "gemini"
+    ? Math.min(remainingContext, artifacts?.filter((file) => isTextArtifact(file) && file.size <= remainingContext)
+      .reduce((sum, file) => sum + file.size, 0) ?? 0) : undefined;
+  const webImages = budgetWebImages(request, provider, maxContextImages - contextImages,
+    textContextLimit(model.maxInputBytes, attachmentUnits) - textUnits, remainingContext);
+  const initialUnits = textUnits + webImages.catalogUnits + attachmentUnits + (artifactTextBudget ?? 0) + (request.searchMode === "off" ? 0 : searchReservationUnits)
+    + (request.imageMode ? imageToolReservationUnits : 0) + (provider.outputBudget?.(request.reasoningEffort) ?? model.maxOutputTokens);
+  const otherRounds = provider.additionalReservation?.(request, initialUnits, 0) ?? 0;
+  const input: ReplyInput = {
+    deviceId: device.id, request, inputBytes, documents: [...documents], artifactTextBudget,
+    ...(webImages.editing ? { webImageEditing: true } : {}),
+    ...(webImages.count ? { webImageReadLimit: webImages.count,
+      webImageRoundUnits: (provider.additionalReservation?.(request, initialUnits, webImages.count) ?? 0) - otherRounds } : {}),
+    ...(artifacts?.length ? { artifacts } : {}),
+    // Image-only requests need a positive D1 lease and settle with zero chat tokens.
+    units: request.webImageEditRetry ? 1 : initialUnits + otherRounds,
+  };
+  const stub = !liveSearch && c.req.query("resume") === "1" && c.env.RESUMABLE_CHAT !== "false"
+    ? replyStub(c, request.requestId) : undefined;
+  if (stub) {
+    return stub.fetch("https://reply.internal/" + request.requestId, { method: "POST", body: JSON.stringify(input) });
+  }
+  const rejection = await reserveReply(c.env, input);
+  return rejection ?? legacyStream(c, input);
+}

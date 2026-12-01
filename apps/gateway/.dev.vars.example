@@ -1,0 +1,16 @@
+# Copy to .dev.vars for local provider testing.
+OPENAI_ENABLED=false
+OPENAI_API_KEY=
+OPENAI_VISION=true
+OPENAI_IMAGE_ENABLED=false
+OPENAI_VOICE_ENABLED=false
+WEB_SEARCH_PROVIDER=openai
+
+GEMINI_ENABLED=false
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.1-flash-lite
+GEMINI_IMAGE_ENABLED=false
+
+# Optional server-to-server relay for OpenAI requests.
+OPENAI_TEXT_RELAY_ORIGIN=
+OPENAI_TEXT_RELAY_TOKEN=
