@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createGeminiProvider } from "../apps/gateway/src/gemini.ts";
+import { googleRefinement } from "../apps/gateway/src/gemini-search-service.ts";
+import { googleSearchTurnNote } from "@kuroneko/protocol";
 import { createOpenAISearch } from "../apps/gateway/src/search-service.ts";
 
 const url = "https://example.org/results?page=1#map";
@@ -19,6 +21,36 @@ const geminiStream = parts => new Response("data: " + JSON.stringify({
   candidates: [{ content: { parts }, finishReason: "STOP" }],
   usageMetadata: { promptTokenCount: 6, candidatesTokenCount: 3, totalTokenCount: 9 },
 }) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+
+test("Gemini can refine an earlier grounded result and rejects invalid turn references", async () => {
+  const messages = ["第一问", googleSearchTurnNote(1), "第二项呢？"].map((text, index) => ({
+    role: index % 2 ? "assistant" : "user", parts: [{ type: "text", text }],
+  }));
+  const history = [{ turn: 1, answer: "only the grounding service may see this answer" }];
+  let calls = 0;
+  const refinement = googleRefinement(messages, history, async (query, previous, signal) => {
+    calls++;
+    assert.equal(query, subject);
+    assert.equal(previous, history[0].answer);
+    assert.ok(!signal.aborted);
+    return { text: answer, citations: [{ url, title: "地图" }], webImages: [], searchSuggestionsHtml: "<div>suggestions</div>", finishReason: "stop" };
+  });
+  for (const args of [{ turn: 2, query: subject }, { turn: 1, query: " " }, { turn: 1, query: subject, extra: true }]) {
+    assert.equal(refinement(args), undefined);
+  }
+  const provider = createGeminiProvider("fixture", "gemini-4-hydrogen", async (_url, init) => {
+    assert.ok(!init.body.includes(history[0].answer));
+    assert.ok(JSON.parse(init.body).tools[0].functionDeclarations.some(f => f.name === "refine_web_search"));
+    return geminiStream([{ text: "我来核实。" }, { functionCall: { name: "refine_web_search", args: { turn: 1, query: subject } } }]);
+  }, { search: true });
+  const events = await Array.fromAsync(provider.generate({ request: { messages, searchMode: "auto" }, messageId: "reply",
+    inputBytes: 60, replaceGroundingText: true, refineGoogleSearch: refinement }, AbortSignal.timeout(2000)));
+  assert.equal(calls, 1);
+  const start = events.findIndex(e => e.data.replaceText === true);
+  assert.ok(start > 0);
+  assert.equal(events.slice(start).filter(e => e.event === "delta").map(e => e.data.text).join(""), answer);
+  assert.ok(events.at(-1).data.searchSuggestionsHtml);
+});
 
 test("the independent OpenAI search receives only the bounded query and maps code-point citations to app offsets", async () => {
   const signal = AbortSignal.timeout(5000);

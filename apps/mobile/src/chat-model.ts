@@ -1,4 +1,4 @@
-import type { ChatRequest, Model, ReasoningEffort } from "@kuroneko/protocol";
+import { googleSearchTurnNote, maxGoogleSearchHistoryBytes, maxGoogleSearchHistoryEntries, type ChatRequest, type GoogleSearchHistoryEntry, type Model, type ReasoningEffort } from "@kuroneko/protocol";
 import { defaultVoice } from "@kuroneko/protocol/voice";
 import type { VoiceStyle } from "@kuroneko/protocol/voice";
 import type { Citation } from "@kuroneko/protocol/citations";
@@ -39,6 +39,8 @@ export type Message = {
   webImages?: WebImage[];
   artifacts?: Artifact[];
   searchSuggestionsHtml?: string;
+  /** Set as soon as a grounded stream starts, before its final search metadata arrives. */
+  googleSearch?: boolean;
   reasoningEffort?: ReasoningEffort;
   resumeRequestId?: string;
   finishReason?: "stop" | "length";
@@ -64,8 +66,20 @@ export const defaultPreferences: Preferences = {
 export const initialTitle = (text: string) => Array.from(text.trim().replace(/\s+/g, " ")).slice(0, 28).join("");
 export const liveSearchHistoryNotice = "Gemini 联网回复和来源仅在本次打开的对话中显示。";
 
+export function wasCompletedReply(reply: Message) {
+  return reply.role === "assistant" && (reply.status === "completed" || reply.error === liveSearchHistoryNotice);
+}
+
+export function replySnapshot(reply: Message): Message {
+  if (!reply.googleSearch && !reply.searchSuggestionsHtml) return { ...reply };
+  const { googleSearch: _live, searchSuggestionsHtml: _suggestions, citations: _sources, webImages: _images,
+    artifacts: _files, ...saved } = reply;
+  return { ...saved, text: "", ...(reply.status === "completed" ? { status: "interrupted", error: liveSearchHistoryNotice } : {}) };
+}
+
 export function retainedReply(previous: Message, attempt: Message, reason: string): Message {
-  return { ...previous, error: reason, details: { ...previous.details, failedAttempt: attempt.details } };
+  return { ...previous, error: previous.error === liveSearchHistoryNotice ? previous.error : reason,
+    details: { ...previous.details, failedAttempt: attempt.details } };
 }
 
 export function createId() {
@@ -97,8 +111,9 @@ export function recentArtifactReferences(previous: Message[], modelKey: string, 
 
 export function buildContext(
   previous: Message[], prompt: string, model: Model,
-  { image, document, customInstructions, continueIncomplete, retryImage }: {
+  { image, document, customInstructions, continueIncomplete, retryImage, searchMode }: {
     image?: ChatImage; document?: ChatDocument; customInstructions?: string; continueIncomplete?: boolean; retryImage?: boolean;
+    searchMode?: ChatRequest["searchMode"];
   } = {},
 ) {
   let inputUnits = customInstructionsContextUnits(customInstructions);
@@ -110,6 +125,8 @@ export function buildContext(
   let webImageReferences: WebImage[] | undefined;
   const canReferenceWebImages = ((model.vision && model.webImageReading) || model.webImageEditRetry) && !retryImage;
   const messages: ChatRequest["messages"] = [];
+  const googleSearchHistory: GoogleSearchHistoryEntry[] = [];
+  let searchBytes = 0;
   const attachments: ContextAttachment[] = [];
   function append(role: Message["role"], value: string, effort?: ReasoningEffort) {
     const text = value.trim();
@@ -140,14 +157,29 @@ export function buildContext(
     const assistant = previous[index + 1];
     if (user.role !== "user" || assistant.role !== "assistant") continue;
     const continuing = continueIncomplete && index + 2 === previous.length && !assistant.resumeRequestId;
-    if (assistant.searchSuggestionsHtml || (assistant.status !== "completed" && !continuing)) continue;
-    const images = assistant.webImages?.length ? readWebImages(assistant.webImages) : undefined;
-    const reply = assistant.text.trim() || (assistant.image && assistant.imageGeneration ? "已生成图片。" :
-      assistant.artifacts?.length ? "已生成文件。" : images?.length ? `已找到 ${images.length} 张网页图片。` : "");
+    const completed = wasCompletedReply(assistant);
+    if (!completed && !continuing) continue;
+    const grounded = assistant.googleSearch || assistant.searchSuggestionsHtml || assistant.error === liveSearchHistoryNotice;
+    const turn = messages.length / 2 + 1;
+    const images = !grounded && assistant.webImages?.length ? readWebImages(assistant.webImages) : undefined;
+    const reply = grounded ? googleSearchTurnNote(turn) : assistant.text.trim() ||
+      (assistant.image && assistant.imageGeneration ? "已生成图片。" : assistant.artifacts?.length ? "已生成文件。" :
+        images?.length ? `已找到 ${images.length} 张网页图片。` : completed ? "（这次回复没有可显示的文字。）" : "");
     if (!reply) continue;
     attach(user, user.id);
     append("user", user.text, user.reasoningEffort);
     append("assistant", reply);
+    if (model.liveSearch && searchMode && searchMode !== "off" && !retryImage &&
+        assistant.status === "completed" && assistant.searchSuggestionsHtml && assistant.text.trim()) {
+      const bytes = encoder.encode(assistant.text).length;
+      if (bytes <= maxGoogleSearchHistoryBytes) {
+        while (googleSearchHistory.length >= maxGoogleSearchHistoryEntries || searchBytes + bytes > maxGoogleSearchHistoryBytes) {
+          searchBytes -= encoder.encode(googleSearchHistory.shift()!.answer).length;
+        }
+        googleSearchHistory.push({ turn, answer: assistant.text });
+        searchBytes += bytes;
+      }
+    }
     if (canReferenceWebImages && assistant.status === "completed" && images?.length) webImageReferences = images;
   }
   attach({ image, document });
@@ -156,7 +188,8 @@ export function buildContext(
     throw new ContextLimitError("附件和聊天上下文合计超出上限，请拆小文件或新建对话。");
   }
   return { messages, inputUnits, textLimit: textContextLimit(model.maxInputBytes, attachmentUnits),
-    attachments, omittedImages, omittedDocuments, webImageReferences };
+    attachments, omittedImages, omittedDocuments, webImageReferences,
+    googleSearchHistory: googleSearchHistory.length ? googleSearchHistory : undefined };
 }
 
 export function attachmentPrompt(text: string, hasImage: boolean, hasDocument: boolean) {

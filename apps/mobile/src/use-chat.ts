@@ -6,7 +6,7 @@ import { deviceTokenSchema, protocolVersion, titleExcerptLength } from "@kuronek
 import { textContextLimit } from "@kuroneko/protocol/context-budget";
 import { imageContextUnits } from "@kuroneko/protocol/images";
 import { ApiError, ChatConnectionError, cancelChat, deleteUploadedDocument, ensureDocument, fetchConfig, fetchTitle, pairDevice, resumeChat, streamChat, updateDeviceName } from "./api";
-import { attachmentPrompt, buildContext, ContextLimitError, createId, defaultPreferences, initialTitle, liveSearchHistoryNotice, recentArtifactReferences, retainedReply } from "./chat-model";
+import { attachmentPrompt, buildContext, ContextLimitError, createId, defaultPreferences, initialTitle, recentArtifactReferences, replySnapshot, retainedReply, wasCompletedReply } from "./chat-model";
 import type { Conversation, Message, Preferences } from "./chat-model";
 import { documentFiles } from "./documents";
 import type { ChatDocument, PreparedDocument } from "./documents";
@@ -28,7 +28,6 @@ type Run = {
   userStopped: boolean;
   reveal?: ReplyTextReveal;
   afterPaint?: () => void;
-  liveSearch?: boolean;
   persisted: boolean;
   submitted: boolean;
   attemptUser?: Message;
@@ -153,19 +152,8 @@ export function useChat() {
     clearTimeout(run.checkpoint);
     run.checkpoint = undefined;
     if (!run.persisted) return run.writes;
-    const snapshot = { ...run.reply };
+    const snapshot = replySnapshot(run.reply);
     const user = run.attemptUser;
-    if (run.liveSearch) {
-      snapshot.text = "";
-      snapshot.citations = undefined;
-      snapshot.webImages = undefined;
-      snapshot.artifacts = undefined;
-      snapshot.searchSuggestionsHtml = undefined;
-      if (snapshot.status === "completed") {
-        snapshot.status = "interrupted";
-        snapshot.error = liveSearchHistoryNotice;
-      }
-    }
     run.writes = run.writes.catch(() => undefined).then(() => storage.checkpoint(snapshot, user));
     return run.writes;
   }, []);
@@ -321,7 +309,6 @@ export function useChat() {
     const reason = run.reply.error ?? "已停止重新发送。";
     run.attemptUser = previous.user;
     run.reply = retainedReply(previous.reply, run.reply, reason);
-    run.liveSearch = Boolean(previous.reply.searchSuggestionsHtml);
     if (selected.current === run.conversationId) {
       setMessages(history => history.map(message => message.id === previous.user.id ? previous.user : message));
     }
@@ -387,7 +374,7 @@ export function useChat() {
         const conversation = conversations.find(({ id }) => id === run.conversationId);
         const question = history.find(({ role }) => role === "user");
         if (!previousEdit && conversation && question && conversation.title === initialTitle(question.text) &&
-            !history.some(({ role, status }) => role === "assistant" && status === "completed")) {
+            !history.some(wasCompletedReply)) {
           requestTitle(conversation, question.text, reply.text, token);
         }
       } catch (error) {
@@ -517,7 +504,7 @@ export function useChat() {
     let context: ReturnType<typeof buildContext>;
     try {
       context = webImageEditRetry ? buildContext([], "重新执行上次的图片编辑。", model) :
-        buildContext(prior, text, model, { image, document, customInstructions, continueIncomplete, retryImage });
+        buildContext(prior, text, model, { image, document, customInstructions, continueIncomplete, retryImage, searchMode: requestSearchMode });
     } catch (error) {
       setNotice(errorText(error));
       setContextLimited(error instanceof ContextLimitError);
@@ -537,7 +524,7 @@ export function useChat() {
       : { id: createId(), role: "user", text, image, document, status: "completed", error: null, createdAt: now, reasoningEffort };
     const firstQuestion = messages.find(({ role }) => role === "user")?.text ?? user.text;
     const canAutoTitle = !webImageEditRetry && model.key !== "mock" && conversation.title === initialTitle(firstQuestion) &&
-      !messages.some(({ role, status }) => role === "assistant" && status === "completed");
+      !messages.some(wasCompletedReply);
     const requestId = createId();
     const resumable = Boolean(config.resumableChat) && !(model.liveSearch && requestSearchMode !== "off");
     const reply: Message = {
@@ -644,6 +631,7 @@ export function useChat() {
       const body: ChatRequest = {
         requestId, conversationId: conversation.id, modelKey: model.key,
         searchMode: requestSearchMode,
+        ...(context.googleSearchHistory ? { googleSearchHistory: context.googleSearchHistory } : {}),
         ...(context.webImageReferences ? { webImageReferences: context.webImageReferences } : {}),
         ...(model.imageSearch && requestSearchMode !== "off" && !retryImage ? { imageSearch: true } : {}),
         reasoningEffort,
@@ -659,8 +647,8 @@ export function useChat() {
       run.submitted = true;
       const { image: jpeg, citations, webImages, webImageEdit, searchSuggestionsHtml, artifacts, usage, finishReason } = await streamChat(body, token, signal, {
         onStatus(phase, edit, replaceText) {
-          if (phase === "searching" && model.liveSearch) run.liveSearch = true;
-          if (replaceText && run.liveSearch) {
+          if (phase === "searching" && model.liveSearch) run.reply.googleSearch = true;
+          if (replaceText && run.reply.googleSearch) {
             run.reply.text = "";
             run.reveal = new ReplyTextReveal();
             paint(run, true);
@@ -678,7 +666,7 @@ export function useChat() {
       if (citations.length) run.reply.citations = citations;
       if (artifacts.length) run.reply.artifacts = artifacts;
       if (searchSuggestionsHtml && model.liveSearch) {
-        run.liveSearch = true;
+        run.reply.googleSearch = true;
         run.reply.searchSuggestionsHtml = searchSuggestionsHtml;
       }
       if (jpeg) await saveGeneratedImage(run, jpeg);
@@ -717,7 +705,7 @@ export function useChat() {
         try {
           await flush(run);
           if (canAutoTitle && accepted) {
-            requestTitle(conversation, user.text, run.liveSearch ? "" : run.reply.text, token);
+            requestTitle(conversation, user.text, run.reply.googleSearch ? "" : run.reply.text, token);
           }
           if (lastReply && accepted) await cleanReplacedReply(lastReply, run.reply);
         } catch {

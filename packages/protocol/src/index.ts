@@ -77,11 +77,22 @@ export const titleResponseSchema = z.strictObject({
 });
 export type TitleResponse = z.infer<typeof titleResponseSchema>;
 
+// Numbered within the transmitted history, which consists of complete user/assistant pairs.
+export const googleSearchTurnNote = (turn: number) => `（第 ${turn} 轮使用了 Google 搜索。）`;
+export const maxGoogleSearchHistoryBytes = 12_288;
+export const maxGoogleSearchHistoryEntries = 4;
+const googleSearchHistoryEntry = z.strictObject({
+  turn: z.int().positive().max(Math.floor(maxChatMessages / 2)),
+  answer: z.string().min(1).max(maxGoogleSearchHistoryBytes),
+});
+export type GoogleSearchHistoryEntry = z.infer<typeof googleSearchHistoryEntry>;
+
 export const chatRequestSchema = z.strictObject({
   requestId: localId,
   conversationId: localId,
   modelKey: modelKeySchema,
   searchMode: searchMode.default("off"),
+  googleSearchHistory: z.array(googleSearchHistoryEntry).min(1).max(maxGoogleSearchHistoryEntries).optional(),
   imageSearch: z.literal(true).optional(),
   webImageReferences: webImageReferences.optional(),
   webImageEditRetry: webImageEditSchema.optional(),
@@ -96,6 +107,21 @@ export const chatRequestSchema = z.strictObject({
 }).refine(({ messages }) =>
   messages.length % 2 === 1 && messages.every(({ role }, index) => role === (index % 2 === 0 ? "user" : "assistant")),
   "聊天上下文须包含完整对话轮次，最后一条应是用户消息。",
+).refine(({ googleSearchHistory: history, messages, searchMode, imageMode }) => {
+  if (!history) return true;
+  if (searchMode === "off" || imageMode === "retry") return false;
+  let previous = 0;
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  return history.every(({ turn, answer }) => {
+    const message = messages[2 * turn - 1];
+    if (turn <= previous || message?.role !== "assistant" || message.parts.length !== 1) return false;
+    previous = turn;
+    bytes += encoder.encode(answer).length;
+    const [part] = message.parts;
+    return bytes <= maxGoogleSearchHistoryBytes && part.type === "text" && part.text === googleSearchTurnNote(turn);
+  });
+}, "联网追问须引用本次对话中的搜索轮次。",
 ).refine(({ webImageEditRetry, imageMode, searchMode, imageSearch, webImageReferences, editSource, fileOutput, artifactReferences, messages }) =>
   !webImageEditRetry || (imageMode === "retry" && searchMode === "off" && !imageSearch && !webImageReferences &&
     editSource === undefined && !fileOutput && !artifactReferences && messages.length === 1 &&

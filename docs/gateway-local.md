@@ -110,7 +110,9 @@ npm run dev:mobile
 
 省略这个变量时，OpenAI 默认提供搜索，Gemini 由 `GEMINI_SEARCH_ENABLED` 控制。可在模型目录中用 `capabilities.search: false` 关闭单个模型的搜索。联调时可以问一个需要当前资料的问题，点开回复中的引用核对来源。搜图、解读和编辑的调用方式见[提示词与工具](prompt-and-tools.md)。
 
-`IMAGE_SEARCH_PROVIDER=openai` 让已获授权的聊天模型使用独立搜图服务；`native`（默认）沿用原生搜图，`off` 关闭搜图。共享搜索只发送模型整理的查询。可用 `OPENAI_SEARCH_MODEL` 或 `GEMINI_SEARCH_MODEL` 指定适配该工具的执行模型，默认分别为 GPT-6.1 Terra 和 Gemini 3.1 Flash-Lite。Google 联网结果与搜索建议直接展示给发起查询的用户，不会交回其他模型改写。[Google 搜索 Grounding 条款](https://aistudio.google.com/docs/terms#grounding-with-google-search)
+`IMAGE_SEARCH_PROVIDER=openai` 让已获授权的聊天模型使用独立搜图服务。`native`（默认）沿用原生搜图，`off` 关闭搜图。用 `OPENAI_SEARCH_MODEL` 或 `GEMINI_SEARCH_MODEL` 指定执行模型，默认分别为 GPT-6.1 Terra 和 Gemini 3.1 Flash-Lite。
+
+首次搜索发送模型整理的查询。Google 联网结果与搜索建议直接展示给提问者。聊天模型收到用户原话和搜索轮次标记。追问某轮结果时，Google 可以收到该轮先前显示的回答以及新的查询。App 在本次打开中最多提供最近四条可引用的回答，合计 12 KiB。重新打开会话或原文超出此范围时，仍可根据用户原话重新检索。[Google 搜索 Grounding 条款](https://aistudio.google.com/docs/terms#grounding-with-google-search)
 
 ## Vercel OpenAI 转发
 

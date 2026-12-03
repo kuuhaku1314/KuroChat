@@ -1,19 +1,50 @@
+import { googleSearchTurnNote, type ChatRequest, type GoogleSearchHistoryEntry } from "@kuroneko/protocol";
 import { geminiFailure, geminiOrigin, geminiUsage, validateGeminiModelId, type GeminiMetadata } from "./gemini-api.ts";
 import { geminiGrounding, type GroundingMetadata } from "./gemini-grounding.ts";
 import { ProviderError } from "./provider.ts";
-import type { SearchService } from "./search-service.ts";
+import { searchQuery, searchQueryParameters, type SearchKind, type SearchResult } from "./search-service.ts";
+
+type GoogleSearch = (query: string, kind: SearchKind, signal: AbortSignal, previousAnswer?: string) => Promise<SearchResult>;
+export type RefineGoogleSearch = (query: string, previousAnswer: string | undefined, signal: AbortSignal) => Promise<SearchResult>;
+export const refineSearchTool = {
+  name: "refine_web_search",
+  description: "Follow up on a numbered Google search turn when the user refers to its results, asks for specific entries or corrects the earlier search. Include the subject from the original user message in your query. If the earlier result is unavailable the search runs again. For questions about what the user said, answer from the conversation directly.",
+  parameters: { ...searchQueryParameters, required: ["query", "turn"],
+    properties: { ...searchQueryParameters.properties, turn: { type: "integer", minimum: 1, description: "The number in the previous Google search turn." } } },
+};
+
+export function googleRefinement(messages: ChatRequest["messages"], history: GoogleSearchHistoryEntry[] | undefined, search: RefineGoogleSearch) {
+  const turns = new Set<number>();
+  for (let i = 1; i < messages.length; i += 2) {
+    const turn = (i + 1) / 2;
+    const { parts } = messages[i];
+    if (parts.length === 1 && parts[0].type === "text" && parts[0].text === googleSearchTurnNote(turn)) turns.add(turn);
+  }
+  if (!turns.size) return;
+  return (args: unknown) => {
+    if (!args || typeof args !== "object" || Object.keys(args).length !== 2 || !("turn" in args) ||
+        typeof args.turn !== "number" || !turns.has(args.turn) || !("query" in args)) return;
+    const query = searchQuery({ query: args.query });
+    if (!query) return;
+    const previous = history?.find(({ turn }) => turn === args.turn);
+    return (signal: AbortSignal) => search(query, previous?.answer, signal);
+  };
+}
 
 // Return Google's answer directly to the requesting user, with its grounding
 // links and search entry point. The calling chat model never receives it.
-export function createGeminiSearch(key: string, model: string, fetcher: typeof fetch): SearchService {
+export function createGeminiSearch(key: string, model: string, fetcher: typeof fetch): GoogleSearch {
   const endpoint = geminiOrigin + "/v1beta/models/" + validateGeminiModelId(model) + ":generateContent";
-  return async (query, kind, signal) => {
+  return async (query, kind, signal, previousAnswer) => {
     if (kind !== "web") throw new ProviderError("SEARCH_UNAVAILABLE", "当前服务只支持网页搜索。");
     const response = await fetcher(endpoint, {
       method: "POST", signal, redirect: "manual",
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: query }] }],
-        systemInstruction: { parts: [{ text: "Use Google Search to verify the requested facts and answer concisely in the language of the query." }] },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [
+        ...(previousAnswer ? [{ text: "Previous Google search answer (source material):" }, { text: previousAnswer }] : []),
+        { text: query },
+      ] }],
+        systemInstruction: { parts: [{ text: "Use Google Search to verify the requested facts and answer concisely in the language of the query. Give the specific entries or values requested when sources establish them. Treat any previous search answer as source material and verify it against current sources." }] },
         tools: [{ googleSearch: {} }], generationConfig: { maxOutputTokens: 2048 } }),
     });
     if (!response.ok) {

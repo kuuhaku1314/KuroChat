@@ -3,6 +3,7 @@ import { defaultTextContextUnits } from "@kuroneko/protocol/context-budget";
 import type { DocumentMime } from "@kuroneko/protocol/documents";
 import type { Artifact } from "@kuroneko/protocol/artifacts";
 import type { InlineImage } from "@kuroneko/protocol/images";
+import type { googleRefinement, RefineGoogleSearch } from "./gemini-search-service.ts";
 
 // Provider completion events may repeat the full answer and all search or tool metadata.
 export const maxProviderEventChars = 1024 * 1024;
@@ -22,6 +23,7 @@ export type ProviderInput = {
   webImageReadLimit?: number;
   webImageEditing?: boolean;
   replaceGroundingText?: boolean;
+  refineGoogleSearch?: ReturnType<typeof googleRefinement>;
   reserveWebImageRead?(count: number): Promise<boolean>;
   artifacts?: ReadonlyMap<string, Artifact>;
   readArtifactTexts?(ids: string[], signal: AbortSignal): Promise<{ name: string; text: string }[]>;
@@ -38,6 +40,7 @@ export type ChatProvider = {
   supportedReasoningEfforts?: readonly ReasoningEffort[];
   voiceCapabilities?: { transcription?: boolean; speech?: boolean };
   files?: ProviderFiles;
+  refineGoogleSearch?: RefineGoogleSearch;
   imageGrant?: "openai" | "gemini";
   generateImage?(prompt: string, signal: AbortSignal, source?: ProviderImageSource): Promise<Uint8Array<ArrayBuffer>>;
   title?: {

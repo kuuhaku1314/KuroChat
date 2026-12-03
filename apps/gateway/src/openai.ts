@@ -22,6 +22,7 @@ import { openAIModels } from "./openai-models.ts";
 import type { OpenAIModelProfile } from "./openai-models.ts";
 import { combineUsage, continuationReservation, initialUsage, maxProviderEventChars, ProviderError } from "./provider.ts";
 import type { ChatProvider, ProviderInput, ResolvedDocument } from "./provider.ts";
+import { refineSearchTool } from "./gemini-search-service.ts";
 
 type ResponseOutput = OutputItem & { name?: string; arguments?: string; status?: string; call_id?: string; container_id?: string };
 
@@ -277,6 +278,7 @@ export function createOpenAIProvider(
       const canSearchImages = Boolean(request.imageSearch && (automaticSearch || forcedSearch));
       if (forcedSearch && !webEnabled && !canSearchImages) throw new ProviderError("SEARCH_UNAVAILABLE", "该会话未开放联网搜索。");
       const webRequestTool = webSearchService ? { ...searchRequestTool, parameters: searchQueryParameters } : searchRequestTool;
+      const refineSearch = groundedSearch && (automaticSearch || forcedSearch) ? job.refineGoogleSearch : undefined;
       const imageRequestTool = imageSearchService ? { ...imageSearchRequestTool, parameters: searchQueryParameters } : imageSearchRequestTool;
       const webImageRefs = retryImage ? [] : readWebImages(request.webImageReferences);
       const requestedLimit = job.webImageReadLimit ?? 0;
@@ -286,6 +288,7 @@ export function createOpenAIProvider(
       const canRunPython = request.fileOutput && !retryImage;
       const baseTools = [
         ...(forceNativeWeb ? [searchTool] : webEnabled && (automaticSearch || forcedSearch) ? [webRequestTool] : []),
+        ...(refineSearch ? [{ type: "function" as const, strict: true, ...refineSearchTool }] : []),
         ...(image ? [imageTool] : []),
         ...(canEdit ? [canEditWeb ? { ...editImageTool, description: "Edit the local reference image: the current upload or the previous local/generated picture. For a numbered web image result use edit_web_image. Preserve features the user did not ask to change." } : editImageTool] : []),
         ...(canRunPython ? [pythonTool] : []),
@@ -325,7 +328,7 @@ export function createOpenAIProvider(
         const availableTools = tools.filter((tool) => tool.type === "web_search" ? searchAvailable
           : tool.name === inspectWebImagesTool.name ? !inspection
           : tool.name === imageSearchRequestTool.name ? !searchRequested && !searchUsed
-          : tool.name === searchRequestTool.name ? canRequestSearch
+          : tool.name === searchRequestTool.name || tool.name === refineSearchTool.name ? canRequestSearch
             : tool.name === imageTool.name || tool.name === editImageTool.name || tool.name === editWebImageTool.name || tool.name === pythonTool.name || localTools);
         const mode = searchAvailable ? "required" : "auto";
         const toolChoice = inspection ? "none" : imageSearchMode ? { type: "web_search" } : sandboxId ? "required" : retryImage && canEdit
@@ -333,6 +336,7 @@ export function createOpenAIProvider(
           : retryImage ? { type: "function", name: imageTool.name }
           : requireSearchFunction ? { type: "allowed_tools", mode: "required", tools: [
             ...(canRequestSearch ? [{ type: "function", name: webRequestTool.name }] : []),
+            ...(canRequestSearch && refineSearch ? [{ type: "function", name: refineSearchTool.name }] : []),
             ...(canSearchImages ? [{ type: "function", name: imageRequestTool.name }] : []),
           ] }
           : availableTools.length === tools.length ? mode
@@ -491,7 +495,8 @@ export function createOpenAIProvider(
           return;
         }
         const calls = outputLimit ? [] : output.filter(({ type }) => type === "function_call");
-        if (requireSearchFunction && (calls.length !== 1 || !(canRequestSearch && calls[0].name === webRequestTool.name ||
+        if (requireSearchFunction && (calls.length !== 1 || !(canRequestSearch && (calls[0].name === webRequestTool.name ||
+            refineSearch && calls[0].name === refineSearchTool.name) ||
             canSearchImages && calls[0].name === imageRequestTool.name))) {
           throw new ProviderError("SEARCH_INCOMPLETE", "模型未能发起要求的搜索，请重试。", true, usage);
         }
@@ -518,19 +523,23 @@ export function createOpenAIProvider(
         }
         callIds.add(callId);
         const imageQuery = canSearchImages && !searchRequested && !searchUsed && call.name === imageRequestTool.name;
-        const webQuery = canRequestSearch && call.name === webRequestTool.name;
+        const refinement = canRequestSearch && call.name === refineSearchTool.name ? refineSearch : undefined;
+        const webQuery = canRequestSearch && (call.name === webRequestTool.name || Boolean(refinement));
         const delegated = imageQuery ? imageSearchService : webQuery ? webSearchService : undefined;
-        if (delegated) {
-          let query: string | undefined;
-          try { if (call.arguments && call.arguments.length <= 8_192) query = searchQuery(JSON.parse(call.arguments)); }
+        if (delegated || refinement) {
+          let args: unknown;
+          try { if (call.arguments && call.arguments.length <= 8_192) args = JSON.parse(call.arguments); }
           catch { /* Report malformed search arguments without calling a provider. */ }
-          if (!query) throw new ProviderError("INVALID_SEARCH_QUERY", "搜索词为空或过长，请缩短后重试。", false, usage);
+          const query = searchQuery(args);
+          const run = refinement ? refinement(args) : delegated && query ?
+            (signal: AbortSignal) => delegated(query, imageQuery ? "images" : "web", signal) : undefined;
+          if (!run) throw new ProviderError("INVALID_SEARCH_QUERY", "搜索词或引用的轮次无效，请重试。", false, usage);
           const replace = Boolean(webQuery && groundedSearch && job.replaceGroundingText);
           yield { event: "status", data: { phase: imageQuery && groundedSearch ? "generating" : "searching",
             ...(replace ? { replaceText: true } : {}) } };
           signal.throwIfAborted();
           let found;
-          try { found = await delegated(query, imageQuery ? "images" : "web", signal); }
+          try { found = await run(signal); }
           catch (error) {
             if (error instanceof ProviderError) throw new ProviderError(error.code, error.message, error.retryable, combineUsage(usage, error.usage));
             throw error;

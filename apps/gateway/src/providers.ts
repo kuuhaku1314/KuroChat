@@ -69,8 +69,9 @@ export function availableProviders(env: GatewayEnv["Bindings"], grants?: string[
   const openAISearchService = (searchProvider === "shared-openai" || imageSearchProvider === "openai") &&
     openAIKey && (!grants || grants.includes("openai"))
     ? checked(createOpenAISearch(openAIKey, env.OPENAI_SEARCH_MODEL?.trim() || "gpt-6.1-terra", openAIFetch(env)), "openai") : undefined;
-  const googleSearchService = searchProvider === "shared-gemini" && geminiKey && (!grants || grants.includes("gemini"))
-    ? checked(createGeminiSearch(geminiKey, env.GEMINI_SEARCH_MODEL?.trim() || "gemini-3.1-flash-lite", fetch), "gemini") : undefined;
+  const sharedGoogle = searchProvider === "shared-gemini" && geminiKey && (!grants || grants.includes("gemini"))
+    ? createGeminiSearch(geminiKey, env.GEMINI_SEARCH_MODEL?.trim() || "gemini-3.1-flash-lite", fetch) : undefined;
+  const googleSearchService = sharedGoogle && checked(sharedGoogle, "gemini");
   const webSearchService = searchProvider === "shared-openai" ? openAISearchService : googleSearchService;
   const imageSearchService = imageSearchProvider === "openai" ? openAISearchService : undefined;
   const models = readModelCatalog(env.MODEL_CATALOG)?.models ?? builtInCatalog(env.GEMINI_MODEL?.trim() || "gemini-3.1-flash-lite");
@@ -113,6 +114,14 @@ export function availableProviders(env: GatewayEnv["Bindings"], grants?: string[
     provider.model.chatImageGeneration = Boolean(image);
     if (image) provider.model.imageEditing = true;
     const configured = applySettings(provider, settings);
+    if (configured?.model.liveSearch && geminiKey && (!grants || grants.includes("gemini"))) {
+      const google = sharedGoogle ?? createGeminiSearch(geminiKey, settings.id, fetch);
+      configured.refineGoogleSearch = async (query, previousAnswer, signal) => {
+        await authorizeSearch?.("gemini", signal);
+        signal.throwIfAborted();
+        return google(query, "web", signal, previousAnswer);
+      };
+    }
     if (configured) providers.push(configured);
   }
   return providers;

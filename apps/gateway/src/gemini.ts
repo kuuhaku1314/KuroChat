@@ -11,6 +11,7 @@ import { geminiCharts, geminiMarkdownFunction, geminiMarkdownResultPrompt, gemin
   geminiSandboxEventChars, geminiSandboxPrompt, markdownArtifact } from "./gemini-artifacts.ts";
 import { createGeminiFiles, geminiFileInput } from "./gemini-files.ts";
 import { geminiGrounding } from "./gemini-grounding.ts";
+import { refineSearchTool } from "./gemini-search-service.ts";
 import { editImageFunction, editWebImageFunction } from "./image-edit.ts";
 import { webImageCatalog } from "./web-image-catalog.ts";
 import type { GroundingMetadata } from "./gemini-grounding.ts";
@@ -217,7 +218,7 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
         return { title, usage: geminiUsage(result.usageMetadata) };
       },
     },
-    async *generate({ request, messageId, documents, artifacts, readArtifactTexts, webImageEditing, replaceGroundingText }, signal) {
+    async *generate({ request, messageId, documents, artifacts, readArtifactTexts, webImageEditing, replaceGroundingText, refineGoogleSearch }, signal) {
       yield { event: "status", data: { phase: "thinking" } };
       const contents = chatContents(request, documents);
       const retryImage = request.imageMode === "retry";
@@ -248,6 +249,8 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
         const functions = [
           ...(!retryImage && localCalls < maxAssistantToolRounds ? localFunctions : []),
           ...(canSearch ? [webSearchService ? delegatedWebFunction : webFunction] : []),
+          ...(canSearch && refineGoogleSearch ? [{ name: refineSearchTool.name, description: refineSearchTool.description,
+            parametersJsonSchema: refineSearchTool.parameters }] : []),
           ...(canSearchImages ? [searchImagesFunction] : []),
           ...(imageEnabled ? [imageFunction] : []),
           ...(canEdit ? [editImageFunction] : []),
@@ -298,27 +301,31 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
         const [first] = calls;
         const delegatedSearch = first.name === searchImagesFunction.name && canSearchImages ? imageSearchService
           : first.name === webFunction.name && canSearch ? webSearchService : undefined;
-        if (delegatedSearch) {
+        const refinement = canSearch && first.name === refineSearchTool.name ? refineGoogleSearch : undefined;
+        if (delegatedSearch || refinement) {
           // Gemini may emit one function call per requested angle or subtopic.
           // Combine a homogeneous batch into one billable search for this reply.
           const queries = calls.map(call => call.name === first.name ? searchQuery(call.args) : undefined);
           const query = queries.every(Boolean) && searchQuery({ query: [...new Set(queries)].join("\n") });
-          if (!query) throw new ProviderError("GEMINI_TOOL_INVALID", "无法确认这次要查询的内容，请重试。", true, usage);
           const kind = first.name === searchImagesFunction.name ? "images" : "web";
+          const run = refinement && calls.length === 1 ? refinement(first.args) : delegatedSearch && query ?
+            (signal: AbortSignal) => delegatedSearch(query, kind, signal) : undefined;
+          if (!run) throw new ProviderError("GEMINI_TOOL_INVALID", "无法确认这次要查询的内容，请重试。", true, usage);
           // The 0.1.20 client treats "searching" on a liveSearch model as a Google
           // grounded result and omits it from local history. External results can be saved.
           const liveModel = groundedSearch || (search && !webSearchService);
           const phase = liveModel && kind === "images" ? "generating" : "searching";
-          const replace = groundedSearch && kind === "web" && replaceGroundingText;
+          const grounded = kind === "web" && (groundedSearch || Boolean(refinement));
+          const replace = grounded && replaceGroundingText;
           yield { event: "status", data: { phase, ...(replace ? { replaceText: true } : {}) } };
           let found;
-          try { found = await delegatedSearch(query, kind, signal); }
+          try { found = await run(signal); }
           catch (error) {
             if (error instanceof ProviderError) throw new ProviderError(error.code, error.message, error.retryable, combineUsage(usage, error.usage));
             throw error;
           }
           const priorLength = replace ? 0 : visibleLength + result.text.length;
-          const prefix = priorLength ? (groundedSearch && kind === "web" ? "\n\n**Google 搜索结果**\n\n" : "\n\n") : "";
+          const prefix = priorLength ? (grounded ? "\n\n**Google 搜索结果**\n\n" : "\n\n") : "";
           const citations = searchResultsAtOffset(found.citations, priorLength + prefix.length);
           yield { event: "status", data: { phase: "generating" } };
           yield { event: "delta", data: { itemId: messageId, partIndex: 0, text: prefix + found.text } };
@@ -427,7 +434,7 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
             }
           } else if (name === webFunction.name && canSearch && !searchRequested) {
             searchRequested = true;
-            yield { event: "status", data: { phase: "searching" } };
+            yield { event: "status", data: { phase: "searching", ...(replaceGroundingText ? { replaceText: true } : {}) } };
             replies.push({ functionResponse: { id, name, response: { ok: true } } });
           } else if (!retryImage && (name === "get_current_time" || name === "calculate") && localCalls++ < maxAssistantToolRounds) {
             yield { event: "status", data: { phase: assistantToolPhases[name] } };
@@ -436,7 +443,7 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
             throw new ProviderError("GEMINI_TOOL_INVALID", "Gemini 无法完成这次工具调用。", true, usage);
           }
         }
-        visibleLength += result.text.length;
+        visibleLength = searchRequested && replaceGroundingText ? 0 : visibleLength + result.text.length;
         contents.push({ role: "model", parts: result.parts }, { role: "user", parts: replies });
       }
     },

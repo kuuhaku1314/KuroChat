@@ -1,10 +1,71 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildContext, ContextLimitError, createId, recentArtifactReferences } from "../apps/mobile/src/chat-model.ts";
+import { buildContext, ContextLimitError, createId, recentArtifactReferences, replySnapshot, retainedReply, wasCompletedReply } from "../apps/mobile/src/chat-model.ts";
+import { chatRequestSchema, googleSearchTurnNote, maxGoogleSearchHistoryBytes } from "@kuroneko/protocol";
 import { defaultTextContextUnits } from "@kuroneko/protocol/context-budget";
 
 const message = (role, text, status = "completed") => ({ role, text, status, id: createId(), error: null, createdAt: 1 });
 const turn = (text, answer, status = "completed") => [message("user", text), message("assistant", answer, status)];
+
+test("同一轮搜索在当前会话、重开、重试失败和关闭联网时都保留原问题与相同的前缀", () => {
+  const model = { maxInputBytes: defaultTextContextUnits, liveSearch: true, files: true };
+  const [user, reply] = turn("这份名单里排名前三的是谁？", "第一项、第二项、第三项");
+  user.document = { id: "file", inputTokens: 20 };
+  user.reasoningEffort = "medium";
+  Object.assign(reply, { googleSearch: true, searchSuggestionsHtml: "<div>搜索建议</div>", citations: [{ url: "https://example.org" }] });
+  const saved = replySnapshot(reply);
+  assert.equal(wasCompletedReply(saved), true);
+  assert.ok(!JSON.stringify(saved).includes("第二项") && !saved.citations && !saved.searchSuggestionsHtml);
+  const follow = "我问的是目前的。";
+  const expected = [user.text, googleSearchTurnNote(1), follow];
+  for (const [answer, searchMode, available] of [
+    [reply, "auto", true], [reply, "off", false], [saved, "auto", false],
+    [retainedReply(saved, message("assistant", "", "failed"), "重试失败"), "auto", false],
+  ]) {
+    const result = buildContext([user, answer], follow, model, { searchMode });
+    assert.deepEqual(result.messages.map(m => m.parts[0].text), expected);
+    assert.equal(result.messages[0].reasoningEffort, "medium");
+    assert.deepEqual(result.attachments, [{ index: 0, messageId: user.id, document: user.document }]);
+    assert.deepEqual(result.googleSearchHistory, available ? [{ turn: 1, answer: reply.text }] : undefined);
+    const next = buildContext([user, answer, ...turn(follow, "好")], "我问你的第一句话是什么？", model, { searchMode });
+    assert.deepEqual(next.messages.slice(0, result.messages.length), result.messages);
+  }
+  const partial = { ...reply, status: "interrupted", searchSuggestionsHtml: undefined };
+  assert.equal(replySnapshot(partial).text, "");
+  const continued = buildContext([user, partial], "继续", model, { searchMode: "auto", continueIncomplete: true });
+  assert.equal(continued.messages[1].parts[0].text, googleSearchTurnNote(1));
+  assert.equal(continued.googleSearchHistory, undefined);
+  assert.deepEqual(buildContext(turn("无文字的一问", ""), follow, model).messages.map(m => m.parts[0].text),
+    ["无文字的一问", "（这次回复没有可显示的文字。）", follow]);
+});
+
+test("联网历史按已发出的轮次编号并限制字节数，普通聊天和重试不携带结果正文", () => {
+  const model = { maxInputBytes: defaultTextContextUnits, liveSearch: true };
+  const turns = Array.from({ length: 6 }, (_, i) => {
+    const [user, reply] = turn("搜索 " + i, String(i).repeat(64));
+    return [user, { ...reply, searchSuggestionsHtml: "<div>source</div>" }];
+  });
+  const history = [...turn("失败的问题", "", "failed"), ...turns.flat()];
+  const build = options => buildContext(history, "第二项呢？", model, { searchMode: "auto", ...options });
+  let context = build();
+  assert.deepEqual(context.googleSearchHistory.map(item => item.turn), [3, 4, 5, 6]);
+  const body = { requestId: createId(), conversationId: createId(), modelKey: "openai-terra",
+    searchMode: "auto", messages: context.messages, googleSearchHistory: context.googleSearchHistory };
+  assert.ok(chatRequestSchema.safeParse(body).success);
+  for (const changes of [{ searchMode: "off" }, { imageMode: "retry" }, { messages: body.messages.slice(-1) },
+    { googleSearchHistory: [body.googleSearchHistory[0], body.googleSearchHistory[0]] },
+    { googleSearchHistory: [{ turn: 1, answer: "字".repeat(Math.ceil(maxGoogleSearchHistoryBytes / 3) + 1) }] }]) {
+    assert.ok(!chatRequestSchema.safeParse({ ...body, ...changes }).success);
+  }
+  assert.equal(build({ retryImage: true }).googleSearchHistory, undefined);
+  assert.equal(buildContext(history, "继续", { ...model, liveSearch: false }, { searchMode: "auto" }).googleSearchHistory, undefined);
+  turns[5][1].text = "字".repeat(maxGoogleSearchHistoryBytes / 3);
+  context = build();
+  assert.deepEqual(context.googleSearchHistory, [{ turn: 6, answer: turns[5][1].text }]);
+  turns[5][1].text += "字";
+  assert.deepEqual(build().googleSearchHistory.map(item => item.turn), [2, 3, 4, 5]);
+  assert.deepEqual(build().messages, context.messages);
+});
 
 test("Gemini 保留最近的过期导出引用，其他模型只发送仍有效的文件", () => {
   const history = Array.from({ length: 6 }, (_, i) => ({

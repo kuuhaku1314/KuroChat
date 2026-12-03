@@ -6,7 +6,7 @@ import { readArtifacts } from "@kuroneko/protocol/artifacts";
 import { readWebImageEdit } from "@kuroneko/protocol/web-images";
 import { maxCustomInstructionsLength } from "@kuroneko/protocol/context-budget";
 import type { Conversation, Message, Preferences } from "./chat-model";
-import { defaultPreferences, retainedReply } from "./chat-model";
+import { defaultPreferences, liveSearchHistoryNotice, retainedReply } from "./chat-model";
 import { readReplyDetails } from "./message-details";
 import { DraftBook, draftKey, emptyDraft, type SubmittedDraft } from "./drafts";
 import { documentFiles, readDocument } from "./documents";
@@ -173,8 +173,9 @@ export const storage = {
         "SELECT reply_id AS id, data, details_json AS details FROM reply_attempts JOIN messages ON messages.id=reply_id WHERE request_id IS NULL");
       await transaction(
         ...abandoned.map(row => ({
-          sql: "UPDATE messages SET error=?,details_json=? WHERE id=?",
-          params: [lostAttempt, JSON.stringify({ ...readReplyDetails(row.details), failedAttempt: readReplyDetails(JSON.parse(row.data).reply.details) }), row.id],
+          sql: "UPDATE messages SET error=CASE WHEN error=? THEN error ELSE ? END,details_json=? WHERE id=?",
+          params: [liveSearchHistoryNotice, lostAttempt,
+            JSON.stringify({ ...readReplyDetails(row.details), failedAttempt: readReplyDetails(JSON.parse(row.data).reply.details) }), row.id],
         })),
         { sql: "DELETE FROM reply_attempts WHERE request_id IS NULL" },
         { sql: "UPDATE messages SET status='interrupted' WHERE status='streaming'" },

@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
 import { getPlatformProxy } from "wrangler";
+import { googleSearchTurnNote } from "@kuroneko/protocol";
 import { maxDocumentBytes } from "@kuroneko/protocol/documents";
 import { imageChunkBytes } from "@kuroneko/protocol/images";
 import { readEvents } from "@kuroneko/protocol/sse";
@@ -1458,6 +1459,63 @@ test("cross-provider search checks both grants at admission and again before sen
   assert.equal(result.at(-1).data.code, "SEARCH_FORBIDDEN");
   assert.deepEqual(upstream, ["https://api.openai.com/v1/responses"]);
   assert.equal((await (await call("/v1/usage", { token: dual.token })).json()).usedUnits, 7);
+});
+
+test("Google follow-ups route only the selected answer to grounding and keep search history out of resumable jobs", async ({ mock }) => {
+  const { token } = await pair("搜索追问", ["openai", "gemini"]);
+  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "fixture", GEMINI_API_KEY: "fixture",
+    WEB_SEARCH_PROVIDER: "shared-gemini", IMAGE_SEARCH_PROVIDER: "off" };
+  const msg = (role, text) => ({ role, parts: [{ type: "text", text }] });
+  const messages = [msg("user", "第一份资料"), msg("assistant", googleSearchTurnNote(1)),
+    msg("user", "第二份资料"), msg("assistant", googleSearchTurnNote(2)), msg("user", "核实第二份资料的年份")];
+  const history = [{ turn: 1, answer: "只属于第一个结果的内容" }, { turn: 2, answer: "只属于第二个结果的内容" }];
+  const query = "核实第二份资料的出版年份";
+  const answer = "出版年份是 2020 年。";
+  const url = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/test?ref=2";
+  const calls = [];
+  const send = (providers, googleSearchHistory) => call("/v1/chat/stream?grounding=1&replaceText=1&resume=1",
+    { token, bindings: providers, globalUnits: 10_000_000, body: { ...question(), modelKey: "openai", searchMode: "auto", messages, googleSearchHistory } });
+  mock.method(globalThis, "fetch", async (endpoint, init) => {
+    const body = JSON.parse(init.body);
+    assert.ok(!init.body.includes(history[0].answer));
+    if (endpoint === "https://api.openai.com/v1/responses") {
+      calls.push("router");
+      assert.ok(!init.body.includes(history[1].answer));
+      assert.ok(init.body.includes("第一份资料") && init.body.includes("第二份资料"));
+      assert.ok(body.tools.some(tool => tool.name === "refine_web_search"));
+      const output = [{ type: "function_call", name: "refine_web_search", call_id: "follow-up", status: "completed",
+        arguments: JSON.stringify({ query, turn: 2 }) }];
+      return new Response("data: " + JSON.stringify({ type: "response.completed", response: { output, usage: { input_tokens: 8, output_tokens: 2 } } }) + "\n\n",
+        { headers: { "Content-Type": "text/event-stream" } });
+    }
+    assert.equal(new URL(endpoint).hostname, "generativelanguage.googleapis.com");
+    const foundPrevious = body.contents[0].parts.some(p => p.text === history[1].answer);
+    assert.equal(body.contents[0].parts.at(-1).text, query);
+    assert.ok(!init.body.includes("第一份资料"));
+    calls.push(foundPrevious ? "refine" : "fresh");
+    return Response.json({ candidates: [{ content: { parts: [{ text: answer }] }, finishReason: "STOP",
+      groundingMetadata: { groundingChunks: [{ web: { uri: url, title: "docs.github.com" } }],
+        groundingSupports: [{ segment: { text: answer }, groundingChunkIndices: [0] }],
+        searchEntryPoint: { renderedContent: "<div>search suggestions</div>" } } }],
+      usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 4 } });
+  });
+  const jobs = [];
+  const withStorage = { ...bindings, REPLIES: { idFromName: name => name, get: () => ({
+    fetch: (_url, init) => { jobs.push(JSON.parse(init.body)); return new Response(); },
+  }) } };
+  for (const previous of [history, undefined]) {
+    const done = (await readChat(await send(withStorage, previous))).at(-1);
+    assert.equal(done.event, "done", done.data.code);
+    assert.ok(done.data.searchSuggestionsHtml);
+    assert.deepEqual(done.data.citations, [{ url, title: "docs.github.com", siteName: "GitHub Docs", range: { start: 0, end: answer.length } }]);
+    assert.equal(done.data.usage.inputTokens, 15);
+  }
+  assert.deepEqual(calls, ["router", "refine", "router", "fresh"]);
+  assert.deepEqual(jobs, []);
+  assert.equal((await send({ ...withStorage, WEB_SEARCH_PROVIDER: "openai" }, history)).status, 200);
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(jobs[0].request.messages, messages);
+  assert.ok(!JSON.stringify(jobs).includes("只属于") && !("googleSearchHistory" in jobs[0].request));
 });
 
 test("web search streams article titles and full URLs with site names for recognized hosts", async ({ mock }) => {

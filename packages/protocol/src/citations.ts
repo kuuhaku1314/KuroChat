@@ -1,6 +1,13 @@
 export type Citation = { url: string; title: string; siteName?: string; range?: { start: number; end: number } };
 export const maxCitations = 24;
 
+// Google may supply the publisher's hostname as the title of a grounding redirect.
+export function groundingSourceHost(url: string, title: string): string | undefined {
+  if (!url.startsWith("https://vertexaisearch.cloud.google.com/grounding-api-redirect/")) return;
+  const host = title.toLowerCase().replace(/^www\./, "");
+  if (host.length <= 253 && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/.test(host)) return host;
+}
+
 export function readCitations(value: unknown): Citation[] {
   if (!Array.isArray(value)) return [];
   const citations: Citation[] = [];

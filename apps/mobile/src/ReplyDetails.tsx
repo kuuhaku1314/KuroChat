@@ -1,6 +1,6 @@
 import { App } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
-import type { Citation } from "@kuroneko/protocol/citations";
+import { groundingSourceHost, type Citation } from "@kuroneko/protocol/citations";
 import { useState } from "react";
 import { sourceSiteLabel } from "./citations";
 import { sourceDomain } from "./copy";
@@ -31,17 +31,18 @@ export function SourcesPanel({ sources, close }: { sources: Citation[]; close():
   return <Panel title="参考来源" handleOnly close={close}>
     <ol className="source-sheet-list" aria-label="来源列表">{sources.map(({ url, title, siteName }) => {
       const site = sourceSiteLabel(url, siteName);
-      const domain = sourceDomain(url);
+      const publisher = groundingSourceHost(url, title);
+      const domain = publisher ?? sourceDomain(url);
       const label = title.trim().toLowerCase().replace(/^www\./, "");
-      const pageTitle = label && label !== domain && label !== site.toLowerCase() ? title : url;
+      const pageTitle = publisher ? undefined : label && label !== domain && label !== site.toLowerCase() ? title : url;
       return <li key={url}>
         <ExternalLink href={url}>
           <span className="source-sheet-site">
             <SourceMark className="source-sheet-mark" site={site} />
             {site}
           </span>
-          <span className="source-sheet-title">{pageTitle}</span>
-          <span className="source-sheet-domain">{domain}</span>
+          {pageTitle && <span className="source-sheet-title">{pageTitle}</span>}
+          {(!publisher || domain !== site) && <span className="source-sheet-domain">{domain}</span>}
         </ExternalLink>
       </li>;
     })}</ol>

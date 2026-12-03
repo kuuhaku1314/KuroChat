@@ -2,6 +2,7 @@ import { chatRequestSchema, requestIdSchema } from "@kuroneko/protocol";
 import type { ChatEvent, ChatRequest, Usage } from "@kuroneko/protocol";
 import type { Artifact } from "@kuroneko/protocol/artifacts";
 import { knownCitationSite } from "@kuroneko/protocol/citation-sites";
+import { groundingSourceHost } from "@kuroneko/protocol/citations";
 import { attachmentContextUnits, customInstructionsContextUnits, messageContextUnits, textContextLimit } from "@kuroneko/protocol/context-budget";
 import { imageChunkBytes, imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
 import type { WebImageEditRecipe } from "@kuroneko/protocol/web-images";
@@ -20,6 +21,7 @@ import { webImageCatalog } from "./web-image-catalog.ts";
 import { ProviderError } from "./provider.ts";
 import type { ChatProvider, ProviderEvent, ProviderImageSource, ResolvedDocument } from "./provider.ts";
 import { availableProviders } from "./providers.ts";
+import { googleRefinement } from "./gemini-search-service.ts";
 import { claimChatImage, extendChatReservation, reserve, settle } from "./repository.ts";
 
 const encoder = new TextEncoder();
@@ -45,7 +47,7 @@ const sandboxLimitMs = 120_000;
 
 export async function runReply(
   env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, artifactTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, replaceGroundingText, units }: ReplyInput,
-  controller: AbortController, emit: (event: ChatEvent) => void | Promise<unknown>,
+  controller: AbortController, emit: (event: ChatEvent) => void | Promise<unknown>, googleHistory?: ChatRequest["googleSearchHistory"],
 ) {
   const messageId = crypto.randomUUID();
   const requestId = request.requestId;
@@ -78,6 +80,8 @@ export async function runReply(
     const fetcher = key ? openAIFetch(env) : fetch;
     const readLimit = provider.model.webImageReading ? webImageReadLimit ?? 0 : 0;
     const job = { request, messageId, inputBytes, documents: new Map(documents),
+      refineGoogleSearch: provider.refineGoogleSearch && request.searchMode !== "off" && !retry
+        ? googleRefinement(request.messages, googleHistory, provider.refineGoogleSearch) : undefined,
       webImageReadLimit: readLimit, replaceGroundingText,
       webImageEditing: Boolean(webImageEditing && canEditWebImages(provider, request)),
       reserveWebImageRead: readLimit && webImageRoundUnits !== undefined ? async (count: number) => {
@@ -167,7 +171,8 @@ export async function runReply(
           event.data.artifacts = saved;
         }
         for (const citation of event.data.citations ?? []) {
-          const siteName = citation.siteName ?? knownCitationSite(new URL(citation.url).hostname);
+          const source = event.data.searchSuggestionsHtml ? groundingSourceHost(citation.url, citation.title) : undefined;
+          const siteName = citation.siteName ?? knownCitationSite(source ?? new URL(citation.url).hostname) ?? source;
           if (siteName) citation.siteName = siteName;
         }
         await settle(db, deviceId, requestId, usage);
@@ -213,7 +218,7 @@ export async function runReply(
   }
 }
 
-function legacyStream(c: GatewayContext, input: ReplyInput) {
+function legacyStream(c: GatewayContext, input: ReplyInput, googleHistory?: ChatRequest["googleSearchHistory"]) {
   c.header("Content-Type", "text/event-stream; charset=utf-8");
   return stream(c, async (writer) => {
     const controller = new AbortController();
@@ -225,7 +230,7 @@ function legacyStream(c: GatewayContext, input: ReplyInput) {
     const heartbeat = setInterval(() => { void writer.write(": keep-alive\n\n"); }, 15_000);
     const task = runReply(c.env, input, controller, (event) => {
       if (!writer.aborted && !signal?.aborted) return writer.write(replyEvent(event));
-    }).finally(() => {
+    }, googleHistory).finally(() => {
       clearInterval(heartbeat);
       signal?.removeEventListener("abort", cancel);
     });
@@ -305,7 +310,7 @@ export async function chat(c: GatewayContext) {
   const parsed = chatRequestSchema.safeParse(raw);
   if (!parsed.success) return fail(c, 400, "INVALID_CHAT", "聊天请求格式有误，请检查消息和模型设置。");
 
-  const request = parsed.data;
+  const { googleSearchHistory, ...request } = parsed.data;
   c.set("requestId", request.requestId);
   c.header("X-Request-Id", request.requestId);
   const device = c.get("device");
@@ -392,7 +397,8 @@ export async function chat(c: GatewayContext) {
       webImageRoundUnits: (provider.additionalReservation?.(request, initialUnits, webImages.count) ?? 0) - otherRounds } : {}),
     ...(artifacts?.length ? { artifacts } : {}),
     // Image-only requests need a positive D1 lease and settle with zero chat tokens.
-    units: request.webImageEditRetry ? 1 : initialUnits + otherRounds,
+    units: request.webImageEditRetry ? 1 : initialUnits + otherRounds + (liveSearch && googleSearchHistory
+      ? Math.max(...googleSearchHistory.map(({ answer }) => encoder.encode(answer).length)) : 0),
   };
   const stub = !liveSearch && c.req.query("resume") === "1" && c.env.RESUMABLE_CHAT !== "false"
     ? replyStub(c, request.requestId) : undefined;
@@ -400,5 +406,5 @@ export async function chat(c: GatewayContext) {
     return stub.fetch("https://reply.internal/" + request.requestId, { method: "POST", body: JSON.stringify(input) });
   }
   const rejection = await reserveReply(c.env, input);
-  return rejection ?? legacyStream(c, input);
+  return rejection ?? legacyStream(c, input, liveSearch ? googleSearchHistory : undefined);
 }
