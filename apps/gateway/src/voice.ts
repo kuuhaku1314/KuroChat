@@ -5,7 +5,7 @@ import type { GatewayContext } from "./context.ts";
 import { openAIFetch } from "./openai-relay.ts";
 import { speakOpenAI, transcribeOpenAI, voiceKey } from "./openai-voice.ts";
 import { ProviderError } from "./provider.ts";
-import { availableProviders } from "./providers.ts";
+import { modelsForDevice } from "./providers.ts";
 import { reserve, settleMedia } from "./repository.ts";
 
 function validWav(wav: ArrayBuffer) {
@@ -60,9 +60,8 @@ async function runVoice(c: GatewayContext, requestId: string, call: (signal: Abo
 }
 
 function enabledKey(c: GatewayContext) {
-  if (!c.get("device").modelKeys.includes("openai")) return;
   const key = voiceKey(c.env);
-  if (key && availableProviders(c.env).some(({ model }) => model.voice)) return key;
+  if (key && modelsForDevice(c.env, c.get("device").modelKeys).some(model => model.voice)) return key;
 }
 
 export async function transcribe(c: GatewayContext) {

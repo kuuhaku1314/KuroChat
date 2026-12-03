@@ -61,7 +61,7 @@ Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
 | 图片理解 | `OPENAI_VISION=true` | 默认开启，可设 `GEMINI_VISION=false` |
 | 图片生成和编辑 | `OPENAI_IMAGE_ENABLED=true`，可指定 `OPENAI_IMAGE_MODEL` | `GEMINI_IMAGE_ENABLED=true`，可指定 `GEMINI_IMAGE_MODEL` |
 | 代码执行和文件导出 | `OPENAI_FILE_OUTPUT_ENABLED=true` 并绑定 `ARTIFACTS` | `GEMINI_CODE_EXECUTION_ENABLED=true`、绑定 `ARTIFACTS` 并选用支持的模型 |
-| 语音转写和朗读 | `OPENAI_VOICE_ENABLED=true` | 当前适配器仅提供文字和图像交互 |
+| 语音 | `VOICE_PROVIDER=openai` 提供转写和朗读 | 同时获得 OpenAI 和 Gemini 授权的设备可复用 OpenAI 语音 |
 
 为测试设备指定供应商后，在单独的终端启动聊天界面。只用一家时将 `--models` 改为 `openai` 或 `gemini`。设置中的设备名称可在配对后修改。[本地聊天](http://127.0.0.1:5179/)
 
@@ -139,4 +139,8 @@ OpenAI 在使用代码执行时建立 1 GB 容器，网关取回输出文件后�
 
 ## OpenAI 语音
 
-`POST /v1/audio/transcribe?id=<uuid>` 接收最长 45 秒、16 kHz 单声道 PCM WAV。App 将转写结果放入输入框，发送后作为普通文字消息参与对话。`POST /v1/audio/speech` 使用所选音色朗读回复开头最多 1,200 个字符，返回 MP3。语音回复自动朗读默认关闭。开启后仅对语音提问返回的文字触发。设置中的音色试听使用随包附带的示例。[语音设置与限额](../packages/protocol/src/voice.ts) · [朗读模型、语速与指令](../apps/gateway/src/openai-voice.ts)
+配置 `VOICE_PROVIDER=openai` 和 `OPENAI_API_KEY` 即可选择 OpenAI 语音服务，包括只展示 Gemini 聊天模型的目录。设备需要 OpenAI 授权，以及当前聊天模型的供应商授权。`VOICE_PROVIDER=off` 关闭语音。省略此配置时，网关沿用 `OPENAI_ENABLED`、`OPENAI_VOICE_ENABLED` 和可用 OpenAI 聊天模型的语音配置。单个模型可用 `capabilities.voice: false` 关闭语音入口。
+
+`POST /v1/audio/transcribe?id=<uuid>` 接收最长 45 秒、16 kHz 单声道 PCM WAV。App 把转写结果放进输入框，用户确认发送后，当前聊天模型收到普通文字消息。
+
+`POST /v1/audio/speech` 通过 OpenAI 按所选音色朗读回复开头最多 1,200 个字符并返回 MP3。转写和朗读共用设备的语音额度。自动朗读默认关闭，开启后仅对支持语音的模型在语音提问后触发。设置中的音色试听使用随包附带的示例。[语音设置与限额](../packages/protocol/src/voice.ts) · [朗读模型、语速与指令](../apps/gateway/src/openai-voice.ts)

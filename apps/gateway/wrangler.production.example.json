@@ -14,7 +14,7 @@
     "OPENAI_VISION": "true",
     "OPENAI_IMAGE_ENABLED": "true",
     "OPENAI_FILE_OUTPUT_ENABLED": "true",
-    "OPENAI_VOICE_ENABLED": "true",
+    "VOICE_PROVIDER": "openai",
     "GEMINI_ENABLED": "false",
     "GEMINI_CODE_EXECUTION_ENABLED": "false",
     "RESUMABLE_CHAT": "true"

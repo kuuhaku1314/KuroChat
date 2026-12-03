@@ -30,6 +30,7 @@ export type GatewayEnv = {
     OPENAI_FILE_OUTPUT_ENABLED?: string;
     OPENAI_IMAGE_MODEL?: string;
     OPENAI_VOICE_ENABLED?: string;
+    VOICE_PROVIDER?: string;
   };
   Variables: { requestId: string; device: Device };
 };

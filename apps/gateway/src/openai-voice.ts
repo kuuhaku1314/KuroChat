@@ -48,6 +48,8 @@ Read every word in order, in its original language, including the entire final s
 Do not translate, paraphrase, omit any text, or add words of your own.`;
 
 export function voiceKey(env: GatewayEnv["Bindings"]) {
+  const provider = env.VOICE_PROVIDER?.trim();
+  if (provider) return provider === "openai" ? env.OPENAI_API_KEY?.trim() : undefined;
   if (env.OPENAI_ENABLED === "true" && env.OPENAI_VOICE_ENABLED === "true") return env.OPENAI_API_KEY?.trim();
 }
 

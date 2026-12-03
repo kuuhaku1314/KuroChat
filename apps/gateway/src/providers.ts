@@ -1,4 +1,5 @@
 import type { GatewayEnv } from "./context.ts";
+import { modelGrant } from "./model-access.ts";
 import { createGeminiProvider } from "./gemini.ts";
 import { createGeminiImage, defaultGeminiImageModel } from "./gemini-image.ts";
 import { builtInCatalog, readModelCatalog } from "./model-catalog.ts";
@@ -92,4 +93,13 @@ export function availableProviders(env: GatewayEnv["Bindings"]): ChatProvider[] 
     if (configured) providers.push(configured);
   }
   return providers;
+}
+
+export function modelsForDevice(env: GatewayEnv["Bindings"], grants: string[]) {
+  const models = availableProviders(env).map(({ model }) => model).filter(model => grants.includes(modelGrant(model.key)));
+  if (!grants.includes("openai") || !voiceKey(env)) return models;
+  // Legacy configurations grant voice through an enabled OpenAI chat model.
+  const sharedVoice = env.VOICE_PROVIDER?.trim() === "openai" || models.some(model => model.voice);
+  return models.map(model => sharedVoice && modelGrant(model.key) === "gemini" && model.voice !== false
+    ? { ...model, voice: true } : model);
 }

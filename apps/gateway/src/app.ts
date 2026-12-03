@@ -12,10 +12,9 @@ import { chat, chatReply } from "./chat.ts";
 import { fail } from "./context.ts";
 import type { GatewayEnv } from "./context.ts";
 import { generateImage } from "./image-generation.ts";
-import { modelGrant } from "./model-access.ts";
 import { readModelCatalog } from "./model-catalog.ts";
 import { defaultOpenAIModelKey } from "./openai-models.ts";
-import { availableProviders } from "./providers.ts";
+import { modelsForDevice } from "./providers.ts";
 import { allowPairAttempt, dailyUsage, findDevice, redeemPairCode, renameDevice } from "./repository.ts";
 import { generateTitle } from "./title.ts";
 import { speak, transcribe } from "./voice.ts";
@@ -84,12 +83,11 @@ app.get("/v1/config", requireDevice, (c) => {
   const { id, label, modelKeys } = c.get("device");
   const supportsGrounding = c.req.query("grounding") === "1";
   const supportsArtifacts = c.req.query("artifacts") === "1";
-  const models = availableProviders(c.env).map(({ model }) => model).filter(({ key }) => modelKeys.includes(modelGrant(key)))
-    .map((model) => ({
-      ...model,
-      ...(!supportsGrounding && model.liveSearch ? { searchModes: ["off"], liveSearch: undefined } : {}),
-      ...(!supportsArtifacts ? { fileOutput: undefined, imageEditing: undefined, webImageEditRetry: undefined } : {}),
-    }));
+  const models = modelsForDevice(c.env, modelKeys).map((model) => ({
+    ...model,
+    ...(!supportsGrounding && model.liveSearch ? { searchModes: ["off"], liveSearch: undefined } : {}),
+    ...(!supportsArtifacts ? { fileOutput: undefined, imageEditing: undefined, webImageEditRetry: undefined } : {}),
+  }));
   const preferredKey = readModelCatalog(c.env.MODEL_CATALOG)?.defaultModelKey ?? defaultOpenAIModelKey;
   const defaultModelKey = models.find(({ key }) => key === preferredKey)?.key
     ?? models.find(({ key }) => key === defaultOpenAIModelKey)?.key ?? models[0]?.key ?? "";

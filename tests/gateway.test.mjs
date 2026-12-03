@@ -287,7 +287,8 @@ test("Luna calls the image tool for a completed request, streams JPEG chunks and
 test("voice is device-scoped, validates audio before dispatch, returns text and MP3, and enforces shared voice quota", async ({ mock }) => {
   const { token, deviceId } = await pair("语音测试设备", ["openai"]);
   const { token: mockOnly } = await pair("语音未启用设备");
-  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "audio-fixture-key", OPENAI_VOICE_ENABLED: "true" };
+  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "audio-fixture-key", OPENAI_VOICE_ENABLED: "true",
+    GEMINI_ENABLED: "true", GEMINI_API_KEY: "gemini-fixture" };
   const wav = Buffer.alloc(44 + 8000);
   wav.write("RIFF", 0);
   wav.writeUInt32LE(wav.length - 8, 4);
@@ -331,8 +332,8 @@ test("voice is device-scoped, validates audio before dispatch, returns text and 
     assert.equal(body.messages, undefined);
     return new Response(mp3, { headers: { "Content-Type": "audio/mpeg" } });
   });
-  const transcribe = (id, raw = wav, device = token) => call("/v1/audio/transcribe?id=" + id, {
-    token: device, raw, headers: { ...privateClientHeaders, "Content-Type": "audio/wav" }, bindings,
+  const transcribe = (id, raw = wav, device = token, flags = bindings) => call("/v1/audio/transcribe?id=" + id, {
+    token: device, raw, headers: { ...privateClientHeaders, "Content-Type": "audio/wav" }, bindings: flags,
   });
   const speech = (voice = "alloy", flags = bindings) => call("/v1/audio/speech", {
     token, bindings: flags, headers: privateClientHeaders, body: { requestId: crypto.randomUUID(), text: script, voice },
@@ -357,6 +358,37 @@ test("voice is device-scoped, validates audio before dispatch, returns text and 
   const usage = await (await call("/v1/usage", { token })).json();
   assert.deepEqual([usage.requestCount, usage.voiceRequestCount, usage.dailyVoice, usage.usedUnits], [100, 100, 100, 0]);
   assert.equal(upstreamCalls, 3);
+
+  const { token: geminiOnly } = await pair("Gemini 语音输入", ["gemini"]);
+  const { token: both } = await pair("语音与双模型", ["openai", "gemini"]);
+  const config = async (device, flags = bindings) => (await (await call("/v1/config", { token: device, bindings: flags })).json()).models;
+  const gemini = (models) => models.find(model => model.key.startsWith("gemini-"));
+  assert.ok(!gemini(await config(geminiOnly)).voice);
+  assert.equal((await transcribe(crypto.randomUUID(), wav, geminiOnly)).status, 403);
+  assert.equal(gemini(await config(both)).voice, true);
+  const dictation = await transcribe(crypto.randomUUID(), wav, both);
+  assert.equal(dictation.status, 200);
+  assert.deepEqual(await dictation.json(), { text: "月球是地球唯一的天然卫星。" });
+  const denied = await call("/v1/audio/speech", { token: geminiOnly, bindings,
+    body: { requestId: crypto.randomUUID(), text: script, voice: "alloy" } });
+  assert.equal(denied.status, 403);
+  assert.equal((await (await call("/v1/usage", { token: both })).json()).voiceRequestCount, 1);
+  const catalog = (openaiVoice, geminiVoice) => ({ ...bindings, MODEL_CATALOG: JSON.stringify({ models: [
+    { provider: "openai", key: "openai", id: "gpt-6-luna", label: "OpenAI", capabilities: { voice: openaiVoice } },
+    { provider: "gemini", key: "gemini-4-neon", id: "gemini-4-neon", label: "Gemini", capabilities: { voice: geminiVoice } },
+  ] }) });
+  assert.equal(gemini(await config(both, catalog(true, false))).voice, false);
+  const restricted = catalog(false, true);
+  assert.ok(!gemini(await config(both, restricted)).voice);
+  assert.equal((await transcribe(crypto.randomUUID(), wav, both, restricted)).status, 403);
+  const sharedAudio = { ...bindings, OPENAI_ENABLED: "false", OPENAI_VOICE_ENABLED: "false", VOICE_PROVIDER: "openai" };
+  const sharedModels = await config(both, sharedAudio);
+  assert.ok(sharedModels.length && sharedModels.every(model => model.key.startsWith("gemini-") && model.voice));
+  assert.equal((await transcribe(crypto.randomUUID(), wav, both, sharedAudio)).status, 200);
+  assert.equal((await transcribe(crypto.randomUUID(), wav, geminiOnly, sharedAudio)).status, 403);
+  assert.equal((await transcribe(crypto.randomUUID(), wav, both, { ...bindings, VOICE_PROVIDER: "off" })).status, 403);
+  assert.ok(!gemini(await config(both, { ...sharedAudio, OPENAI_API_KEY: "" })).voice);
+  assert.equal(upstreamCalls, 5);
 });
 
 test("a later message can edit its preceding image and uses the same image quota", async ({ mock }) => {
