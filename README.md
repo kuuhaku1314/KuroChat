@@ -2,6 +2,12 @@
 
 KuroChat 是可自托管的 Android AI 聊天应用。聊天记录、原始附件和个人设置保存在设备上。Cloudflare Worker 负责设备配对、用量控制、模型调用和中断后补收回复。
 
+<p align="center">
+  <a href="docs/screenshots/chat.png"><img src="docs/screenshots/chat.png" width="255" alt="日常问答：用表格列出手冲咖啡的步骤和时间"></a>
+  <a href="docs/screenshots/vision.png"><img src="docs/screenshots/vision.png" width="255" alt="图片问答：读取步道海拔图，比较三段路线的平均坡度"></a>
+  <a href="docs/screenshots/history.png"><img src="docs/screenshots/history.png" width="255" alt="历史搜索：用「冷萃」查找会话标题和消息正文"></a>
+</p>
+
 - 支持 OpenAI 和 Gemini，可由部署者按设备和模型开放能力。
 - 支持流式回复、联网引用、图片编辑、附件问答、Python 执行和文件下载。具体能力取决于模型。
 - 可按正文搜索并定位消息，保存每个会话的文字草稿，也可编辑最后一问后重新发送。
