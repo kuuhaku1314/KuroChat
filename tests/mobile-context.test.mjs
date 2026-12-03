@@ -99,7 +99,7 @@ test("可以比较两个文件，原位置保持不变，合计超预算时停�
   assert.equal(textOnly.omittedDocuments, true);
 });
 
-test("只有支持看网页图片的模型获得最近一组有效结果，顺序与卡片相同，历史正文不变", () => {
+test("支持查看或编辑网页图片的模型获得最近一组有效结果，顺序与卡片相同，历史正文不变", () => {
   const image = (id) => ({ imageUrl: `https://images.example.com/${id}.jpg`, sourceUrl: `https://example.com/page/${id}` });
   const pictured = (label, webImages, status = "completed") => {
     const pair = turn(label, "", status);
@@ -120,6 +120,8 @@ test("只有支持看网页图片的模型获得最近一组有效结果，顺�
   const model = { maxInputBytes: defaultTextContextUnits, vision: true, searchModes: ["off"], webImageReading: true };
   const actual = buildContext(history, question, model);
   assert.deepEqual(actual.webImageReferences, current);
+  const editOnly = { ...model, vision: false, webImageReading: false, webImageEditRetry: true };
+  assert.deepEqual(buildContext(history, "把第二张图改成绿色", editOnly).webImageReferences, current);
   assert.ok(actual.messages.some(({ parts }) => parts[0].text === "已找到 3 张网页图片。"));
   assert.equal(actual.webImageReferences[1].imageUrl, current[1].imageUrl);
   assert.deepEqual(actual.attachments, []);

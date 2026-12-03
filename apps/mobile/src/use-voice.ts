@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { defaultVoice, voiceMaxSeconds, voiceMaxText, voices } from "@kuroneko/protocol/voice";
+import { voiceBelongsTo, voiceMaxSeconds, voiceMaxText } from "@kuroneko/protocol/voice";
 import type { Voice } from "@kuroneko/protocol/voice";
 import { synthesize, transcribe } from "./api";
 import { createId } from "./chat-model";
@@ -9,10 +9,10 @@ import { conversationVoices, onVoiceCacheClearing, recordedAudio, saveVoice, sub
 import type { VoiceReceipt } from "./voice-cache";
 
 type Recording = { controller: AbortController; timer?: ReturnType<typeof setTimeout>; finish?: () => Promise<Blob> };
-export type Playback = { id: string; truncated: boolean; url?: string; replaying?: boolean };
+export type Playback = { id: string; truncated: boolean; url?: string; replaying?: boolean; previewVoice?: Voice };
 export const voicePreviewId = "voice-preview";
 
-export function useVoice(token: string | null, conversationId: string | null, onTranscript: (text: string) => void, onError: (message: string) => void) {
+export function useVoice(token: string | null, conversationId: string | null, modelKey: string | undefined, onTranscript: (text: string) => void, onError: (message: string) => void) {
   const recording = useRef<Recording | null>(null);
   const speech = useRef<{ id: string; conversationId?: string; abort?: AbortController; url?: string } | null>(null);
   const [capture, setCapture] = useState<"requesting" | "recording" | "transcribing" | null>(null);
@@ -72,7 +72,7 @@ export function useVoice(token: string | null, conversationId: string | null, on
 
   async function finish() {
     const run = recording.current;
-    if (!run?.finish || !token) return;
+    if (!run?.finish || !token || !modelKey) return;
     const collect = run.finish;
     run.finish = undefined;
     clearTimeout(run.timer);
@@ -80,7 +80,7 @@ export function useVoice(token: string | null, conversationId: string | null, on
     try {
       const { signal } = run.controller;
       const wav = await collect();
-      const text = await transcribe(createId(), wav, token, signal);
+      const text = await transcribe(createId(), wav, token, signal, modelKey);
       if (recording.current === run) onTranscript(text);
     } catch (error) {
       if (recording.current === run) onError(errorText(error));
@@ -90,7 +90,7 @@ export function useVoice(token: string | null, conversationId: string | null, on
   }
 
   async function record() {
-    if (!token || recording.current) return;
+    if (!token || !modelKey || recording.current) return;
     stopSpeech();
     onError("");
     const run = { controller: new AbortController() } as Recording;
@@ -132,8 +132,8 @@ export function useVoice(token: string | null, conversationId: string | null, on
       });
       if (speech.current !== run) return;
       if (!audio) {
-        if (saved || !allowSynthesis || !token || !navigator.onLine) throw new Error("本机还没有这段朗读，可在联网后使用支持语音的助手生成。");
-        audio = await synthesize({ requestId: createId(), text: limit, voice }, token, abort.signal);
+        if (saved || !allowSynthesis || !token || !modelKey || !navigator.onLine) throw new Error("本机还没有这段朗读，可在联网后使用支持语音的助手生成。");
+        audio = await synthesize({ requestId: createId(), text: limit, voice }, token, abort.signal, modelKey);
         if (speech.current !== run) return;
         await saveVoice(receipt, audio, abort.signal).catch(() => {
           if (speech.current === run) onError("朗读已生成，但未能保存在本机。");
@@ -155,14 +155,14 @@ export function useVoice(token: string | null, conversationId: string | null, on
 
   function preview(voice: Voice) {
     if (recording.current) return;
-    const stopping = speech.current?.id === voicePreviewId;
+    const file = voiceBelongsTo(voice, "gemini") ? `gemini/${voice}.wav` : `${voice}.mp3`;
+    const url = `${import.meta.env.BASE_URL}voice-previews/${file}`;
+    const stopping = speech.current?.id === voicePreviewId && speech.current.url === url;
     stopSpeech();
     onError("");
     if (stopping) return;
-    const file = voices.includes(voice) ? voice : defaultVoice;
-    const url = `${import.meta.env.BASE_URL}voice-previews/${file}.mp3`;
     speech.current = { id: voicePreviewId, url };
-    setPlayback({ id: voicePreviewId, url, truncated: false });
+    setPlayback({ id: voicePreviewId, url, truncated: false, previewVoice: voice });
   }
 
   return { capture, record, finish, cancelRecording, playback, play, preview, stopSpeech, receipts, replay };

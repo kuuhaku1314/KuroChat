@@ -1,6 +1,6 @@
 import { openAIHeaders } from "./openai-headers.ts";
 import { lunaModel } from "./openai-models.ts";
-import { readOpenAIUsage } from "./openai.ts";
+import { readOpenAIUsage } from "./openai-usage.ts";
 import { ProviderError } from "./provider.ts";
 import type { ChatProvider } from "./provider.ts";
 import { titleInstructions, titleOutputLimit, titleSchema } from "./title-prompt.ts";

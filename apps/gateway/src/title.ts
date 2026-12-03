@@ -4,21 +4,39 @@ import { fail } from "./context.ts";
 import type { GatewayContext } from "./context.ts";
 import { modelGrant } from "./model-access.ts";
 import { lunaModel } from "./openai-models.ts";
+import { createOpenAITitle } from "./openai-title.ts";
+import { openAIFetch } from "./openai-relay.ts";
+import { createGeminiProvider } from "./gemini.ts";
 import { ProviderError } from "./provider.ts";
 import { availableProviders } from "./providers.ts";
 import { reserve, settle } from "./repository.ts";
 import { titleInstructions } from "./title-prompt.ts";
+
+function titleService(c: GatewayContext, chatKey: string | undefined) {
+  const grants = c.get("device").modelKeys;
+  const models = availableProviders(c.env).filter(({ model }) => grants.includes(modelGrant(model.key)));
+  if (chatKey && !models.some(({ model }) => model.key === chatKey)) return;
+  const selected = c.env.TITLE_PROVIDER?.trim() || "native";
+  if (selected === "openai" && grants.includes("openai") && c.env.OPENAI_API_KEY?.trim()) {
+    return { key: lunaModel.key, service: createOpenAITitle(c.env.OPENAI_API_KEY.trim(), openAIFetch(c.env)) };
+  }
+  if (selected === "gemini" && grants.includes("gemini") && c.env.GEMINI_API_KEY?.trim()) {
+    const provider = createGeminiProvider(c.env.GEMINI_API_KEY.trim(), "gemini-3.1-flash-lite");
+    return { key: provider.model.key, service: provider.title };
+  }
+  if (selected !== "native") return;
+  const key = chatKey && modelGrant(chatKey) !== "openai" ? chatKey : lunaModel.key;
+  const provider = models.find(({ model }) => model.key === key) ?? (!chatKey ? models.find(({ title }) => title) : undefined);
+  if (provider?.title) return { key: provider.model.key, service: provider.title };
+}
 
 export async function generateTitle(c: GatewayContext) {
   const parsed = titleRequestSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return fail(c, 400, "INVALID_TITLE_REQUEST", "标题请求格式有误。");
   const device = c.get("device");
   const { conversationId, modelKey, ...exchange } = parsed.data;
-  const supported = availableProviders(c.env).filter(({ model }) => device.modelKeys.includes(modelGrant(model.key)));
-  const key = modelKey && modelGrant(modelKey) !== "openai" ? modelKey : lunaModel.key;
-  const provider = supported.find(({ model }) => model.key === key)
-    ?? (modelKey === undefined ? supported.find(({ title }) => title) : undefined);
-  if (!provider?.title) {
+  const selected = titleService(c, modelKey);
+  if (!selected?.service) {
     return fail(c, 403, "TITLE_FORBIDDEN", "这台设备暂时无法生成标题。");
   }
   const input = JSON.stringify(exchange);
@@ -26,9 +44,10 @@ export async function generateTitle(c: GatewayContext) {
   const db = c.env.DB;
   const globalUnits = Number(c.env.GLOBAL_DAILY_UNITS);
   if (!Number.isSafeInteger(globalUnits) || globalUnits < 1) throw new Error("Invalid gateway quota configuration");
-  const units = new TextEncoder().encode(titleInstructions + input).byteLength + provider.title.maxOutputTokens + 256;
+  const units = new TextEncoder().encode(titleInstructions + input).byteLength + selected.service.maxOutputTokens + 256;
   const reserved = await reserve(db, {
-    deviceId: device.id, requestId, modelKey: provider.model.key, units, globalUnits, now: Date.now(),
+    deviceId: device.id, requestId, modelKey: selected.key, capabilityGrant: modelKey ? modelGrant(modelKey) : undefined,
+    units, globalUnits, now: Date.now(),
   });
   if (reserved === "revoked") return fail(c, 401, "DEVICE_UNAUTHORIZED", "请重新配对设备。");
   if (reserved === "forbidden") return fail(c, 403, "TITLE_FORBIDDEN", "这台设备暂时无法生成标题。");
@@ -39,7 +58,7 @@ export async function generateTitle(c: GatewayContext) {
   const deadline = AbortSignal.timeout(10_000);
   let usage: Usage | undefined;
   try {
-    const result = await provider.title.generate(input, AbortSignal.any([deadline, c.req.raw.signal]));
+    const result = await selected.service.generate(input, AbortSignal.any([deadline, c.req.raw.signal]));
     usage = result.usage;
     if (typeof result.title !== "string") return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。", true);
     const checked = titleResponseSchema.safeParse(JSON.parse(result.title));

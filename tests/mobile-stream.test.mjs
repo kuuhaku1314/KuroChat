@@ -47,6 +47,27 @@ test("chat receives long citations and search suggestions together", async ({ mo
   assert.equal(result.searchSuggestionsHtml, searchSuggestionsHtml);
 });
 
+test("a negotiated grounded answer replaces the streamed search preamble before its citations arrive", async ({ mock }) => {
+  const event = (name, data) => "event: " + name + "\ndata: " + JSON.stringify(data) + "\n\n";
+  const citations = [{ title: "来源", url: "https://example.org/page", range: { start: 0, end: 2 } }];
+  mock.method(globalThis, "fetch", async url => {
+    assert.ok(url.includes("replaceText=1"));
+    return new Response(event("start", body) + event("delta", { text: "前导文字。" }) +
+      event("status", { phase: "searching", replaceText: true }) + event("delta", { text: "结果。" }) +
+      event("done", { citations }), { headers: { "Content-Type": "text/event-stream" } });
+  });
+  let text = "";
+  const done = await streamChat(body, "token", AbortSignal.timeout(1000), {
+    onDelta(delta) { text += delta; }, onStatus(phase, _edit, replace) {
+      assert.equal(phase, "searching");
+      if (replace) text = "";
+    },
+  });
+  assert.equal(text, "结果。");
+  const { start, end } = done.citations[0].range;
+  assert.equal(text.slice(start, end), "结果");
+});
+
 test("chat does not retry after the reply stream has opened", async ({ mock }) => {
   const fetcher = mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
     start(controller) { controller.error(new TypeError("network interrupted")); },
@@ -100,7 +121,7 @@ test("live and resumed image edits retain the exact source before completion and
   const first = await streamChat({ ...body, imageMode: "auto" }, "token", signal, progress);
   const replay = await resumeChat(body.requestId, "token", signal, progress);
   assert.deepEqual([first.webImageEdit, replay.webImageEdit, ...phases], Array(4).fill(recipe));
-  assert.deepEqual(calls, [["/v1/chat/stream?grounding=1", "POST"], ["/v1/chat/stream/" + body.requestId, "GET"]]);
+  assert.deepEqual(calls, [["/v1/chat/stream?grounding=1&replaceText=1", "POST"], ["/v1/chat/stream/" + body.requestId, "GET"]]);
   failure = true;
   await assert.rejects(resumeChat(body.requestId, "token", signal, progress), { code: "WEB_IMAGE_UNAVAILABLE" });
   assert.deepEqual(phases.at(-1), recipe);

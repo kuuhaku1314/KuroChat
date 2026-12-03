@@ -1,5 +1,6 @@
 import type { Model, ReasoningEffort } from "@kuroneko/protocol";
-import type { Voice } from "@kuroneko/protocol/voice";
+import type { VoiceStyle } from "@kuroneko/protocol/voice";
+import { speechProvider, transcriptionProvider } from "@kuroneko/protocol/voice";
 
 export type EffortMeta = {
   label: string;
@@ -16,11 +17,11 @@ export const effortMeta: Record<ReasoningEffort, EffortMeta> = {
   max: { label: "最高深度", short: "最高", hint: "全力思考难题，耗时较长" },
 };
 
-export const voiceMeta: Record<Voice, { name: string; trait: string }> = {
-  coral: { name: "Coral", trait: "温暖清亮" },
-  alloy: { name: "Alloy", trait: "沉稳中性" },
-  sage: { name: "Sage", trait: "温和知性" },
-  verse: { name: "Verse", trait: "活泼自然" },
+export const voiceStyles: Record<VoiceStyle, string> = {
+  coral: "温暖",
+  alloy: "沉稳",
+  sage: "亲切",
+  verse: "活泼",
 };
 
 export const phaseMeta: Record<string, { text: string; icon: "think" | "search" | "image" | "time" | "calc" | "reply" }> = {
@@ -76,7 +77,9 @@ export function modelCapabilities(model: Model): Array<{ id: string; label: stri
   if (model.imageEditing) list.push({ id: "edit", label: "改图" });
   if (model.fileOutput) list.push({ id: "export", label: "导出" });
   if (model.fileOutput) list.push({ id: "python", label: "运行 Python" });
-  if (model.voice) list.push({ id: "voice", label: "语音" });
+  const microphone = transcriptionProvider(model);
+  const speech = speechProvider(model);
+  if (microphone || speech) list.push({ id: "voice", label: microphone && speech ? "语音" : microphone ? "语音输入" : "语音朗读" });
   if (model.reasoningEfforts.length > 1) list.push({ id: "reason", label: "深度思考" });
   return list;
 }

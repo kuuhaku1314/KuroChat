@@ -542,7 +542,7 @@ export function useChat() {
     const resumable = Boolean(config.resumableChat) && !(model.liveSearch && requestSearchMode !== "off");
     const reply: Message = {
       id: lastReply?.id ?? createId(), role: "assistant", text: "", status: "streaming", error: null,
-      voiceReply: model.voice === true && (submission?.value.fromVoice === true || (!edited && lastReply?.voiceReply === true)),
+      voiceReply: submission?.value.fromVoice === true || (!edited && lastReply?.voiceReply === true),
       createdAt: lastReply?.createdAt ?? now, imageGeneration: retryImage, webImageEdit: webImageEditRetry,
       replacing: lastReply && lastUser ? { user: lastUser, reply: lastReply } : undefined,
       resumeRequestId: resumable ? requestId : undefined,
@@ -658,8 +658,14 @@ export function useChat() {
       checkChatAbort(signal);
       run.submitted = true;
       const { image: jpeg, citations, webImages, webImageEdit, searchSuggestionsHtml, artifacts, usage, finishReason } = await streamChat(body, token, signal, {
-        onStatus(phase, edit) {
+        onStatus(phase, edit, replaceText) {
           if (phase === "searching" && model.liveSearch) run.liveSearch = true;
+          if (replaceText && run.liveSearch) {
+            run.reply.text = "";
+            run.reveal = new ReplyTextReveal();
+            paint(run, true);
+            void flush(run).catch(() => setNotice("本地保存失败，请检查设备存储。"));
+          }
           updatePhase(run, phase, edit);
         },
         onDelta(delta) {

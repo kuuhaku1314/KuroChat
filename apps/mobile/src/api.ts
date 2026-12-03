@@ -8,7 +8,7 @@ import { androidReleaseSchema } from "@kuroneko/protocol/android-release";
 import { maxDocumentTokens } from "@kuroneko/protocol/documents";
 import { imageChunkBytes, inlineImageMime, maxInlineImageBytes } from "@kuroneko/protocol/images";
 import { readEvents } from "@kuroneko/protocol/sse";
-import { voiceMaxSpeechBytes } from "@kuroneko/protocol/voice";
+import { speechByteLimit } from "@kuroneko/protocol/voice";
 import type { ChatDocument } from "./documents";
 
 declare const __GATEWAY__: string;
@@ -30,7 +30,7 @@ export class ChatConnectionError extends Error {}
 
 type ResponseProgress = {
   onDelta(text: string): void;
-  onStatus(phase: string, webImageEdit?: WebImageEditRecipe | null): void;
+  onStatus(phase: string, webImageEdit?: WebImageEditRecipe | null, replaceText?: boolean): void;
 };
 
 // A final event can contain citations, escaped search suggestions and file metadata together.
@@ -129,8 +129,8 @@ async function voiceRequest<T>(path: string, init: RequestInit, signal: AbortSig
   }
 }
 
-export function transcribe(id: string, recording: Blob, token: string, signal: AbortSignal) {
-  return voiceRequest(`/v1/audio/transcribe?id=${id}`, {
+export function transcribe(id: string, recording: Blob, token: string, signal: AbortSignal, modelKey: string) {
+  return voiceRequest(`/v1/audio/transcribe?${new URLSearchParams({ id, modelKey })}`, {
     body: recording, headers: { ...authorize(token), "Content-Type": "audio/wav" },
   }, signal, async (response) => {
     const data = await response.json();
@@ -141,13 +141,33 @@ export function transcribe(id: string, recording: Blob, token: string, signal: A
   });
 }
 
-export function synthesize(body: SpeechRequest, token: string, signal: AbortSignal) {
-  return voiceRequest("/v1/audio/speech", {
-    body: JSON.stringify(body), headers: { ...bodyHeaders, ...authorize(token), Accept: "audio/mpeg" },
+export function synthesize(body: SpeechRequest, token: string, signal: AbortSignal, modelKey: string) {
+  return voiceRequest(`/v1/audio/speech?${new URLSearchParams({ modelKey })}`, {
+    body: JSON.stringify(body), headers: { ...bodyHeaders, ...authorize(token), Accept: "audio/mpeg, audio/wav" },
   }, signal, async (response) => {
-    const audio = await response.blob();
-    if (audio.type !== "audio/mpeg" || !audio.size || audio.size > voiceMaxSpeechBytes) throw new Error("朗读音频不可用，请重试。");
-    return audio;
+    const mime = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() ?? "";
+    const limit = speechByteLimit(mime);
+    if (!limit || !response.body || Number(response.headers.get("Content-Length")) > limit) {
+      await response.body?.cancel();
+      throw new Error("朗读音频不可用，请重试。");
+    }
+    const reader = response.body.getReader();
+    const parts: BlobPart[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        size += chunk.value.byteLength;
+        if (size > limit) {
+          await reader.cancel();
+          throw new Error("朗读音频过大，请缩短回复。");
+        }
+        parts.push(new Uint8Array(chunk.value));
+      }
+    } finally { reader.releaseLock(); }
+    if (!size) throw new Error("朗读音频为空，请重试。");
+    return new Blob(parts, { type: mime });
   });
 }
 
@@ -202,7 +222,7 @@ function decodeImageChunk(base64: unknown) {
 
 export function streamChat(body: ChatRequest, token: string, signal: AbortSignal, progress: ResponseProgress, resumable = false) {
   return receiveChat(body.requestId, Boolean(body.imageMode), signal, progress, (connection) => request(
-    resumable ? "/v1/chat/stream?grounding=1&resume=1" : "/v1/chat/stream?grounding=1", {
+    resumable ? "/v1/chat/stream?grounding=1&resume=1" : "/v1/chat/stream?grounding=1&replaceText=1", {
       method: "POST", headers: { ...bodyHeaders, ...authorize(token), Accept: "text/event-stream" },
       body: JSON.stringify(body), signal: connection,
     }), true);
@@ -282,7 +302,8 @@ async function receiveChat(
         started = true;
       } else if (started) {
         if (event === "status" && typeof payload?.phase === "string") {
-          progress.onStatus(payload.phase, allowImage ? readEditState(payload.webImageEdit) : undefined);
+          progress.onStatus(payload.phase, allowImage ? readEditState(payload.webImageEdit) : undefined,
+            payload.phase === "searching" && payload.replaceText === true);
         }
         if (event === "delta" && typeof payload?.text === "string") progress.onDelta(payload.text);
         if (event === "image") {

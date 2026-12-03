@@ -69,6 +69,38 @@ async function pair(label = "测试手机", models) {
   return response.json();
 }
 
+test("titles can use a different authorized service without exposing chat models or duplicating charges", async ({ mock }) => {
+  const { token } = await pair("Shared title", ["openai", "gemini"]);
+  const geminiOnly = await pair("Gemini title only", ["gemini"]);
+  const bindings = { OPENAI_API_KEY: "fixture-openai", GEMINI_API_KEY: "fixture-gemini", OPENAI_ENABLED: "true", GEMINI_ENABLED: "true" };
+  const calls = [];
+  mock.method(globalThis, "fetch", async (url, init) => {
+    const data = JSON.parse(init.body);
+    calls.push({ url, data });
+    if (url.includes("generativelanguage.googleapis.com")) {
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: '{"title":"读书计划"}' }] } }],
+        usageMetadata: { promptTokenCount: 80, totalTokenCount: 86 } });
+    }
+    return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '{"title":"读书计划"}' }] }],
+      usage: { input_tokens: 50, output_tokens: 6 } });
+  });
+  const send = (credential, modelKey, mode, conversationId = crypto.randomUUID()) =>
+    call("/v1/chat/title", { token: credential, bindings: { ...bindings, TITLE_PROVIDER: mode },
+      body: { modelKey, conversationId, question: "帮我制订读书计划" } });
+  const key = "gemini-3-1-flash-lite";
+  assert.equal((await send(geminiOnly.token, key, "openai")).status, 403);
+  assert.equal((await send(geminiOnly.token, "openai", "gemini")).status, 403);
+  assert.equal((await send(token, key, "off")).status, 403);
+  assert.equal(calls.length, 0);
+  const id = crypto.randomUUID();
+  assert.deepEqual(await (await send(token, key, "openai", id)).json(), { title: "读书计划" });
+  assert.equal((await send(token, key, "openai", id)).status, 409);
+  assert.deepEqual(await (await send(token, "openai", "gemini")).json(), { title: "读书计划" });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].data.model, "gpt-6-luna");
+  assert.match(calls[1].url, /gemini-3\.1-flash-lite:generateContent$/);
+});
+
 const privateClientHeaders = {
   "CF-Connecting-IP": "192.0.2.45",
   "CF-Connecting-IPv6": "2001:db8::45",
@@ -389,6 +421,57 @@ test("voice is device-scoped, validates audio before dispatch, returns text and 
   assert.equal((await transcribe(crypto.randomUUID(), wav, both, { ...bindings, VOICE_PROVIDER: "off" })).status, 403);
   assert.ok(!gemini(await config(both, { ...sharedAudio, OPENAI_API_KEY: "" })).voice);
   assert.equal(upstreamCalls, 5);
+
+  const mixed = { ...bindings, VOICE_PROVIDER: "off", TRANSCRIPTION_PROVIDER: "openai", SPEECH_PROVIDER: "gemini" };
+  const speakAs = (device, voice, flags, model) => call("/v1/audio/speech" + (model ? "?modelKey=" + model : ""), {
+    token: device, bindings: flags, body: { requestId: crypto.randomUUID(), text: script, voice },
+  });
+  const split = gemini(await config(both, mixed));
+  assert.deepEqual([split.transcriptionProvider, split.speechProvider, split.voice], ["openai", "gemini", false]);
+  assert.equal((await speakAs(both, "alloy", mixed)).status, 400);
+  assert.equal((await speakAs(both, "Kore", { ...mixed, SPEECH_PROVIDER: "off" })).status, 403);
+  assert.equal((await transcribe(crypto.randomUUID(), wav, both, { ...mixed, TRANSCRIPTION_PROVIDER: "off" })).status, 403);
+  assert.equal((await transcribe(crypto.randomUUID(), wav, geminiOnly, mixed)).status, 403);
+  assert.equal((await speakAs(token, "Kore", mixed)).status, 403);
+  assert.equal(upstreamCalls, 5);
+  const speechOnly = gemini(await config(geminiOnly, mixed));
+  assert.deepEqual([speechOnly.transcriptionProvider, speechOnly.speechProvider, speechOnly.voice], [undefined, "gemini", false]);
+  const inputOnly = gemini(await config(both, { ...mixed, SPEECH_PROVIDER: "off" }));
+  assert.deepEqual([inputOnly.transcriptionProvider, inputOnly.speechProvider, inputOnly.voice], ["openai", undefined, false]);
+  const modelGuards = { ...mixed, MODEL_CATALOG: { models: [
+    { provider: "openai", key: "openai", id: "gpt-6-luna", label: "OpenAI" },
+    { provider: "gemini", key: "gemini-4-neon", id: "gemini-4-neon", label: "Gemini", capabilities: { speech: false } },
+  ] } };
+  const guarded = gemini(await config(both, modelGuards));
+  assert.equal(guarded.transcriptionProvider, "openai");
+  assert.equal(guarded.speechProvider, undefined);
+  assert.equal((await speakAs(both, "Kore", modelGuards, "gemini-4-neon")).status, 403);
+  assert.equal((await speakAs(both, "Kore", modelGuards, "gemini-unknown")).status, 403);
+  assert.equal((await transcribe(crypto.randomUUID(), wav, both, mixed)).status, 200);
+  let googleCalls = 0;
+  const speechWav = Buffer.from(wav);
+  speechWav.writeUInt32LE(24000, 24);
+  speechWav.writeUInt32LE(48000, 28);
+  mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.headers["x-goog-api-key"], bindings.GEMINI_API_KEY);
+    googleCalls++;
+    if (String(url).endsWith(":generateContent")) return Response.json({
+      candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ text: "语音输入" }) }] } }],
+    });
+    assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/interactions");
+    assert.equal(JSON.parse(init.body).generation_config.speech_config[0].voice, "Kore");
+    return Response.json({ status: "completed", steps: [{ type: "model_output", content: [
+      { type: "audio", mime_type: "audio/wav", data: speechWav.toString("base64") },
+    ] }] });
+  });
+  const googleRecording = await speakAs(geminiOnly, "Kore", mixed);
+  assert.equal(googleRecording.status, 200);
+  assert.equal(googleRecording.headers.get("Content-Type"), "audio/wav");
+  assert.deepEqual(Buffer.from(await googleRecording.arrayBuffer()), speechWav);
+  const googleInput = await transcribe(crypto.randomUUID(), wav, geminiOnly, { ...mixed, TRANSCRIPTION_PROVIDER: "gemini" });
+  assert.deepEqual(await googleInput.json(), { text: "语音输入" });
+  assert.equal(googleCalls, 2);
+  assert.equal((await (await call("/v1/usage", { token: geminiOnly })).json()).voiceRequestCount, 2);
 });
 
 test("a later message can edit its preceding image and uses the same image quota", async ({ mock }) => {
@@ -507,7 +590,7 @@ test("editing a numbered web result charges one image and preserves the selected
   const catalogue = (capabilities) => ({ MODEL_CATALOG: { models: [{ provider: "openai", key: "openai",
     id: "gpt-6-luna", label: "Luna", capabilities }] } });
   tool = webTool(1);
-  const editOnly = await run({}, catalogue({ webImageReading: false }));
+  const editOnly = await run({}, catalogue({ vision: false, webImageReading: false }));
   assert.equal(editOnly.at(-1).event, "done");
   assert.ok(showsTool("edit_web_image") && !showsTool("inspect_web_images"));
   assert.ok(JSON.stringify(turns.at(-1).input).includes("Picture 1"));
@@ -518,7 +601,7 @@ test("editing a numbered web result charges one image and preserves the selected
   assert.equal(sources.length, 3);
   assert.equal(await used(), 3);
   tool = undefined;
-  for (const [args, config] of [[{}, catalogue({ imageEditing: false })], [{}, { OPENAI_VISION: "false" }],
+  for (const [args, config] of [[{}, catalogue({ imageEditing: false })],
     [{ imageMode: undefined }, {}], [{ webImageReferences: undefined }, {}],
     [{ messages: question("x".repeat(12_100)).messages }, {}]]) {
     assert.equal((await run(args, config)).at(-1).event, "done");
@@ -553,7 +636,8 @@ test("retrying a saved web edit calls only Images Edit with the original URL and
   assert.equal((await config("?artifacts=1")).webImageEditRetry, true);
   assert.equal((await config("")).webImageEditRetry, undefined);
   const noVision = { ...bindings, OPENAI_VISION: "false" };
-  assert.equal((await config("?artifacts=1", noVision)).webImageEditRetry, undefined);
+  assert.equal((await config("?artifacts=1", noVision)).webImageEditRetry, true);
+  assert.equal((await config("?artifacts=1", noVision)).webImageReading, undefined);
 
   const calls = [];
   let expired = false;
@@ -569,8 +653,7 @@ test("retrying a saved web edit calls only Images Edit with the original URL and
   const request = () => ({ ...question("照原来的要求再来一版"), modelKey: "openai", imageMode: "retry", webImageEditRetry: recipe });
   const post = (body, options = bindings) => call("/v1/chat/stream", { body, token, bindings: options, globalUnits: 1 });
   const first = request();
-  assert.equal((await post(first, noVision)).status, 403);
-  const response = await post(first);
+  const response = await post(first, noVision);
   assert.equal(response.status, 200);
   const completed = await readChat(response);
   const status = completed.find(({ event }) => event === "status");
@@ -786,6 +869,71 @@ test("server catalogue selects entitled models and applies default effort and ca
   assert.equal((await request("/v1/chat/stream", { body: { ...body, reasoningEffort: "low" } })).status, 400);
   assert.equal((await request("/v1/attachments?modelKey=" + modelKey, { method: "POST" })).status, 403);
   assert.equal(fetcher.mock.callCount(), 1);
+});
+
+test("an independent image provider serves both entry points and rechecks device grants before a paid edit", async ({ mock }) => {
+  const dual = await pair("图片工具", ["openai", "gemini"]);
+  const single = await pair("单供应商", ["openai"]);
+  const env = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "openai-fixture", OPENAI_VISION: "true",
+    IMAGE_PROVIDER: "gemini", GEMINI_API_KEY: "gemini-fixture" };
+  const images = [1, 2].map(i => ({ imageUrl: `https://photos.example.org/${i}.png`, sourceUrl: "https://example.org/gallery" }));
+  const recipe = { image: images[1], prompt: "Make only the sky green." };
+  const outputs = [];
+  let revoke = false;
+  let imageNumber = 2;
+  mock.method(globalThis, "fetch", async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (url === "https://generativelanguage.googleapis.com/v1beta/interactions") {
+      assert.equal(init.headers["x-goog-api-key"], env.GEMINI_API_KEY);
+      outputs.push(body.input);
+      return Response.json({ steps: [{ type: "model_output", content: [
+        { type: "image", mime_type: "image/jpeg", data: sampleJpeg.toString("base64") },
+      ] }] });
+    }
+    if (url === "https://api.openai.com/v1/images/edits") {
+      outputs.push(body.images);
+      assert.equal(body.prompt, recipe.prompt);
+      return Response.json({ data: [{ b64_json: sampleJpeg.toString("base64") }] });
+    }
+    assert.match(url, /gemini-3\.1-flash-lite:streamGenerateContent/);
+    assert.ok(body.tools[0].functionDeclarations.some(tool => tool.name === "edit_web_image"));
+    assert.match(JSON.stringify(body.contents), /photos|example\.org/);
+    if (revoke) {
+      await platform.env.DB.prepare("UPDATE devices SET models_json = ? WHERE id = ?").bind('["gemini"]', dual.deviceId).run();
+    }
+    const part = { functionCall: { name: "edit_web_image", args: { image_number: imageNumber, prompt: recipe.prompt } } };
+    return new Response("data: " + JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [part] } }],
+      usageMetadata: { promptTokenCount: 8, totalTokenCount: 12 } }) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+  });
+  const model = async (token, bindings) => (await (await call("/v1/config?artifacts=1", { token, bindings })).json())
+    .models.find(m => m.key === "openai");
+  assert.equal((await model(dual.token, env)).chatImageGeneration, true);
+  assert.equal((await model(single.token, env)).imageGeneration, false);
+  assert.equal((await model(dual.token, { ...env, IMAGE_PROVIDER: "off", OPENAI_IMAGE_ENABLED: "true" })).imageGeneration, false);
+  assert.equal((await call(imagePath, { token: single.token, bindings: env, body: imageBody() })).status, 403);
+  assert.equal((await call("/v1/chat/stream", { token: single.token, bindings: env, body: {
+    ...question(), modelKey: "openai", imageMode: "auto",
+  } })).status, 403);
+  assert.equal((await call(imagePath, { token: dual.token, bindings: env, body: imageBody() })).status, 200);
+  const chat = async (bindings, request) => (await readChat(await call("/v1/chat/stream", {
+    token: dual.token, bindings, body: { ...question(), ...request }, globalUnits: 10_000_000,
+  }))).at(-1);
+  const retry = await chat(env, { modelKey: "openai", imageMode: "retry", webImageEditRetry: recipe });
+  assert.equal(retry.event, "done");
+  assert.deepEqual(outputs, [imagePrompt, [{ type: "text", text: recipe.prompt }, { type: "image", uri: images[1].imageUrl }]]);
+  const reverse = { ...env, GEMINI_ENABLED: "true", OPENAI_ENABLED: "false", IMAGE_PROVIDER: "openai" };
+  const request = { modelKey: "gemini-3-1-flash-lite", imageMode: "auto", webImageReferences: images };
+  const edited = await chat(reverse, request);
+  assert.equal(edited.event, "done", JSON.stringify(edited.data));
+  assert.deepEqual(edited.data.webImageEdit, recipe);
+  assert.deepEqual(outputs[2], [{ image_url: images[1].imageUrl }]);
+  imageNumber = 3;
+  assert.equal((await chat(reverse, request)).data.code, "WEB_IMAGE_SELECTION_INVALID");
+  imageNumber = 2;
+  revoke = true;
+  assert.equal((await chat(reverse, request)).data.code, "DAILY_IMAGE_QUOTA");
+  assert.equal(outputs.length, 3);
+  assert.equal((await (await call("/v1/usage", { token: dual.token })).json()).imageRequestCount, 3);
 });
 
 test("Gemini-only devices route files, titles and chat images to Gemini under the shared quotas", async ({ mock }) => {
@@ -1285,6 +1433,31 @@ test("only OpenAI test devices can use Responses and D1 settles the reported tok
   const usage = await (await call("/v1/usage", { token: testDevice.token })).json();
   assert.equal(usage.usedUnits, 53);
   assert.equal(usage.pendingUnits, 0);
+});
+
+test("cross-provider search checks both grants at admission and again before sending the query", async ({ mock }) => {
+  const single = await pair("普通搜索", ["openai"]);
+  const dual = await pair("共享搜索", ["openai", "gemini"]);
+  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "fixture", GEMINI_API_KEY: "fixture",
+    WEB_SEARCH_PROVIDER: "shared-gemini", IMAGE_SEARCH_PROVIDER: "off" };
+  const upstream = [];
+  mock.method(globalThis, "fetch", async url => {
+    upstream.push(url);
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    await platform.env.DB.prepare("UPDATE devices SET models_json = ? WHERE id = ?").bind('["openai"]', dual.deviceId).run();
+    const output = [{ type: "function_call", name: "request_web_search", arguments: '{"query":"公共地图"}',
+      call_id: "query", status: "completed" }];
+    return new Response("data: " + JSON.stringify({ type: "response.completed", response: { output,
+      usage: { input_tokens: 5, output_tokens: 2 } } }) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+  });
+  const ask = token => call("/v1/chat/stream?grounding=1", { token, bindings, globalUnits: 10_000_000,
+    body: { ...question("查找公共地图"), modelKey: "openai", searchMode: "on" } });
+  assert.equal((await ask(single.token)).status, 400);
+  assert.deepEqual(upstream, []);
+  const result = await readChat(await ask(dual.token));
+  assert.equal(result.at(-1).data.code, "SEARCH_FORBIDDEN");
+  assert.deepEqual(upstream, ["https://api.openai.com/v1/responses"]);
+  assert.equal((await (await call("/v1/usage", { token: dual.token })).json()).usedUnits, 7);
 });
 
 test("web search streams article titles and full URLs with site names for recognized hosts", async ({ mock }) => {

@@ -1,6 +1,6 @@
 import type { ChatRequest, Model, ReasoningEffort } from "@kuroneko/protocol";
 import { defaultVoice } from "@kuroneko/protocol/voice";
-import type { Voice } from "@kuroneko/protocol/voice";
+import type { VoiceStyle } from "@kuroneko/protocol/voice";
 import type { Citation } from "@kuroneko/protocol/citations";
 import { readWebImages, type WebImage, type WebImageEditRecipe } from "@kuroneko/protocol/web-images";
 import { maxArtifactReferences, type Artifact } from "@kuroneko/protocol/artifacts";
@@ -52,7 +52,7 @@ export type Preferences = {
   defaultModelKey: string;
   searchMode: ChatRequest["searchMode"];
   reasoningEffort?: ChatRequest["reasoningEffort"];
-  voice: Voice;
+  voice: VoiceStyle;
   voiceAutoplay: typeof voiceAutoplayModes[number];
   customInstructions: string;
 };
@@ -108,7 +108,7 @@ export function buildContext(
   let omittedImages = false;
   let omittedDocuments = false;
   let webImageReferences: WebImage[] | undefined;
-  const canReadWebImages = model.vision && model.webImageReading === true && !retryImage;
+  const canReferenceWebImages = ((model.vision && model.webImageReading) || model.webImageEditRetry) && !retryImage;
   const messages: ChatRequest["messages"] = [];
   const attachments: ContextAttachment[] = [];
   function append(role: Message["role"], value: string, effort?: ReasoningEffort) {
@@ -148,7 +148,7 @@ export function buildContext(
     attach(user, user.id);
     append("user", user.text, user.reasoningEffort);
     append("assistant", reply);
-    if (canReadWebImages && assistant.status === "completed" && images?.length) webImageReferences = images;
+    if (canReferenceWebImages && assistant.status === "completed" && images?.length) webImageReferences = images;
   }
   attach({ image, document });
   append("user", prompt);

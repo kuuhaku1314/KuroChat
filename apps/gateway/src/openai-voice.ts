@@ -1,6 +1,5 @@
 import type { SpeechRequest } from "@kuroneko/protocol";
 import { voiceMaxSpeechBytes } from "@kuroneko/protocol/voice";
-import type { GatewayEnv } from "./context.ts";
 import { openAIHeaders } from "./openai-headers.ts";
 import { ProviderError } from "./provider.ts";
 
@@ -46,12 +45,6 @@ Speak as though you are personally communicating this response to the user.
 Make the delivery conversational through rhythm, intonation and emphasis.
 Read every word in order, in its original language, including the entire final sentence and any short closing remarks.
 Do not translate, paraphrase, omit any text, or add words of your own.`;
-
-export function voiceKey(env: GatewayEnv["Bindings"]) {
-  const provider = env.VOICE_PROVIDER?.trim();
-  if (provider) return provider === "openai" ? env.OPENAI_API_KEY?.trim() : undefined;
-  if (env.OPENAI_ENABLED === "true" && env.OPENAI_VOICE_ENABLED === "true") return env.OPENAI_API_KEY?.trim();
-}
 
 function badResponse() {
   return new ProviderError("VOICE_INVALID_RESULT", "语音服务未返回可用结果，请重试。", true);

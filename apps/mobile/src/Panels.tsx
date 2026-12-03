@@ -8,12 +8,12 @@ import type { ReactNode } from "react";
 import type { DeviceUsage, Model, ReasoningEffort } from "@kuroneko/protocol";
 import { deviceNameSchema, maxDeviceNameLength } from "@kuroneko/protocol";
 import { maxCustomInstructionsLength } from "@kuroneko/protocol/context-budget";
-import { voices } from "@kuroneko/protocol/voice";
+import { openAIVoices, preferredVoice, speechProvider, transcriptionProvider, type Voice } from "@kuroneko/protocol/voice";
 import { BrandMark } from "./BrandMark";
 import type { Conversation, Preferences } from "./chat-model";
 import {
   effortMeta, formatTimeShort, formatUsageNumber, instructionPresets,
-  modelCapabilities, modelDescription, voiceMeta,
+  modelCapabilities, modelDescription, voiceStyles,
 } from "./copy";
 import { ImagePreview, useImageSave } from "./ImagePreview";
 import type { ChatImage } from "./images";
@@ -24,7 +24,7 @@ import { messageHitLimit } from "./history-search";
 import type { MessageHit } from "./history-search";
 import { errorText } from "./use-chat";
 import type { Playback } from "./use-voice";
-import { VoiceAudio } from "./VoiceAudio";
+import { VoicePreviewAudio } from "./VoiceAudio";
 
 export const PanelClosing = createContext(false);
 export const panelExitMs = 160;
@@ -295,12 +295,15 @@ export function SettingsPanel({
   clear(): void;
   disconnect(): void;
   renameDevice(): void;
-  voicePreview: { play(): void; playback: Playback | null; error: string };
+  voicePreview: { play(voice: Voice): void; stop(): void; playback: Playback | null; error: string };
 }) {
   const activeSearch = model?.searchModes.includes(preferences.searchMode)
     ? preferences.searchMode
     : model?.searchModes[0] ?? "off";
-  const hasVoice = models.some(({ voice }) => voice);
+  const speech = model ? speechProvider(model) : models.map(speechProvider).find(provider => provider !== undefined);
+  const hasVoice = models.some(item => transcriptionProvider(item) || speechProvider(item));
+  const canAutoRead = model ? Boolean(transcriptionProvider(model) && speech)
+    : models.some(item => transcriptionProvider(item) && speechProvider(item));
 
   return (
     <Panel title="设置" subtitle="外观和回答偏好保存在本机" close={close}>
@@ -471,60 +474,54 @@ export function SettingsPanel({
         </section>
 
         {/* 3. 语音与朗读 */}
-        {(hasVoice || models.length === 0) && (
+        {speech && (
           <section className="settings-section">
             <h3 className="settings-section-title">语音与朗读</h3>
             <div className="settings-card">
               <div className="setting-block">
                 <div className="setting-block-head">
-                  <span>AI 朗读音色</span>
-                  <button type="button" className="preview-voice-btn" onClick={voicePreview.play} disabled={busy}>
-                    {voicePreview.playback ? <Square size={12} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
-                    <span>{voicePreview.playback ? "停止试听" : "试听"}</span>
-                  </button>
+                  <span>朗读风格</span>
                 </div>
                 <div className="voice-grid">
-                  {voices.map((voice) => {
-                    const meta = voiceMeta[voice];
-                    const selected = preferences.voice === voice;
+                  {openAIVoices.map((style) => {
+                    const tone = preferredVoice(speech, style);
+                    const label = voiceStyles[style];
+                    const selected = preferences.voice === style;
+                    const playing = voicePreview.playback?.previewVoice === tone;
                     return (
-                      <button
-                        key={voice}
-                        type="button"
-                        className={selected ? "voice-card active" : "voice-card"}
-                        onClick={() => save({ ...preferences, voice })}
-                      >
-                        <div className="voice-card-top">
-                          <strong>{meta.name}</strong>
-                          {selected && <Check size={14} strokeWidth={2.4} />}
-                        </div>
-                        <span>{meta.trait}</span>
-                      </button>
+                      <div key={style} className={selected ? "voice-card active" : "voice-card"}>
+                        <button type="button" className="voice-choice" aria-pressed={selected}
+                          onClick={() => save({ ...preferences, voice: style })}>
+                          {label}{selected && <Check size={14} aria-hidden="true" />}
+                        </button>
+                        <button type="button" className="preview-voice-btn" disabled={busy}
+                          aria-label={playing ? `停止试听${label}` : `试听${label}`} onClick={() => voicePreview.play(tone)}>
+                          {playing ? <Square size={13} /> : <Play size={14} />}
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
-                {voicePreview.playback && <VoiceAudio playback={voicePreview.playback} />}
+                {voicePreview.playback && <VoicePreviewAudio playback={voicePreview.playback} stop={voicePreview.stop} />}
                 {voicePreview.error && <p className="form-error" role="alert">{voicePreview.error}</p>}
               </div>
 
-              <div className="setting-divider" />
-
-              <div className="setting-switch-row">
-                <div className="setting-nav-text">
-                  <strong>语音提问后自动朗读</strong>
-                  <small>用麦克风说话提问后，自动播报文字回复</small>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={preferences.voiceAutoplay === "voice"}
-                  aria-label="语音提问后自动朗读"
-                  className={preferences.voiceAutoplay === "voice" ? "switch on" : "switch"}
-                  onClick={() => save({ ...preferences, voiceAutoplay: preferences.voiceAutoplay === "voice" ? "off" : "voice" })}
-                >
-                  <span className="switch-thumb" />
-                </button>
-              </div>
+              {canAutoRead && (
+                <>
+                  <div className="setting-divider" />
+                  <div className="setting-switch-row">
+                    <div className="setting-nav-text">
+                      <strong>语音提问后自动朗读</strong>
+                      <small>用麦克风说话提问后，自动播报文字回复</small>
+                    </div>
+                    <button type="button" role="switch" aria-checked={preferences.voiceAutoplay === "voice"}
+                      aria-label="语音提问后自动朗读" className={preferences.voiceAutoplay === "voice" ? "switch on" : "switch"}
+                      onClick={() => save({ ...preferences, voiceAutoplay: preferences.voiceAutoplay === "voice" ? "off" : "voice" })}>
+                      <span className="switch-thumb" />
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           </section>
         )}

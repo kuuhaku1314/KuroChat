@@ -16,6 +16,7 @@ type Reservation = {
   kind?: "chat" | "image";
   voice?: boolean;
   modelKey: string;
+  capabilityGrant?: string;
   units: number;
   globalUnits: number;
   now: number;
@@ -94,6 +95,7 @@ export async function renameDevice(db: D1Database, deviceId: string, label: stri
 export async function reserve(db: D1Database, request: Reservation) {
   const { deviceId, requestId, modelKey, units, globalUnits, now, kind = "chat", voice = false } = request;
   const grant = modelGrant(modelKey);
+  const capabilityGrant = request.capabilityGrant ?? grant;
   const day = utcDay(now);
   const isTitle = Number(requestId.startsWith("title:"));
   const inserted = await db.prepare(`
@@ -102,6 +104,7 @@ export async function reserve(db: D1Database, request: Reservation) {
     FROM devices AS d
     WHERE d.id = ? AND d.status = 'active'
       AND EXISTS (SELECT 1 FROM json_each(d.models_json) WHERE type = 'text' AND value = ?)
+      AND ? IN (SELECT value FROM json_each(d.models_json))
       AND NOT EXISTS (
         SELECT 1 FROM requests WHERE device_id = d.id AND status = 'running' AND lease_expires_at > ?
           AND (request_id LIKE 'title:%') = ?
@@ -120,7 +123,7 @@ export async function reserve(db: D1Database, request: Reservation) {
       ))
     ON CONFLICT (device_id, request_id) DO NOTHING
   `).bind(requestId, modelKey, day, units, now + leaseMs, now, kind, kind === "image" ? day : null, Number(voice),
-    deviceId, grant, now, isTitle, units, day, day, units, globalUnits,
+    deviceId, grant, capabilityGrant, now, isTitle, units, day, day, units, globalUnits,
     kind, day, dailyImagesPerDevice, day, dailyImagesGlobal, Number(voice), day, dailyVoicePerDevice, day, dailyVoiceGlobal).run();
   if (inserted.meta.changes) return "reserved";
 
@@ -128,6 +131,7 @@ export async function reserve(db: D1Database, request: Reservation) {
     SELECT CASE
       WHEN status <> 'active' THEN 'revoked'
       WHEN NOT EXISTS (SELECT 1 FROM json_each(devices.models_json) WHERE type = 'text' AND value = ?) THEN 'forbidden'
+      WHEN ? NOT IN (SELECT value FROM json_each(devices.models_json) WHERE type = 'text') THEN 'forbidden'
       WHEN EXISTS (SELECT 1 FROM requests WHERE device_id = devices.id AND request_id = ?) THEN 'duplicate'
       WHEN EXISTS (
         SELECT 1 FROM requests WHERE device_id = devices.id AND status = 'running' AND lease_expires_at > ?
@@ -135,7 +139,7 @@ export async function reserve(db: D1Database, request: Reservation) {
       ) THEN 'busy'
       ELSE 'quota'
     END AS reason FROM devices WHERE id = ?
-  `).bind(grant, requestId, now, isTitle, deviceId).first<"revoked" | "forbidden" | "duplicate" | "busy" | "quota">("reason");
+  `).bind(grant, capabilityGrant, requestId, now, isTitle, deviceId).first<"revoked" | "forbidden" | "duplicate" | "busy" | "quota">("reason");
   return reason ?? "revoked";
 }
 
@@ -160,7 +164,7 @@ export async function extendChatReservation(db: D1Database, deviceId: string, re
   return result.meta.changes > 0;
 }
 
-export async function claimChatImage(db: D1Database, deviceId: string, requestId: string, modelKey: string, now: number) {
+export async function claimChatImage(db: D1Database, deviceId: string, requestId: string, modelKey: string, now: number, imageGrant = modelGrant(modelKey)) {
   const day = utcDay(now);
   const result = await db.prepare(`
     UPDATE requests SET image_day_utc = ?
@@ -169,10 +173,11 @@ export async function claimChatImage(db: D1Database, deviceId: string, requestId
       AND EXISTS (
         SELECT 1 FROM devices AS d, json_each(d.models_json) AS model
         WHERE d.id = requests.device_id AND d.status = 'active' AND model.value = ?
+          AND ? IN (SELECT value FROM json_each(d.models_json))
       )
       AND (SELECT COUNT(*) FROM requests WHERE image_day_utc = ? AND device_id = ?) < ?
       AND (SELECT COUNT(*) FROM requests WHERE image_day_utc = ?) < ?
-  `).bind(day, deviceId, requestId, modelKey, now, modelGrant(modelKey), day, deviceId, dailyImagesPerDevice, day, dailyImagesGlobal).run();
+  `).bind(day, deviceId, requestId, modelKey, now, modelGrant(modelKey), imageGrant, day, deviceId, dailyImagesPerDevice, day, dailyImagesGlobal).run();
   return result.meta.changes > 0;
 }
 

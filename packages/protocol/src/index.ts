@@ -7,6 +7,7 @@ import { maxChatMessages, maxCustomInstructionsLength, maxTextPartLength } from 
 import { documentRefPattern, maxDocumentsPerDevice } from "./documents.ts";
 import { inlineImageMime, maxContextImages, maxImagePromptLength, maxInlineBase64Length } from "./images.ts";
 import { voiceMaxText, voices } from "./voice.ts";
+import type { AudioProvider } from "./voice.ts";
 
 export const protocolVersion = 1;
 export const modelKeySchema = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/);
@@ -139,6 +140,8 @@ export type Model = {
   imageEditing?: boolean;
   fileOutput?: boolean;
   voice?: boolean;
+  transcriptionProvider?: AudioProvider;
+  speechProvider?: AudioProvider;
   maxInputBytes: number;
   maxOutputTokens: number;
   liveSearch?: boolean;
@@ -169,7 +172,7 @@ export type DeviceUsage = {
 };
 export type ChatEventData = {
   start: { requestId: string; messageId: string; modelKey: string };
-  status: { phase: "thinking" | "searching" | "generating" | "image" | "reading_web_images" | "checking_time" | "calculating" | "processing_file"; webImageEdit?: WebImageEditRecipe | null };
+  status: { phase: "thinking" | "searching" | "generating" | "image" | "reading_web_images" | "checking_time" | "calculating" | "processing_file"; webImageEdit?: WebImageEditRecipe | null; replaceText?: true };
   delta: { itemId: string; partIndex: number; text: string };
   image: { index: number; base64: string };
   done: { finishReason: FinishReason; usage?: Usage; citations?: Citation[]; webImages?: WebImage[]; imageBytes?: number; webImageEdit?: WebImageEditRecipe | null; searchSuggestionsHtml?: string; artifacts?: Artifact[] };

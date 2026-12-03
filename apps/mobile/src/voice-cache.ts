@@ -1,4 +1,5 @@
 import type { Voice } from "@kuroneko/protocol/voice";
+import { speechByteLimit } from "@kuroneko/protocol/voice";
 
 export type VoiceReceipt = { id: string; conversationId: string; digest: string; voice: Voice };
 const changed = new EventTarget();
@@ -68,10 +69,11 @@ export async function recordedAudio(receipt: Omit<VoiceReceipt, "voice"> & { voi
     result(tx.objectStore("receipts").get(receipt.id)), result(tx.objectStore("audio").get(receipt.id)),
   ]);
   if (stored?.digest === receipt.digest && (!receipt.voice || stored.voice === receipt.voice) &&
-      stored.conversationId === receipt.conversationId && audio?.size) return audio;
+      stored.conversationId === receipt.conversationId && audio?.size && audio.size <= speechByteLimit(audio.type)) return audio;
 }
 
 export function saveVoice(receipt: VoiceReceipt, blob: Blob, signal: AbortSignal) {
+  if (!blob.size || blob.size > speechByteLimit(blob.type)) throw new Error("无法保存这段朗读。");
   return write((receipts, audio) => {
     if (signal.aborted) return;
     receipts.put(receipt);

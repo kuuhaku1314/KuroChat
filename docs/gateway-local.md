@@ -59,9 +59,11 @@ Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
 | --- | --- | --- |
 | 文字和文档问答 | `OPENAI_ENABLED=true` 和 `OPENAI_API_KEY` | `GEMINI_ENABLED=true` 和 `GEMINI_API_KEY` |
 | 图片理解 | `OPENAI_VISION=true` | 默认开启，可设 `GEMINI_VISION=false` |
-| 图片生成和编辑 | `OPENAI_IMAGE_ENABLED=true`，可指定 `OPENAI_IMAGE_MODEL` | `GEMINI_IMAGE_ENABLED=true`，可指定 `GEMINI_IMAGE_MODEL` |
+| 图片生成和编辑 | `IMAGE_PROVIDER=openai`，可指定 `OPENAI_IMAGE_MODEL` | `IMAGE_PROVIDER=gemini`，可指定 `GEMINI_IMAGE_MODEL` |
 | 代码执行和文件导出 | `OPENAI_FILE_OUTPUT_ENABLED=true` 并绑定 `ARTIFACTS` | `GEMINI_CODE_EXECUTION_ENABLED=true`、绑定 `ARTIFACTS` 并选用支持的模型 |
-| 语音 | `VOICE_PROVIDER=openai` 提供转写和朗读 | 同时获得 OpenAI 和 Gemini 授权的设备可复用 OpenAI 语音 |
+| 语音 | 转写和朗读分别选择供应商 | 已授权的聊天会话可使用设备获准的语音供应商 |
+
+`IMAGE_PROVIDER=native`（默认）沿用聊天供应商的生图开关；选定一家时，其他聊天模型也可以调用它生成或编辑图片。`off` 会关闭图片工具。`TITLE_PROVIDER=openai` 使用 GPT-6 Luna 拟定首轮标题，`gemini` 使用 Gemini Flash-Lite，`native`（默认）沿用原有策略，`off` 保留本地标题。跨供应商调用需要设备同时获准使用聊天和工具供应商。标题服务只收到首轮的文字片段。
 
 为测试设备指定供应商后，在单独的终端启动聊天界面。只用一家时将 `--models` 改为 `openai` 或 `gemini`。设置中的设备名称可在配对后修改。[本地聊天](http://127.0.0.1:5179/)
 
@@ -95,18 +97,23 @@ npm run dev:mobile
 
 ## 选择联网搜索供应商
 
-`WEB_SEARCH_PROVIDER` 决定哪些会话可以使用各自供应商的原生搜索。App 中的「联网搜索」控制当前请求是否向模型提供搜索能力。
+`WEB_SEARCH_PROVIDER` 决定网页查询由哪家执行。App 中的「联网搜索」控制当前请求是否向模型提供搜索能力。
 
 | 值 | 可使用的搜索 |
 | --- | --- |
 | `openai` | OpenAI 会话使用 Web Search |
 | `gemini` | Gemini 会话使用 Google Search Grounding |
 | `native` | 两类会话各自使用原生搜索 |
+| `shared-gemini` | 任一获准的会话都可以提交独立查询给 Google；Gemini 返回最终答案、引用和 Google 搜索建议 |
+| `shared-openai` | 任一获准的会话都可以使用 OpenAI 搜索并显示带引用的答案 |
 | `off` | 全部关闭 |
 
 省略这个变量时，OpenAI 默认提供搜索，Gemini 由 `GEMINI_SEARCH_ENABLED` 控制。可在模型目录中用 `capabilities.search: false` 关闭单个模型的搜索。联调时可以问一个需要当前资料的问题，点开回复中的引用核对来源。搜图、解读和编辑的调用方式见[提示词与工具](prompt-and-tools.md)。
 
+`IMAGE_SEARCH_PROVIDER=openai` 让已获授权的聊天模型使用独立搜图服务；`native`（默认）沿用原生搜图，`off` 关闭搜图。共享搜索只发送模型整理的查询。可用 `OPENAI_SEARCH_MODEL` 或 `GEMINI_SEARCH_MODEL` 指定适配该工具的执行模型，默认分别为 GPT-6.1 Terra 和 Gemini 3.1 Flash-Lite。Google 联网结果与搜索建议直接展示给发起查询的用户，不会交回其他模型改写。[Google 搜索 Grounding 条款](https://aistudio.google.com/docs/terms#grounding-with-google-search)
+
 ## Vercel OpenAI 转发
+
 
 默认由 Worker 直接调用 OpenAI。需要中转时使用仓库中的 Vercel Function。它接收聊天、附件、图像、语音和容器的指定接口，通过服务间令牌鉴权并重新构造 OpenAI 请求头。[转发函数](../deploy/vercel/api/openai-responses.js)
 
@@ -137,10 +144,12 @@ OpenAI 在使用代码执行时建立 1 GB 容器，网关取回输出文件后�
 
 编辑搜索结果可说「把刚才搜到的第二张改成水彩画」。对保留编辑来源的回复，点「重新生成」会沿用原图链接和编辑指令，直接再调用一次图像编辑。「继续编辑」以上次的成品作为输入。原图失效时，App 保留已有成品并提示重新上传。[图像工具与示例](prompt-and-tools.md#搜索与图像)
 
-## OpenAI 语音
+## 语音输入与朗读
 
-配置 `VOICE_PROVIDER=openai` 和 `OPENAI_API_KEY` 即可选择 OpenAI 语音服务，包括只展示 Gemini 聊天模型的目录。设备需要 OpenAI 授权，以及当前聊天模型的供应商授权。`VOICE_PROVIDER=off` 关闭语音。省略此配置时，网关沿用 `OPENAI_ENABLED`、`OPENAI_VOICE_ENABLED` 和可用 OpenAI 聊天模型的语音配置。单个模型可用 `capabilities.voice: false` 关闭语音入口。
+用 `TRANSCRIPTION_PROVIDER` 选择语音识别，用 `SPEECH_PROVIDER` 选择朗读，两项都支持 `openai`、`gemini` 或 `off`。例如 `TRANSCRIPTION_PROVIDER=openai` 和 `SPEECH_PROVIDER=gemini` 会用 OpenAI 转成文字，用 Gemini 朗读。配置所选服务的 `OPENAI_API_KEY` 或 `GEMINI_API_KEY`。设备分别需要聊天和所用语音服务的供应商授权。在模型清单中设 `capabilities.transcription: false` 或 `capabilities.speech: false` 可单独关闭一项，`capabilities.voice: false` 关闭两项。新版 App 调用语音接口时会传入当前模型的 `modelKey`，网关据此核对权限。
+
+省略某一项时，它沿用共用的 `VOICE_PROVIDER`。三个配置都省略时，网关沿用 `OPENAI_ENABLED`、`OPENAI_VOICE_ENABLED` 和可用 OpenAI 聊天模型的语音配置。旧版 Android 的语音开关同时控制录音和朗读，网关仅在转写可用且朗读支持旧版 OpenAI 音色时为它打开该开关。
 
 `POST /v1/audio/transcribe?id=<uuid>` 接收最长 45 秒、16 kHz 单声道 PCM WAV。App 把转写结果放进输入框，用户确认发送后，当前聊天模型收到普通文字消息。
 
-`POST /v1/audio/speech` 通过 OpenAI 按所选音色朗读回复开头最多 1,200 个字符并返回 MP3。转写和朗读共用设备的语音额度。自动朗读默认关闭，开启后仅对支持语音的模型在语音提问后触发。设置中的音色试听使用随包附带的示例。[语音设置与限额](../packages/protocol/src/voice.ts) · [朗读模型、语速与指令](../apps/gateway/src/openai-voice.ts)
+`POST /v1/audio/speech` 朗读回复开头最多 1,200 个字符。OpenAI 返回 MP3，Gemini 返回 WAV。两条语音接口共用设备的每日语音额度。自动朗读默认关闭，开启后只在语音提问后触发。用户选择温暖、沉稳、亲切或活泼，切换服务时沿用已选风格。试听使用随 APK 附带的样本；重播已保存的回复语音直接读取本机录音。[语音设置与限额](../packages/protocol/src/voice.ts)

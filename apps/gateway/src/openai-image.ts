@@ -1,5 +1,4 @@
 import { generatedImageSide } from "@kuroneko/protocol/images";
-import type { GatewayEnv } from "./context.ts";
 import { readImageResult } from "./generated-image.ts";
 import { isImageReadError, readUpstreamError } from "./openai-error.ts";
 import { openAIHeaders } from "./openai-headers.ts";
@@ -8,14 +7,8 @@ import { ProviderError, type ProviderImageSource } from "./provider.ts";
 const endpoint = "https://api.openai.com/v1/images/";
 export const defaultImageModel = "gpt-image-2.6-flare";
 
-export function imageSettings(env: GatewayEnv["Bindings"]) {
-  const apiKey = env.OPENAI_API_KEY?.trim();
-  const model = env.OPENAI_IMAGE_MODEL?.trim() || defaultImageModel;
-  if (env.OPENAI_ENABLED === "true" && env.OPENAI_IMAGE_ENABLED === "true" && apiKey) return { apiKey, model };
-}
-
 export async function generateOpenAIImage(
-  { apiKey, model }: NonNullable<ReturnType<typeof imageSettings>>, prompt: string, signal: AbortSignal,
+  { apiKey, model }: { apiKey: string; model: string }, prompt: string, signal: AbortSignal,
   fetcher: typeof fetch = fetch, source?: ProviderImageSource,
 ) {
   const imageUrl = source?.type === "inlineImage" ? `data:${source.mimeType};base64,${source.data}` : source?.imageUrl;

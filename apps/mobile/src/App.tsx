@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ClipboardEvent, DragEvent, FormEvent, ReactNode } from "react";
 import type { DeviceUsage } from "@kuroneko/protocol";
 import type { Citation } from "@kuroneko/protocol/citations";
-import { voiceMaxSeconds } from "@kuroneko/protocol/voice";
+import { preferredVoice, speechProvider, transcriptionProvider, voiceMaxSeconds } from "@kuroneko/protocol/voice";
 import { fetchUsage } from "./api";
 import { BrandMark } from "./BrandMark";
 import type { Conversation, Message } from "./chat-model";
@@ -208,7 +208,7 @@ export default function App() {
   const [usageError, setUsageError] = useState("");
   const [recordSeconds, setRecordSeconds] = useState(0);
 
-  const voice = useVoice(chat.token, chat.activeId, (text) => {
+  const voice = useVoice(chat.token, chat.activeId, chat.model?.key, (text) => {
     setDraft((previous) => ({
       text: [previous.text.trimEnd(), text].filter(Boolean).join("\n").slice(0, maxTextPartLength),
       fromVoice: true,
@@ -409,11 +409,11 @@ export default function App() {
     submission?: SubmittedDraft) {
     voice.stopSpeech();
     const sent = await chat.send(text, regenerate, attachment, continueIncomplete, submission);
-    if (!fromVoice || !sent || !sent.reply?.voiceReply || !sent.reply.text.trim() || sent.reply.imageGeneration || !chat.model?.voice || document.hidden ||
+    const provider = speechProvider(chat.model);
+    if (!fromVoice || !sent || !sent.reply?.voiceReply || !sent.reply.text.trim() || sent.reply.imageGeneration || !provider || document.hidden ||
         overlayRef.current) return sent;
-    const { voice: selectedVoice, voiceAutoplay } = voicePreferences.current;
-    if (voiceAutoplay === "voice") {
-      void voice.play(sent.conversationId, sent.reply.id, sent.reply.text, selectedVoice, true);
+    if (voicePreferences.current.voiceAutoplay === "voice") {
+      void voice.play(sent.conversationId, sent.reply.id, sent.reply.text, preferredVoice(provider, voicePreferences.current.voice), true);
     }
     return sent;
   }
@@ -421,7 +421,10 @@ export default function App() {
   function readVoice(message: Message) {
     if (!chat.activeId || !message.voiceReply || message.role !== "assistant" || message.status !== "completed" ||
         message.imageGeneration || !message.text.trim()) return;
-    void voice.play(chat.activeId, message.id, message.text, voicePreferences.current.voice, Boolean(chat.token && chat.model?.voice));
+    const saved = voice.receipts.get(message.id);
+    const provider = speechProvider(chat.model);
+    if (saved?.conversationId === chat.activeId) void voice.replay(saved, message.text);
+    else if (provider) void voice.play(chat.activeId, message.id, message.text, preferredVoice(provider, voicePreferences.current.voice), Boolean(chat.token));
   }
 
   function submit() {
@@ -613,7 +616,7 @@ export default function App() {
         playback={voice.playback}
         receipts={voice.receipts}
         replay={voice.replay}
-        canSynthesizeVoice={Boolean(chat.token && chat.model?.voice && !voice.capture && navigator.onLine)}
+        canSynthesizeVoice={Boolean(chat.token && speechProvider(chat.model) && !voice.capture && navigator.onLine)}
         readVoice={readVoice}
         stopPlayback={voice.stopSpeech}
         suggest={suggest}
@@ -809,7 +812,7 @@ export default function App() {
             </div>
 
             <div className="composer-right">
-              {chat.model?.voice && (
+              {transcriptionProvider(chat.model) && (
                 <button
                   className={voice.capture === "recording" ? "tool-icon-btn voice-mic recording" : "tool-icon-btn voice-mic"}
                   type="button"
@@ -900,7 +903,8 @@ export default function App() {
             void chat.chooseReasoning(effort).catch((error) => { setActionError(errorText(error)); close(); });
           }}
           voicePreview={{
-            play: () => voice.preview(chat.preferences.voice),
+            play: voice.preview,
+            stop: voice.stopSpeech,
             playback: voice.playback?.id === voicePreviewId ? voice.playback : null,
             error: actionError,
           }}

@@ -11,10 +11,12 @@ import { geminiCharts, geminiMarkdownFunction, geminiMarkdownResultPrompt, gemin
   geminiSandboxEventChars, geminiSandboxPrompt, markdownArtifact } from "./gemini-artifacts.ts";
 import { createGeminiFiles, geminiFileInput } from "./gemini-files.ts";
 import { geminiGrounding } from "./gemini-grounding.ts";
-import { editImageFunction } from "./image-edit.ts";
+import { editImageFunction, editWebImageFunction } from "./image-edit.ts";
+import { webImageCatalog } from "./web-image-catalog.ts";
 import type { GroundingMetadata } from "./gemini-grounding.ts";
 import { combineUsage, continuationReservation, initialUsage, maxProviderEventChars, ProviderError } from "./provider.ts";
 import type { ChatProvider, ResolvedDocument } from "./provider.ts";
+import { searchQuery, searchQueryParameters, searchResultsAtOffset, type SearchService } from "./search-service.ts";
 import { titleInstructions, titleOutputLimit, titleSchema } from "./title-prompt.ts";
 
 type GeminiCall = { id?: string; name?: string; args?: Record<string, unknown> };
@@ -41,6 +43,15 @@ const webFunction = {
   name: "request_web_search",
   description: "Request Google Search when the user requests browsing or current or uncertain facts need verification.",
   parametersJsonSchema: { type: "object", properties: {} },
+};
+const delegatedWebFunction = { ...webFunction,
+  description: "Search the web for factual information that needs verification or when the user requests browsing.",
+  parametersJsonSchema: searchQueryParameters,
+};
+const searchImagesFunction = {
+  name: "request_web_image_search",
+  description: "Find existing photos, diagrams or other images on the web for the user to view. One query can return up to three images, including different views of the same subject. For a request to create a new picture, use image generation when available.",
+  parametersJsonSchema: searchQueryParameters,
 };
 const imageFunction = {
   name: "generate_image",
@@ -132,10 +143,13 @@ async function* readTurn(response: Response, messageId: string, deferText: boole
   return { parts, text, finish, usage, grounding };
 }
 
-type GeminiOptions = { vision?: boolean; search?: boolean; image?: ChatProvider["generateImage"]; codeExecution?: boolean };
+type GeminiOptions = {
+  vision?: boolean; search?: boolean; image?: ChatProvider["generateImage"]; codeExecution?: boolean;
+  webSearchService?: SearchService; imageSearchService?: SearchService; groundedSearch?: boolean;
+};
 
 export function createGeminiProvider(apiKey: string, modelId: string, fetcher: typeof fetch = fetch, {
-  vision = false, search = false, image, codeExecution = false,
+  vision = false, search = false, image, codeExecution = false, webSearchService, imageSearchService, groundedSearch = false,
 }: GeminiOptions = {}): ChatProvider {
   validateGeminiModelId(modelId);
   const key = modelId.replaceAll(".", "-");
@@ -165,8 +179,9 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
       key,
       label: modelId.slice(0, 1).toUpperCase() + modelId.slice(1).replaceAll("-", " ")
         .replace(/\b(?:flash|lite|pro|hydrogen|argon|carbon|neon|preview)\b/g, (word) => word[0].toUpperCase() + word.slice(1)),
-      searchModes: search ? ["off", "auto"] : ["off"],
-      ...(search ? { liveSearch: true } : {}),
+      searchModes: search || webSearchService || imageSearchService ? ["off", "auto"] : ["off"],
+      ...(groundedSearch || (search && !webSearchService) ? { liveSearch: true } : {}),
+      ...(imageSearchService ? { imageSearch: true } : {}),
       reasoningEfforts: efforts,
       vision, files: true, maxInputBytes: defaultTextContextUnits, maxOutputTokens: effortFor().maxOutputTokens,
       imageGeneration: Boolean(image), chatImageGeneration: Boolean(image),
@@ -202,16 +217,21 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
         return { title, usage: geminiUsage(result.usageMetadata) };
       },
     },
-    async *generate({ request, messageId, documents, artifacts, readArtifactTexts }, signal) {
+    async *generate({ request, messageId, documents, artifacts, readArtifactTexts, webImageEditing, replaceGroundingText }, signal) {
       yield { event: "status", data: { phase: "thinking" } };
       const contents = chatContents(request, documents);
       const retryImage = request.imageMode === "retry";
-      const canSearch = search && request.searchMode === "auto" && !retryImage;
+      const automaticSearch = request.searchMode === "auto" && !retryImage;
+      const canSearch = Boolean((search || webSearchService) && automaticSearch);
+      const canSearchImages = Boolean(imageSearchService && request.imageSearch && automaticSearch);
       const imageEnabled = Boolean(image && request.imageMode);
       const canEdit = imageEnabled && request.editSource !== undefined;
+      const references = request.webImageReferences ?? [];
+      const canEditWeb = imageEnabled && !retryImage && webImageEditing === true && references.length > 0;
+      if (canEditWeb) contents.at(-1)?.parts.push({ text: webImageCatalog(references, 0, true) });
       const canRunPython = codeExecution && request.fileOutput === true && !retryImage;
       const systemPrompt = assistantPromptFor({
-        search: canSearch, image: imageEnabled, edit: canEdit, utilities: !retryImage,
+        search: canSearch, image: imageEnabled, edit: canEdit, webImageEditing: canEditWeb, utilities: !retryImage,
         extra: canRunPython ? pythonToolPrompt + "\n\n" + geminiPythonPrompt : undefined,
       });
       const priorFiles = canRunPython ? [...new Set(request.artifactReferences)] : [];
@@ -227,9 +247,11 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
       for (;;) {
         const functions = [
           ...(!retryImage && localCalls < maxAssistantToolRounds ? localFunctions : []),
-          ...(canSearch ? [webFunction] : []),
+          ...(canSearch ? [webSearchService ? delegatedWebFunction : webFunction] : []),
+          ...(canSearchImages ? [searchImagesFunction] : []),
           ...(imageEnabled ? [imageFunction] : []),
           ...(canEdit ? [editImageFunction] : []),
+          ...(canEditWeb ? [editWebImageFunction] : []),
           ...(canRunPython ? [geminiPythonFunction, geminiMarkdownFunction] : []),
           ...(canReadPriorFiles ? [geminiReadFilesFunction] : []),
         ];
@@ -274,6 +296,37 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
           return;
         }
         const [first] = calls;
+        const delegatedSearch = first.name === searchImagesFunction.name && canSearchImages ? imageSearchService
+          : first.name === webFunction.name && canSearch ? webSearchService : undefined;
+        if (delegatedSearch) {
+          // Gemini may emit one function call per requested angle or subtopic.
+          // Combine a homogeneous batch into one billable search for this reply.
+          const queries = calls.map(call => call.name === first.name ? searchQuery(call.args) : undefined);
+          const query = queries.every(Boolean) && searchQuery({ query: [...new Set(queries)].join("\n") });
+          if (!query) throw new ProviderError("GEMINI_TOOL_INVALID", "无法确认这次要查询的内容，请重试。", true, usage);
+          const kind = first.name === searchImagesFunction.name ? "images" : "web";
+          // The 0.1.20 client treats "searching" on a liveSearch model as a Google
+          // grounded result and omits it from local history. External results can be saved.
+          const liveModel = groundedSearch || (search && !webSearchService);
+          const phase = liveModel && kind === "images" ? "generating" : "searching";
+          const replace = groundedSearch && kind === "web" && replaceGroundingText;
+          yield { event: "status", data: { phase, ...(replace ? { replaceText: true } : {}) } };
+          let found;
+          try { found = await delegatedSearch(query, kind, signal); }
+          catch (error) {
+            if (error instanceof ProviderError) throw new ProviderError(error.code, error.message, error.retryable, combineUsage(usage, error.usage));
+            throw error;
+          }
+          const priorLength = replace ? 0 : visibleLength + result.text.length;
+          const prefix = priorLength ? (groundedSearch && kind === "web" ? "\n\n**Google 搜索结果**\n\n" : "\n\n") : "";
+          const citations = searchResultsAtOffset(found.citations, priorLength + prefix.length);
+          yield { event: "status", data: { phase: "generating" } };
+          yield { event: "delta", data: { itemId: messageId, partIndex: 0, text: prefix + found.text } };
+          yield { event: "done", data: { finishReason: found.finishReason, usage: combineUsage(usage, found.usage),
+            ...(citations.length ? { citations } : {}), ...(found.webImages.length ? { webImages: found.webImages } : {}),
+            ...(found.searchSuggestionsHtml ? { searchSuggestionsHtml: found.searchSuggestionsHtml } : {}) } };
+          return;
+        }
         if (canRunPython && first.name === geminiMarkdownFunction.name && calls.length === 1) {
           if (result.finish === "length") throw new ProviderError("GEMINI_MARKDOWN_INVALID", "Markdown 文件超出了本次生成上限，请缩短内容后重试。", true, usage);
           const file = markdownArtifact(first.args?.filename, first.args?.markdown, usage);
@@ -340,12 +393,18 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
           return;
         }
         const editImage = first.name === editImageFunction.name;
-        if (imageEnabled && (first.name === imageFunction.name || canEdit && editImage) && calls.length === 1) {
+        const editWeb = canEditWeb && first.name === editWebImageFunction.name;
+        if (imageEnabled && (first.name === imageFunction.name || canEdit && editImage || editWeb) && calls.length === 1) {
           const prompt = typeof first.args?.prompt === "string" ? first.args.prompt.trim() : "";
-          if (!prompt || prompt.length > maxImagePromptLength || Object.keys(first.args ?? {}).length !== 1) {
+          if (!prompt || prompt.length > maxImagePromptLength || Object.keys(first.args ?? {}).length !== (editWeb ? 2 : 1)) {
             throw new ProviderError("IMAGE_TOOL_INVALID", "无法整理这次的图片描述，请换个说法再试。", true, usage);
           }
-          yield { event: "done", data: { finishReason: result.finish, usage }, imagePrompt: prompt, ...(editImage ? { editImage } : {}) };
+          const number = typeof first.args?.image_number === "number" ? first.args.image_number : undefined;
+          if (editWeb && (number === undefined || !Number.isSafeInteger(number) || number < 1 || number > references.length)) {
+            throw new ProviderError("WEB_IMAGE_SELECTION_INVALID", "请说明要修改最近搜到的第几张网页图片。", true, usage);
+          }
+          yield { event: "done", data: { finishReason: result.finish, usage }, imagePrompt: prompt,
+            ...(editImage || editWeb ? { editImage: true } : {}), ...(editWeb ? { webEditImageNumber: number } : {}) };
           return;
         }
         const replies: GeminiPart[] = [];

@@ -7,14 +7,17 @@ import { maxWebImages, readWebImages } from "@kuroneko/protocol/web-images";
 import { readEvents } from "@kuroneko/protocol/sse";
 import { assistantPromptFor, pythonToolPrompt } from "./assistant-prompt.ts";
 import { assistantTools, assistantToolPhases, maxAssistantToolRounds, runAssistantTool } from "./assistant-tools.ts";
-import { editImageFunction } from "./image-edit.ts";
+import { editImageFunction, editWebImageFunction } from "./image-edit.ts";
 import { readUpstreamError } from "./openai-error.ts";
 import { outputFiles } from "./openai-artifacts.ts";
 import { openAICitations, stripCitationMarkers, verifiedMarkdownCitations, webSearchImages, webSearchPages } from "./openai-citations.ts";
 import type { OutputItem } from "./openai-citations.ts";
 import { createOpenAIFiles, openAIFileInput } from "./openai-files.ts";
-import { imageInspectionOutput, inspectWebImagesTool, selectWebImages, thumbnailRetry, webImageCatalog, type ImageInspection } from "./openai-web-image-inspection.ts";
+import { imageInspectionOutput, inspectWebImagesTool, selectWebImages, thumbnailRetry, type ImageInspection } from "./openai-web-image-inspection.ts";
+import { webImageCatalog } from "./web-image-catalog.ts";
 import { openAIHeaders } from "./openai-headers.ts";
+import { readOpenAIUsage, type OpenAIUsage } from "./openai-usage.ts";
+import { searchQuery, searchQueryParameters, searchResultsAtOffset, type SearchService } from "./search-service.ts";
 import { openAIModels } from "./openai-models.ts";
 import type { OpenAIModelProfile } from "./openai-models.ts";
 import { combineUsage, continuationReservation, initialUsage, maxProviderEventChars, ProviderError } from "./provider.ts";
@@ -31,10 +34,7 @@ type ResponseEvent = {
   message?: string;
   param?: string;
   response?: {
-    usage?: {
-      input_tokens?: number; output_tokens?: number;
-      input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
-    } | null;
+    usage?: OpenAIUsage | null;
     incomplete_details?: { reason?: string } | null;
     error?: { code?: string; param?: string; message?: string } | null;
     output?: ResponseOutput[] | null;
@@ -75,15 +75,8 @@ const editImageTool = {
   parameters: editImageFunction.parametersJsonSchema, strict: true,
 };
 const editWebImageTool = {
-  type: "function" as const, name: "edit_web_image", strict: true,
-  description: "Edit one original image from the most recent numbered web image results. Use its displayed number when the user requests changes to that specific picture. Preserve the source features the user did not ask to change. Ask which picture they mean if ambiguous. For the current local attachment use edit_image when available.",
-  parameters: {
-    type: "object", additionalProperties: false, required: ["image_number", "prompt"],
-    properties: {
-      image_number: { type: "integer", description: "The 1-based number of the chosen picture in the displayed web image results." },
-      prompt: { type: "string", description: "The requested edits and what to preserve, expressed in the user's language." },
-    },
-  },
+  type: "function" as const, name: editWebImageFunction.name, strict: true,
+  description: editWebImageFunction.description, parameters: editWebImageFunction.parametersJsonSchema,
 };
 const pythonTool = {
   type: "function" as const, name: "request_python",
@@ -149,21 +142,6 @@ function responsesInput(
     });
   }
   return input;
-}
-
-export function readOpenAIUsage(usage: NonNullable<ResponseEvent["response"]>["usage"]): Usage | undefined {
-  const input = usage?.input_tokens;
-  const output = usage?.output_tokens;
-  if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0) return;
-  if (typeof output !== "number" || !Number.isSafeInteger(output) || output < 0) return;
-  if (!Number.isSafeInteger(input + output)) return;
-  const result: Usage = { inputTokens: input, outputTokens: output };
-  const { cached_tokens: cached, cache_write_tokens: writes } = usage?.input_tokens_details ?? {};
-  if (typeof cached === "number" && Number.isSafeInteger(cached) && cached >= 0 && cached <= input) result.cachedInputTokens = cached;
-  if (typeof writes === "number" && Number.isSafeInteger(writes) && writes >= 0 && writes <= input - (result.cachedInputTokens ?? 0)) {
-    result.cacheWriteInputTokens = writes;
-  }
-  return result;
 }
 
 function httpFailure(status: number, priorUsage?: Usage) {
@@ -265,6 +243,9 @@ function withoutFileInputs(input: object[]) {
 
 export function createOpenAIProvider(
   apiKey: string, selected: string | OpenAIModelProfile, fetcher: typeof fetch = fetch, vision = false,
+  { webSearchService, imageSearchService, groundedSearch = false, webEnabled = true }: {
+    webSearchService?: SearchService; imageSearchService?: SearchService; groundedSearch?: boolean; webEnabled?: boolean;
+  } = {},
 ): ChatProvider {
   const profile = typeof selected === "string" ? openAIModels.find(({ id }) => id === selected) : selected;
   if (!profile) throw new Error("Unknown OpenAI model profile");
@@ -274,7 +255,7 @@ export function createOpenAIProvider(
   const outputBudget = (effort: ReasoningEffort = "default") => responseBudgets[effort === "default" ? defaultEffort : effort];
   return {
     model: {
-      key, label, searchModes: ["off", "auto", "on"],
+      key, label, searchModes: ["off", "auto", "on"], ...(groundedSearch ? { liveSearch: true } : {}),
       reasoningEfforts: supportedEfforts.filter((effort) => effort !== "default" || baseEffort === "none"),
       vision, files: true, maxInputBytes: defaultTextContextUnits, maxOutputTokens: outputBudget("default"),
     },
@@ -292,7 +273,11 @@ export function createOpenAIProvider(
       const retryImage = image && request.imageMode === "retry";
       const automaticSearch = !retryImage && request.searchMode === "auto";
       const forcedSearch = !retryImage && request.searchMode === "on";
+      const forceNativeWeb = forcedSearch && webEnabled && !webSearchService;
       const canSearchImages = Boolean(request.imageSearch && (automaticSearch || forcedSearch));
+      if (forcedSearch && !webEnabled && !canSearchImages) throw new ProviderError("SEARCH_UNAVAILABLE", "该会话未开放联网搜索。");
+      const webRequestTool = webSearchService ? { ...searchRequestTool, parameters: searchQueryParameters } : searchRequestTool;
+      const imageRequestTool = imageSearchService ? { ...imageSearchRequestTool, parameters: searchQueryParameters } : imageSearchRequestTool;
       const webImageRefs = retryImage ? [] : readWebImages(request.webImageReferences);
       const requestedLimit = job.webImageReadLimit ?? 0;
       const readLimit = vision && Number.isSafeInteger(requestedLimit) ? Math.max(0, Math.min(requestedLimit, webImageRefs.length)) : 0;
@@ -300,12 +285,12 @@ export function createOpenAIProvider(
       const canEditWeb = image && !retryImage && job.webImageEditing === true && webImageRefs.length > 0;
       const canRunPython = request.fileOutput && !retryImage;
       const baseTools = [
-        ...(forcedSearch ? [searchTool] : automaticSearch ? [searchRequestTool] : []),
+        ...(forceNativeWeb ? [searchTool] : webEnabled && (automaticSearch || forcedSearch) ? [webRequestTool] : []),
         ...(image ? [imageTool] : []),
         ...(canEdit ? [canEditWeb ? { ...editImageTool, description: "Edit the local reference image: the current upload or the previous local/generated picture. For a numbered web image result use edit_web_image. Preserve features the user did not ask to change." } : editImageTool] : []),
         ...(canRunPython ? [pythonTool] : []),
         ...assistantTools,
-        ...(canSearchImages ? [imageSearchRequestTool] : []),
+        ...(canSearchImages ? [imageRequestTool] : []),
         ...(readLimit ? [inspectWebImagesTool] : []),
         ...(canEditWeb ? [editWebImageTool] : []),
       ];
@@ -330,11 +315,12 @@ export function createOpenAIProvider(
       let phase: ChatEventData["status"]["phase"] = "thinking";
       for (;;) {
         const nativeSearch = imageSearchMode === "images" ? imageSearchTool : searchTool;
-        const tools = forcedSearch && imageSearchMode ? baseTools.map((tool) => tool === searchTool ? nativeSearch : tool)
+        const tools = forceNativeWeb && imageSearchMode ? baseTools.map((tool) => tool === searchTool ? nativeSearch : tool)
           : searchRequested ? [...baseTools, nativeSearch] : baseTools;
         const localTools = !retryImage && localToolCalls < maxAssistantToolRounds;
-        const canRequestSearch = automaticSearch && !searchRequested;
-        const searchAvailable = !inspection && !sandboxId && !searchUsed && (forcedSearch || searchRequested);
+        const canRequestSearch = webEnabled && (automaticSearch || forcedSearch && Boolean(webSearchService)) && !searchRequested && !searchUsed;
+        const searchAvailable = !inspection && !sandboxId && !searchUsed && (forceNativeWeb || searchRequested);
+        const requireSearchFunction = forcedSearch && !forceNativeWeb && !searchRequested && !searchUsed;
         const searchContinuation = searchUsed;
         const availableTools = tools.filter((tool) => tool.type === "web_search" ? searchAvailable
           : tool.name === inspectWebImagesTool.name ? !inspection
@@ -345,6 +331,10 @@ export function createOpenAIProvider(
         const toolChoice = inspection ? "none" : imageSearchMode ? { type: "web_search" } : sandboxId ? "required" : retryImage && canEdit
           ? { type: "allowed_tools", mode: "required", tools: [imageTool, editImageTool].map(({ type, name }) => ({ type, name })) }
           : retryImage ? { type: "function", name: imageTool.name }
+          : requireSearchFunction ? { type: "allowed_tools", mode: "required", tools: [
+            ...(canRequestSearch ? [{ type: "function", name: webRequestTool.name }] : []),
+            ...(canSearchImages ? [{ type: "function", name: imageRequestTool.name }] : []),
+          ] }
           : availableTools.length === tools.length ? mode
           : availableTools.length === 0 ? "none"
           : { type: "allowed_tools", mode, tools: availableTools.map((tool) =>
@@ -394,6 +384,7 @@ export function createOpenAIProvider(
           }
           if (imageSearchMode === "images" && [400, 422].includes(response.status)) {
             if (rejectsImageSearch(await readUpstreamError(response))) {
+              if (!webEnabled || webSearchService) throw new ProviderError("SEARCH_UNAVAILABLE", "当前搜图服务暂时无法返回图片。", true, usage);
               imageSearchMode = "pages";
               continue;
             }
@@ -422,13 +413,15 @@ export function createOpenAIProvider(
           const chunk: ResponseEvent = JSON.parse(data);
           if (searchAvailable && chunk.type?.startsWith("response.web_search_call.")) {
             searchUsed = true;
-            if (phase !== "searching") {
-              phase = "searching";
+            const nativePhase = groundedSearch ? "generating" : "searching";
+            if (phase !== nativePhase) {
+              phase = nativePhase;
               yield { event: "status", data: { phase } };
             }
           }
           if ((chunk.type === "response.output_text.delta" || chunk.type === "response.refusal.delta")
               && typeof chunk.delta === "string" && chunk.delta) {
+            if (requireSearchFunction) continue; // This turn only selects a search tool.
             const text = cleanDelta ? cleanDelta(chunk.delta) : chunk.delta;
             if (!text) continue;
             if (phase !== "generating") {
@@ -498,6 +491,10 @@ export function createOpenAIProvider(
           return;
         }
         const calls = outputLimit ? [] : output.filter(({ type }) => type === "function_call");
+        if (requireSearchFunction && (calls.length !== 1 || !(canRequestSearch && calls[0].name === webRequestTool.name ||
+            canSearchImages && calls[0].name === imageRequestTool.name))) {
+          throw new ProviderError("SEARCH_INCOMPLETE", "模型未能发起要求的搜索，请重试。", true, usage);
+        }
         if (calls.length === 0 || (image && calls.some(({ name }) => name === imageTool.name || canEdit && name === editImageTool.name || canEditWeb && name === editWebImageTool.name))) {
           const imageRequest = calls.length ? requestedImage(calls, canEdit, canEditWeb ? webImageRefs.length : 0, usage) : undefined;
           if (searchContinuation && !imageRequest && !outputLimit && !sources.length && consultedPages.length) {
@@ -520,6 +517,34 @@ export function createOpenAIProvider(
           throw new ProviderError("ASSISTANT_TOOL_INVALID", "工具调用未能完成，请重试或把问题拆开。", true, usage);
         }
         callIds.add(callId);
+        const imageQuery = canSearchImages && !searchRequested && !searchUsed && call.name === imageRequestTool.name;
+        const webQuery = canRequestSearch && call.name === webRequestTool.name;
+        const delegated = imageQuery ? imageSearchService : webQuery ? webSearchService : undefined;
+        if (delegated) {
+          let query: string | undefined;
+          try { if (call.arguments && call.arguments.length <= 8_192) query = searchQuery(JSON.parse(call.arguments)); }
+          catch { /* Report malformed search arguments without calling a provider. */ }
+          if (!query) throw new ProviderError("INVALID_SEARCH_QUERY", "搜索词为空或过长，请缩短后重试。", false, usage);
+          const replace = Boolean(webQuery && groundedSearch && job.replaceGroundingText);
+          yield { event: "status", data: { phase: imageQuery && groundedSearch ? "generating" : "searching",
+            ...(replace ? { replaceText: true } : {}) } };
+          signal.throwIfAborted();
+          let found;
+          try { found = await delegated(query, imageQuery ? "images" : "web", signal); }
+          catch (error) {
+            if (error instanceof ProviderError) throw new ProviderError(error.code, error.message, error.retryable, combineUsage(usage, error.usage));
+            throw error;
+          }
+          const priorLength = replace ? 0 : visibleLength;
+          const prefix = priorLength ? (webQuery && groundedSearch ? "\n\n**Google 搜索结果**\n\n" : "\n\n") : "";
+          const citations = searchResultsAtOffset(found.citations, priorLength + prefix.length);
+          yield { event: "status", data: { phase: "generating" } };
+          yield { event: "delta", data: { itemId: messageId, partIndex: 0, text: prefix + found.text } };
+          yield { event: "done", data: { finishReason: found.finishReason, usage: combineUsage(usage, found.usage),
+            ...(citations.length ? { citations } : {}), ...(found.webImages.length ? { webImages: found.webImages } : {}),
+            ...(found.searchSuggestionsHtml ? { searchSuggestionsHtml: found.searchSuggestionsHtml } : {}) } };
+          return;
+        }
         if (readLimit && call.name === inspectWebImagesTool.name) {
           const selected = selectWebImages(call.arguments, webImageRefs, readLimit, usage);
           signal.throwIfAborted();
@@ -560,11 +585,10 @@ export function createOpenAIProvider(
           }) });
           continue;
         }
-        const requestImages = canSearchImages && !searchRequested && !searchUsed && call.name === imageSearchRequestTool.name;
-        if (requestImages || (canRequestSearch && call.name === searchRequestTool.name)) {
-          if (requestImages) imageSearchMode = "images";
+        if (imageQuery || webQuery) {
+          if (imageQuery) imageSearchMode = "images";
           searchRequested = true;
-          phase = "searching";
+          phase = groundedSearch ? "generating" : "searching";
           yield { event: "status", data: { phase } };
           signal.throwIfAborted();
           input.push(...output, { type: "function_call_output", call_id: callId, output: '{"webSearchAvailable":true}' });

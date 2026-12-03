@@ -12,6 +12,10 @@ export type GatewayEnv = {
     GLOBAL_DAILY_UNITS: string;
     MOCK_ENABLED?: string;
     WEB_SEARCH_PROVIDER?: string;
+    IMAGE_SEARCH_PROVIDER?: string;
+    OPENAI_SEARCH_MODEL?: string;
+    GEMINI_SEARCH_MODEL?: string;
+    TITLE_PROVIDER?: string;
     MODEL_CATALOG?: unknown;
     GEMINI_ENABLED?: string;
     GEMINI_API_KEY?: string;
@@ -19,6 +23,7 @@ export type GatewayEnv = {
     GEMINI_VISION?: string;
     GEMINI_SEARCH_ENABLED?: string;
     GEMINI_IMAGE_ENABLED?: string;
+    IMAGE_PROVIDER?: string;
     GEMINI_IMAGE_MODEL?: string;
     GEMINI_CODE_EXECUTION_ENABLED?: string;
     OPENAI_ENABLED?: string;
@@ -31,6 +36,8 @@ export type GatewayEnv = {
     OPENAI_IMAGE_MODEL?: string;
     OPENAI_VOICE_ENABLED?: string;
     VOICE_PROVIDER?: string;
+    TRANSCRIPTION_PROVIDER?: string;
+    SPEECH_PROVIDER?: string;
   };
   Variables: { requestId: string; device: Device };
 };

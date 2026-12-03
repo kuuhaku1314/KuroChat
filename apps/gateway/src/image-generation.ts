@@ -11,7 +11,7 @@ export async function generateImage(c: GatewayContext) {
   const device = c.get("device");
   const parsed = imageRequestSchema.safeParse(await c.req.json().catch(() => null));
   const modelKey = parsed.success ? parsed.data.modelKey ?? "openai" : "openai";
-  const provider = availableProviders(c.env).find(({ model }) => model.key === modelKey);
+  const provider = availableProviders(c.env, device.modelKeys).find(({ model }) => model.key === modelKey);
   if (!provider?.generateImage || !device.modelKeys.includes(modelGrant(modelKey))) {
     return fail(c, 403, "IMAGE_FORBIDDEN", "这台设备未开通生图。");
   }
@@ -23,7 +23,7 @@ export async function generateImage(c: GatewayContext) {
   if (!Number.isSafeInteger(globalUnits) || globalUnits < 1) throw new Error("Invalid gateway quota configuration");
   const db = c.env.DB;
   const result = await reserve(db, {
-    requestId, deviceId: device.id, kind: "image", modelKey, units: 1, globalUnits, now: Date.now(),
+    requestId, deviceId: device.id, kind: "image", modelKey, capabilityGrant: provider.imageGrant, units: 1, globalUnits, now: Date.now(),
   });
   if (result === "revoked") return fail(c, 401, "DEVICE_UNAUTHORIZED", "请重新配对设备。");
   if (result === "forbidden") return fail(c, 403, "IMAGE_FORBIDDEN", "这台设备未开通生图。");

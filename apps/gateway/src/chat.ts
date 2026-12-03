@@ -16,7 +16,7 @@ import { modelGrant } from "./model-access.ts";
 import { createSandbox, deleteSandbox, retrieveOutputFile, stageArtifact } from "./openai-artifacts.ts";
 import { createOpenAIFiles } from "./openai-files.ts";
 import { openAIFetch } from "./openai-relay.ts";
-import { webImageCatalog } from "./openai-web-image-inspection.ts";
+import { webImageCatalog } from "./web-image-catalog.ts";
 import { ProviderError } from "./provider.ts";
 import type { ChatProvider, ProviderEvent, ProviderImageSource, ResolvedDocument } from "./provider.ts";
 import { availableProviders } from "./providers.ts";
@@ -35,6 +35,7 @@ export type ReplyInput = {
   artifactTextBudget?: number;
   webImageReadLimit?: number;
   webImageEditing?: boolean;
+  replaceGroundingText?: boolean;
   webImageRoundUnits?: number;
   units: number;
 };
@@ -43,7 +44,7 @@ export const generationLimitMs = 150_000;
 const sandboxLimitMs = 120_000;
 
 export async function runReply(
-  env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, artifactTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, units }: ReplyInput,
+  env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, artifactTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, replaceGroundingText, units }: ReplyInput,
   controller: AbortController, emit: (event: ChatEvent) => void | Promise<unknown>,
 ) {
   const messageId = crypto.randomUUID();
@@ -60,14 +61,24 @@ export async function runReply(
   const { signal } = controller;
   try {
     await emit({ event: "start", data: { requestId, messageId, modelKey: request.modelKey } });
-    const provider = availableProviders(env).find(({ model }) => model.key === request.modelKey);
+    const grantRow = await db.prepare("SELECT models_json FROM devices WHERE id = ? AND status = 'active'")
+      .bind(deviceId).first<{ models_json: string }>();
+    const grants: string[] = grantRow ? JSON.parse(grantRow.models_json) : [];
+    if (!grants.includes(modelGrant(request.modelKey))) throw new ProviderError("MODEL_FORBIDDEN", "此设备的模型授权已更改。");
+    const provider = availableProviders(env, grants, async (grant, signal) => {
+      signal.throwIfAborted();
+      const allowed = await db.prepare(`SELECT 1 FROM devices WHERE id = ? AND status = 'active'
+        AND ? IN (SELECT value FROM json_each(models_json)) AND ? IN (SELECT value FROM json_each(models_json))`)
+        .bind(deviceId, modelGrant(request.modelKey), grant).first();
+      if (!allowed) throw new ProviderError("SEARCH_FORBIDDEN", "此设备未开通所选搜索服务。", false, { inputTokens: 0, outputTokens: 0 });
+    }).find(({ model }) => model.key === request.modelKey);
     if (!provider) throw new ProviderError("UNKNOWN_MODEL", "该模型当前不可用。");
     const bucket = request.fileOutput && provider.model.fileOutput ? env.ARTIFACTS : undefined;
     const key = bucket && modelGrant(request.modelKey) === "openai" ? env.OPENAI_API_KEY?.trim() : undefined;
     const fetcher = key ? openAIFetch(env) : fetch;
     const readLimit = provider.model.webImageReading ? webImageReadLimit ?? 0 : 0;
     const job = { request, messageId, inputBytes, documents: new Map(documents),
-      webImageReadLimit: readLimit,
+      webImageReadLimit: readLimit, replaceGroundingText,
       webImageEditing: Boolean(webImageEditing && canEditWebImages(provider, request)),
       reserveWebImageRead: readLimit && webImageRoundUnits !== undefined ? async (count: number) => {
         signal.throwIfAborted();
@@ -123,7 +134,7 @@ export async function runReply(
           // Keep an unsuccessful edit eligible for an ordinary retry with the original gallery.
           await emit({ event: "status", data: { phase: webImageEdit ? "reading_web_images" : "image", webImageEdit } });
           signal.throwIfAborted();
-          if (!await claimChatImage(db, deviceId, requestId, request.modelKey, Date.now())) {
+          if (!await claimChatImage(db, deviceId, requestId, request.modelKey, Date.now(), provider.imageGrant)) {
             throw new ProviderError("DAILY_IMAGE_QUOTA", "今日生图次数已达上限，或设备的生图权限已变更。");
           }
           signal.throwIfAborted();
@@ -270,7 +281,7 @@ function canEditWebImages(provider: ChatProvider, request: ChatRequest) {
 
 function budgetWebImages(request: ChatRequest, provider: ChatProvider, imageSlots: number, textRoom: number, contextRoom: number) {
   const images = request.webImageReferences;
-  if (images?.length && modelGrant(request.modelKey) === "openai" && request.imageMode !== "retry") {
+  if (images?.length && (modelGrant(request.modelKey) === "openai" || canEditWebImages(provider, request)) && request.imageMode !== "retry") {
     const editing = canEditWebImages(provider, request);
     const limit = provider.model.webImageReading ? Math.min(images.length, imageSlots, Math.floor(contextRoom / imageContextUnits)) : 0;
     for (let count = limit; count >= 0; count--) {
@@ -297,9 +308,9 @@ export async function chat(c: GatewayContext) {
   const request = parsed.data;
   c.set("requestId", request.requestId);
   c.header("X-Request-Id", request.requestId);
-  const provider = availableProviders(c.env).find(({ model }) => model.key === request.modelKey);
-  if (!provider) return fail(c, 400, "UNKNOWN_MODEL", "该模型当前不可用。");
   const device = c.get("device");
+  const provider = availableProviders(c.env, device.modelKeys).find(({ model }) => model.key === request.modelKey);
+  if (!provider) return fail(c, 400, "UNKNOWN_MODEL", "该模型当前不可用。");
   if (!device.modelKeys.includes(modelGrant(request.modelKey))) return fail(c, 403, "MODEL_FORBIDDEN", "这台设备未开通该模型。");
   const model = provider.model;
   if (!model.imageSearch || request.searchMode === "off") delete request.imageSearch;
@@ -375,6 +386,7 @@ export async function chat(c: GatewayContext) {
   const otherRounds = provider.additionalReservation?.(request, initialUnits, 0) ?? 0;
   const input: ReplyInput = {
     deviceId: device.id, request, inputBytes, documents: [...documents], artifactTextBudget,
+    ...(liveSearch && c.req.query("replaceText") === "1" ? { replaceGroundingText: true } : {}),
     ...(webImages.editing ? { webImageEditing: true } : {}),
     ...(webImages.count ? { webImageReadLimit: webImages.count,
       webImageRoundUnits: (provider.additionalReservation?.(request, initialUnits, webImages.count) ?? 0) - otherRounds } : {}),

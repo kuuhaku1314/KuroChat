@@ -21,6 +21,7 @@ export type ProviderInput = {
   documents?: ReadonlyMap<string, ResolvedDocument>;
   webImageReadLimit?: number;
   webImageEditing?: boolean;
+  replaceGroundingText?: boolean;
   reserveWebImageRead?(count: number): Promise<boolean>;
   artifacts?: ReadonlyMap<string, Artifact>;
   readArtifactTexts?(ids: string[], signal: AbortSignal): Promise<{ name: string; text: string }[]>;
@@ -35,7 +36,9 @@ export type ProviderFiles = {
 export type ChatProvider = {
   model: Model;
   supportedReasoningEfforts?: readonly ReasoningEffort[];
+  voiceCapabilities?: { transcription?: boolean; speech?: boolean };
   files?: ProviderFiles;
+  imageGrant?: "openai" | "gemini";
   generateImage?(prompt: string, signal: AbortSignal, source?: ProviderImageSource): Promise<Uint8Array<ArrayBuffer>>;
   title?: {
     maxOutputTokens: number;

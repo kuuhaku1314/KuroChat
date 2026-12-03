@@ -26,6 +26,8 @@ const jsxHook = registerHooks({
 const { WebImageResults, WebImageCard } = await import("../apps/mobile/src/WebImageResults.tsx");
 const { ChatContent } = await import("../apps/mobile/src/ChatContent.tsx");
 const { SourcesPanel } = await import("../apps/mobile/src/ReplyDetails.tsx");
+const { SettingsPanel } = await import("../apps/mobile/src/Panels.tsx");
+const { defaultPreferences } = await import("../apps/mobile/src/chat-model.ts");
 jsxHook.deregister();
 
 const result = {
@@ -35,6 +37,25 @@ const result = {
   caption: "山上的猫",
 };
 const render = (Component, props) => renderToStaticMarkup(createElement(Component, props));
+
+test("voice settings show the same four styles for each speech service and honor the current model", () => {
+  const base = { key: "openai", label: "Assistant", reasoningEfforts: ["low"], searchModes: ["off"] };
+  const settings = (capabilities) => {
+    const model = { ...base, ...capabilities };
+    return render(SettingsPanel, { preferences: { ...defaultPreferences, voice: "verse" }, model,
+      models: [model, { ...base, key: "other", voice: true }], voicePreview: { playback: null } });
+  };
+  for (const props of [{ voice: true }, { transcriptionProvider: "openai", speechProvider: "gemini" }]) {
+    const html = settings(props);
+    for (const style of ["温暖", "沉稳", "亲切", "活泼"]) assert.ok(html.includes(`aria-label="试听${style}"`));
+    assert.match(html, /aria-pressed="true">活泼/);
+    assert.match(html, /语音提问后自动朗读/);
+    assert.doesNotMatch(html, /Coral|Alloy|Sage|Verse|Sulafat|Kore|Achird|Puck/);
+  }
+  assert.doesNotMatch(settings({ transcriptionProvider: "openai" }), /朗读风格|语音提问后自动朗读/);
+  assert.doesNotMatch(settings({ speechProvider: "gemini" }), /语音提问后自动朗读/);
+  assert.match(settings({ speechProvider: "gemini" }), /朗读风格/);
+});
 
 test("the streaming reply renders Markdown as its syntax arrives", () => {
   function preview(text) {
