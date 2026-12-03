@@ -29,11 +29,12 @@ import { VoiceAudio } from "./VoiceAudio";
 export const PanelClosing = createContext(false);
 export const panelExitMs = 160;
 
-export function Panel({ title, subtitle, headerExtra, side = "sheet", close, children }: {
+export function Panel({ title, subtitle, headerExtra, side = "sheet", handleOnly = false, close, children }: {
   title: string;
   subtitle?: string;
   headerExtra?: ReactNode;
   side?: "sheet" | "drawer";
+  handleOnly?: boolean;
   close(): void;
   children: ReactNode;
 }) {
@@ -45,12 +46,15 @@ export function Panel({ title, subtitle, headerExtra, side = "sheet", close, chi
     return () => { element?.close(); };
   }, []);
   return (
-    <dialog ref={ref} className={`dialog ${side}${closing ? " closing" : ""}`} aria-label={title}
+    <dialog ref={ref} className={`dialog ${side}${handleOnly ? " handle-only" : ""}${closing ? " closing" : ""}`} aria-label={title}
       onCancel={(event) => { event.preventDefault(); if (!closing) close(); }}
       onClick={(event) => { if (!closing && event.target === event.currentTarget) close(); }}>
       <div className="panel-content" inert={closing}>
-        {side === "sheet" && <div className="sheet-handle" aria-hidden="true" />}
-        <div className="panel-header">
+        {side === "sheet" && (handleOnly ?
+          <button type="button" className="sheet-handle-button" aria-label="关闭" onClick={close}>
+            <span className="sheet-handle" aria-hidden="true" />
+          </button> : <div className="sheet-handle" aria-hidden="true" />)}
+        {!handleOnly && <div className="panel-header">
           <div className="panel-title-wrap">
             {headerExtra}
             <div>
@@ -61,7 +65,7 @@ export function Panel({ title, subtitle, headerExtra, side = "sheet", close, chi
           <button type="button" className="icon-button close-button" aria-label="关闭" onClick={close}>
             <X size={20} strokeWidth={2} />
           </button>
-        </div>
+        </div>}
         <div className="panel-body">{children}</div>
       </div>
     </dialog>

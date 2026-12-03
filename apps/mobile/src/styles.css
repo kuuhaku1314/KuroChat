@@ -944,6 +944,40 @@ button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 .markdown li + li { margin-top: 0.3em; }
 .markdown hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
 .markdown a { color: var(--link); text-underline-offset: 0.2em; }
+.markdown .source-chip {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: .08em;
+  gap: .3em;
+  max-width: calc(100% - .35em);
+  margin-inline-start: .35em;
+  padding: .08em .48em;
+  border: 0;
+  border-radius: 1em;
+  background: var(--panel-soft);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: .72em;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+}
+.markdown .source-chip:hover, .markdown .source-chip:focus-visible { color: var(--ink); background: var(--line); }
+.source-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.source-monogram, .source-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--muted);
+  color: var(--panel);
+  font-weight: 650;
+}
+.source-monogram { width: 1.25em; height: 1.25em; font-size: .82em; }
+.source-marks { display: inline-flex; align-items: center; padding-inline-start: 3px; }
+.source-mark { width: 18px; height: 18px; margin-inline-start: -3px; border: 1.5px solid var(--panel); font-size: 10px; }
 .markdown blockquote {
   margin: 0.9em 0;
   padding: 6px 14px;
@@ -1043,14 +1077,7 @@ button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
   border-bottom-color: var(--line-strong);
 }
 
-/* ─── Sources ─── */
-.sources {
-  margin-top: 14px;
-  padding: 11px 12px;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--panel-subtle);
-}
+/* ─── Web Images and Attachments ─── */
 .web-images { margin-top: 12px; max-width: 100%; }
 .web-images-toggle {
   display: inline-flex;
@@ -1140,99 +1167,12 @@ button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
   height: 4.75rem;
   border: 0;
 }
-.sources-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-.sources-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
-  font-size: 0.82rem;
-  font-weight: 650;
-}
-.sources-count {
-  padding: 1px 7px;
-  border-radius: 99px;
-  background: var(--panel-soft);
-  font-size: 0.74rem;
-}
-.sources-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--link);
-  font-size: 0.8rem;
-  font-weight: 600;
-}
-.sources-toggle:hover { background: var(--link-soft); }
-.sources ol {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
-}
-.sources a {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  padding: 7px 10px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--panel);
-  color: var(--ink);
-  text-decoration: none;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-.sources a:hover { background: var(--panel-soft); border-color: var(--line-strong); }
-.sources .source-number {
-  display: inline-grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  flex: 0 0 auto;
-  border-radius: 99px;
-  background: var(--link-soft);
-  color: var(--link);
-  font-size: 0.76rem;
-  font-weight: 700;
-}
-.source-meta {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  line-height: 1.32;
-}
-.source-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 0.85rem;
-  font-weight: 550;
-}
-.source-domain {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--subtle);
-  font-size: 0.75rem;
-}
-.sources svg { flex: 0 0 auto; color: var(--muted); }
 
 /* ─── Reply Status Notice & Actions ─── */
 .transcript button,
 .transcript summary,
+.transcript .source-chip,
+.transcript .web-image-source,
 .transcript .user-meta,
 .transcript .message-actions,
 .transcript .code-header,
@@ -2520,3 +2460,78 @@ textarea::placeholder {
     transition-duration: 0.01ms !important;
   }
 }
+
+.dialog.sheet.handle-only {
+  inset: auto 0 0;
+  margin: 0 auto;
+  width: min(100%, 540px);
+}
+.dialog.handle-only::backdrop {
+  background: rgb(0 0 0 / 55%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.handle-only .panel-content {
+  max-height: min(76vh, 680px);
+  max-height: min(76dvh, 680px);
+  border-radius: 24px 24px 0 0;
+}
+.handle-only .panel-body {
+  padding: 0 max(18px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  overscroll-behavior: contain;
+}
+.sheet-handle-button {
+  flex: 0 0 25px;
+  width: 96px;
+  align-self: center;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+}
+.sheet-handle-button .sheet-handle {
+  display: block;
+  margin: 0;
+}
+.source-sheet-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.source-sheet-list li + li { border-top: 1px solid var(--line); }
+.source-sheet-list a {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 48px;
+  padding: 16px 0;
+  color: var(--ink);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.source-sheet-list li:first-child a { padding-top: 2px; }
+.source-sheet-list a:focus-visible { outline-offset: -2px; }
+.source-sheet-site {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: .91rem;
+  font-weight: 650;
+}
+.source-sheet-mark {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  background: var(--panel-soft);
+  color: var(--ink);
+  font-size: .7rem;
+  font-weight: 650;
+}
+.source-sheet-mark svg { width: 16px; height: 16px; }
+.source-sheet-title { font-size: .96rem; line-height: 1.48; }
+.source-sheet-domain { color: var(--muted); font-size: .87rem; }

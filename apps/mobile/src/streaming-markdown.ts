@@ -6,6 +6,10 @@ import type {} from "micromark-extension-math";
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).freeze();
 
+export function parseMarkdown(source: string) {
+  return parser.parse(source);
+}
+
 // remark-math also accepts EOF as the end of a display. During streaming only,
 // keep it as selectable plain text until the parser actually sees both fences.
 export function remarkPendingMath(this: Processor) {

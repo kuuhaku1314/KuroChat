@@ -1,14 +1,15 @@
-import type { Citation } from "@kuroneko/protocol/citations";
-import { Children, PureComponent, createRef, isValidElement, memo, useDeferredValue, useState } from "react";
+import { readCitations, type Citation } from "@kuroneko/protocol/citations";
+import { Children, PureComponent, createContext, createRef, isValidElement, memo, useContext, useDeferredValue, useState } from "react";
 import type { ReactNode } from "react";
 import Markdown, { type Components, type Options as MarkdownOptions } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { remarkHidePendingCitations, remarkSourceLinks } from "./citations";
+import { remarkHidePendingCitations, remarkSourceLinks, sourceSiteLabel } from "./citations";
 import { CopyButton } from "./CopyButton";
 import { ExternalLink } from "./ExternalLink";
 import { StreamingTable } from "./StreamingTable";
+import { SourceMark } from "./SourceMark";
 import { remarkPendingMath, StreamingMarkdownBlocks } from "./streaming-markdown";
 
 function plainText(value: ReactNode): string {
@@ -19,8 +20,27 @@ function plainText(value: ReactNode): string {
   }).join("");
 }
 
+const SourceNavigation = createContext<((sources: Citation[]) => void) | undefined>(undefined);
+
+function SourceChip({ sources }: { sources: Citation[] }) {
+  const open = useContext(SourceNavigation);
+  const first = sources[0];
+  if (!first) return null;
+  const label = sourceSiteLabel(first.url);
+  const content = <><SourceMark site={label} className="source-monogram" />
+    <span className="source-chip-name">{label}</span>{sources.length > 1 && <span>+{sources.length - 1}</span>}</>;
+  return <><wbr />{open
+    ? <button type="button" className="source-chip" aria-haspopup="dialog" aria-label={`查看来源：${label}（${sources.length} 条）`}
+      onClick={() => open(sources)}>{content}</button>
+    : <ExternalLink href={first.url} title={first.title} className="source-chip">{content}</ExternalLink>}</>;
+}
+
 const markdownComponents: Components = {
-  a({ href, children, className, title }) {
+  a({ href, children, className, title, node }) {
+    const group = node?.properties.dataSourceGroup;
+    if (className === "source-chip" && typeof group === "string") {
+      return <SourceChip sources={readCitations(JSON.parse(group))} />;
+    }
     return <ExternalLink href={href} className={className} title={title}>{children}</ExternalLink>;
   },
   img() { return null; },
@@ -44,7 +64,8 @@ const mathPlugins: MarkdownOptions["rehypePlugins"] = [[rehypeKatex, { trust: fa
 
 function renderedMarkdown(source: string, citations?: Citation[], live = false) {
   const base = live ? livePlugins : markdownPlugins;
-  const plugins = citations?.length ? [...base, remarkSourceLinks(source, citations)] : base;
+  const plugins = !live && (citations?.length || source.includes("\uE200"))
+    ? [...base, remarkSourceLinks(source, citations ?? [])] : base;
   return <Markdown skipHtml remarkPlugins={plugins} rehypePlugins={mathPlugins} components={markdownComponents}>{source}</Markdown>;
 }
 
@@ -84,7 +105,7 @@ function StreamingReplyMarkdown({ source }: { source: string }) {
   return <>{children}</>;
 }
 
-type BodyProps = { source: string; streaming: boolean; citations?: Citation[] };
+type BodyProps = { source: string; streaming: boolean; citations?: Citation[]; openSources?: (sources: Citation[]) => void };
 const scrollableBlocks = [".table-scroll", ".code-block pre", ".katex-display"];
 type ScrollPosition = { selector: string; index: number; left: number };
 
@@ -113,8 +134,8 @@ export class MessageMarkdown extends PureComponent<BodyProps> {
 
   render() {
     const { source, streaming, citations } = this.props;
-    return <div className={streaming ? "markdown markdown-stream" : "markdown"} ref={this.body}>
+    return <SourceNavigation.Provider value={this.props.openSources}><div className={streaming ? "markdown markdown-stream" : "markdown"} ref={this.body}>
       {streaming ? <StreamingReplyMarkdown source={source} /> : <MarkdownReply source={source} citations={citations} />}
-    </div>;
+    </div></SourceNavigation.Provider>;
   }
 }

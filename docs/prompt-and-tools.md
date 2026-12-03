@@ -34,7 +34,7 @@ KuroChat 在网关组装模型请求。聊天提示词约定回答语言、格�
 
 启用联网后，模型按问题决定是否需要查证。OpenAI 使用原生 Web Search，Gemini 使用 Google Search Grounding。OpenAI 的链接来自上游引用和检索到的来源。Gemini 返回的搜索来源与搜索建议在本次打开的会话中一起显示。[搜索开关](gateway-local.md#选择联网搜索供应商)
 
-回复末尾的「参考来源」按首次出现的顺序列出网址并编号。正文中有明确引用位置的短语或来源链接可直接点开，普通 Markdown 链接也可正常使用。[OpenAI 联网搜索引用要求](https://developers.openai.com/api/docs/guides/tools-web-search#output-and-citations)
+点句末的站点标签，可从底部面板查看这句话引用的网页，再点标题即可打开原文。「+1」表示此处还引用了另一篇网页，可以来自同一网站，也可以来自其他网站。回复下方的「来源」汇总整条回复的引用。查看较早的回复时，点一下正文即可显示这个按钮。复制回复或跨消息选中文字时，剪贴板会略过这些来源标签，保留正文里的普通链接和代码。[OpenAI 联网搜索引用要求](https://developers.openai.com/api/docs/guides/tools-web-search#output-and-citations)
 
 同一张网页图片可以经历查找、解读和编辑三个步骤。以下是支持相应能力的 OpenAI 会话中的实际用法。
 

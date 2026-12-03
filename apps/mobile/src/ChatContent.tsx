@@ -1,7 +1,7 @@
 import type { Model } from "@kuroneko/protocol";
 import type { Citation } from "@kuroneko/protocol/citations";
 import {
-  AlertCircle, ArrowDown, ArrowUpRight, Calculator, CalendarDays, ChevronDown, ChevronUp,
+  AlertCircle, ArrowDown, Calculator, CalendarDays,
   Clock, Compass, CornerDownRight, Ellipsis, Globe2, Lightbulb, Palette, PenLine, RotateCcw,
   Sparkles, Volume2,
 } from "lucide-react";
@@ -9,21 +9,21 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import type { MouseEvent } from "react";
 import { BrandMark } from "./BrandMark";
 import { ArtifactCard } from "./ArtifactCard";
-import { ExternalLink } from "./ExternalLink";
 import { WebImageResults } from "./WebImageResults";
 import { liveSearchHistoryNotice } from "./chat-model";
 import type { Message } from "./chat-model";
-import { citationSources } from "./citations";
-import { formatClockTime, modelCapabilities, phaseMeta, sourceDomain, timeGreeting } from "./copy";
+import { citationSources, sourceSiteLabel } from "./citations";
+import { formatClockTime, modelCapabilities, phaseMeta, timeGreeting } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
 import { MessageImage } from "./ImagePreview";
 import type { ChatImage } from "./images";
 import { CopyButton } from "./CopyButton";
 import { MessageMarkdown } from "./MessageMarkdown";
+import type { ReplyDetails } from "./message-details";
+import { SourceMark } from "./SourceMark";
 import type { Playback } from "./use-voice";
 import { ActiveVoiceAction, ReplayVoice } from "./VoiceAudio";
 import type { VoiceReceipt } from "./voice-cache";
-import type { ReplyDetails } from "./message-details";
 
 export { BrandMark };
 
@@ -36,45 +36,6 @@ function GoogleSearchSuggestions({ html }: { html: string }) {
     referrerPolicy="no-referrer"
     srcDoc={`<!doctype html><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank">${html}`}
   />;
-}
-
-function Sources({ sources }: { sources: Citation[] }) {
-  const [expanded, setExpanded] = useState(sources.length <= 3);
-  const visible = expanded ? sources : sources.slice(0, 3);
-
-  return (
-    <section className="sources" aria-label="参考来源">
-      <div className="sources-head">
-        <span className="sources-title">
-          <Globe2 size={14} strokeWidth={2} aria-hidden="true" />
-          参考来源
-          <span className="sources-count">{sources.length}</span>
-        </span>
-        {sources.length > 3 && (
-          <button type="button" className="sources-toggle" onClick={() => setExpanded((value) => !value)}>
-            {expanded ? <>收起<ChevronUp size={14} /></> : <>展开全部<ChevronDown size={14} /></>}
-          </button>
-        )}
-      </div>
-      <ol>
-        {visible.map(({ url, title }, index) => {
-          const domain = sourceDomain(url);
-          return (
-            <li key={url}>
-              <ExternalLink href={url} title={title}>
-                <span className="source-number">{index + 1}</span>
-                <span className="source-meta">
-                  <span className="source-name">{title}</span>
-                  {domain && <span className="source-domain">{domain}</span>}
-                </span>
-                <ArrowUpRight size={15} strokeWidth={1.9} aria-hidden="true" />
-              </ExternalLink>
-            </li>
-          );
-        })}
-      </ol>
-    </section>
-  );
 }
 
 function PhasePill({ phase }: { phase: string }) {
@@ -156,15 +117,17 @@ function welcomeCards(model: Model | undefined, searchReady: boolean): PromptCar
   return cards;
 }
 
-const ReplyContent = memo(function ReplyContent({ reply, token }: { reply: Message; token: string | null }) {
+type OpenSources = (sources: Citation[]) => void;
+
+const ReplyContent = memo(function ReplyContent({ reply, token, openSources }: {
+  reply: Message; token: string | null; openSources: OpenSources;
+}) {
   const streaming = reply.status === "streaming";
-  const sources = !streaming && reply.citations ? citationSources(reply.citations) : [];
   return <>
-    {reply.text && <MessageMarkdown source={reply.text} streaming={streaming} citations={reply.citations} />}
+    {reply.text && <MessageMarkdown source={reply.text} streaming={streaming} citations={reply.citations} openSources={openSources} />}
     {!streaming && reply.webImages && <WebImageResults images={reply.webImages} />}
     {!streaming && reply.artifacts?.map(artifact => <ArtifactCard key={artifact.id} artifact={artifact} token={token} />)}
     {!streaming && reply.searchSuggestionsHtml && <GoogleSearchSuggestions html={reply.searchSuggestionsHtml} />}
-    {sources.length > 0 && <Sources sources={sources} />}
   </>;
 });
 
@@ -184,8 +147,30 @@ function MessageActionToggle({ question = false, selected, visible = false, time
   </button>;
 }
 
-function PreviousTurn({ turn, token, openImage, expanded }: {
+const ReplyInfoActions = memo(function ReplyInfoActions({ reply, openDetails, openSources }: {
+  reply: Message; openDetails(details: ReplyDetails): void; openSources: OpenSources;
+}) {
+  const { details, citations } = reply;
+  const sources = citationSources(citations ?? []);
+  const sites = [...new Set(sources.map(({ url }) => sourceSiteLabel(url)))].slice(0, 3);
+  return <>
+    {details && <button type="button" className="action-chip reply-more" aria-label="更多操作" title="消息详情"
+      aria-haspopup="dialog" onClick={() => openDetails(details)}>
+      <Ellipsis size={18} strokeWidth={1.9} aria-hidden="true" />
+    </button>}
+    {sources.length > 0 && <button type="button" className="action-chip reply-sources" aria-label={`查看全部来源（${sources.length}）`}
+      aria-haspopup="dialog" onClick={() => openSources(sources)}>
+      <span className="source-marks" aria-hidden="true">
+        {sites.map(site => <SourceMark key={site} className="source-mark" site={site} />)}
+      </span>
+      <span>来源</span>
+    </button>}
+  </>;
+});
+
+function PreviousTurn({ turn, token, openImage, openSources, openDetails, expanded }: {
   turn: NonNullable<Message["replacing"]>; token: string | null; expanded: boolean; openImage(image: ChatImage, generated?: boolean): void;
+  openSources: OpenSources; openDetails(details: ReplyDetails): void;
 }) {
   const { user, reply } = turn;
   const { image } = reply;
@@ -193,14 +178,15 @@ function PreviousTurn({ turn, token, openImage, expanded }: {
     <summary>查看原来的问答</summary>
     <p className="user-text">{user.text}</p>
     {image && <MessageImage image={image} generated open={() => openImage(image, true)} />}
-    <ReplyContent reply={reply} token={token} />
+    <ReplyContent reply={reply} token={token} openSources={openSources} />
+    <div className="message-actions"><ReplyInfoActions reply={reply} openDetails={openDetails} openSources={openSources} /></div>
   </details>;
 }
 
 export function ChatContent({
   messageTarget, selectedMessage, selectMessage,
   messages, conversationId, phase, busyId, ready, contextFull, model, imageReady, searchReady, playback, stopPlayback,
-  suggest, regenerate, editLastQuestion, stopReply, continueReply, openImage, openDetails, openModels, token, receipts, replay,
+  suggest, regenerate, editLastQuestion, stopReply, continueReply, openImage, openDetails, openSources, openModels, token, receipts, replay,
   canSynthesizeVoice, readVoice,
 }: {
   messages: Message[];
@@ -229,6 +215,7 @@ export function ChatContent({
   continueReply(): void;
   openImage(image: ChatImage, generated?: boolean): void;
   openDetails(details: ReplyDetails): void;
+  openSources: OpenSources;
   openModels(): void;
 }) {
   const element = useRef<HTMLElement>(null);
@@ -372,7 +359,6 @@ export function ChatContent({
                   : "回复未能完成";
               const { image } = message;
               const keptReply = message.status === "completed" && message.error;
-              const details = message.details;
               const showActions = last || selected;
               const canSelect = !streaming;
               const truncated = message.finishReason === "length" && message.status === "completed";
@@ -386,10 +372,11 @@ export function ChatContent({
               return (
                 <article className="reply" id={`message-${message.id}`} key={message.id} aria-label="KuroChat 回复">
                   <div className="reply-body" data-select-message={canSelect ? message.id : undefined}>
-                    {message.replacing && <PreviousTurn turn={message.replacing} token={token} openImage={openImage} expanded={!streaming} />}
+                    {message.replacing && <PreviousTurn turn={message.replacing} token={token} openImage={openImage} openSources={openSources}
+                      openDetails={openDetails} expanded={!streaming} />}
                     {showPhase && <div className="reply-status"><PhasePill phase={phase} /></div>}
                     {image && <MessageImage image={image} generated open={() => openImage(image, true)} />}
-                    <ReplyContent reply={message} token={token} />
+                    <ReplyContent reply={message} token={token} openSources={openSources} />
                     {(incomplete || keptReply || message.cancelRequested) && (
                       <div className={`message-notice notice-${keptReply || message.cancelRequested ? "interrupted" : message.status}`} role="status">
                         <AlertCircle size={16} strokeWidth={2} aria-hidden="true" />
@@ -409,7 +396,7 @@ export function ChatContent({
                       <div className="message-actions" hidden={!showActions}>
                         {last && message.resumeRequestId && !message.cancelRequested && !busyId &&
                           <button className="action-chip" type="button" onClick={stopReply}>取消原请求</button>}
-                        {showActions && message.text && <CopyButton variant="reply" text={message.text} />}
+                        {showActions && message.text && <CopyButton variant="reply" text={message.text} citations={message.citations} />}
                         {readable && message.voiceReply && (canSynthesizeVoice || receipt) && (
                           <button className="action-chip" type="button" onClick={() => readVoice(message)}>
                             <Volume2 size={15} strokeWidth={1.9} aria-hidden="true" /><span>朗读</span>
@@ -443,10 +430,7 @@ export function ChatContent({
                             <span>接着写</span>
                           </button>
                         )}
-                        {showActions && details && <button type="button" className="action-chip reply-more" aria-label="更多操作"
-                          title="消息详情" aria-haspopup="dialog" onClick={() => openDetails(details)}>
-                          <Ellipsis size={18} strokeWidth={1.9} aria-hidden="true" />
-                        </button>}
+                        {showActions && <ReplyInfoActions reply={message} openDetails={openDetails} openSources={openSources} />}
                         {selected && <MessageTime createdAt={message.createdAt} />}
                       </div>
                     )}

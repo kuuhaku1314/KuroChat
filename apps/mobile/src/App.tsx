@@ -7,6 +7,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ClipboardEvent, DragEvent, FormEvent, ReactNode } from "react";
 import type { DeviceUsage } from "@kuroneko/protocol";
+import type { Citation } from "@kuroneko/protocol/citations";
 import { voiceMaxSeconds } from "@kuroneko/protocol/voice";
 import { fetchUsage } from "./api";
 import { BrandMark } from "./BrandMark";
@@ -15,7 +16,7 @@ import { composerCapacity, composerBudget, attachmentPrompt } from "./chat-model
 import { maxTextPartLength } from "@kuroneko/protocol/context-budget";
 import { draftKey, type Draft, type SubmittedDraft } from "./drafts";
 import { ChatContent } from "./ChatContent";
-import { ReplyDetailsPanel } from "./ReplyDetails";
+import { ReplyDetailsPanel, SourcesPanel } from "./ReplyDetails";
 import type { ReplyDetails } from "./message-details";
 import { effortMeta, formatDuration } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
@@ -50,6 +51,7 @@ type Overlay =
   | "disconnect"
   | "update"
   | "reply-details"
+  | "reply-sources"
   | "image";
 
 
@@ -183,6 +185,15 @@ export default function App() {
   selectionRef.current = selectedMessage;
   useEffect(() => { setSelectedMessage(null); }, [chat.activeId]);
   const [replyDetails, setReplyDetails] = useState<ReplyDetails | null>(null);
+  const [replySources, setReplySources] = useState<Citation[] | null>(null);
+  const openSources = useCallback((sources: Citation[]) => {
+    setReplySources(sources);
+    setOverlay("reply-sources");
+  }, [setOverlay]);
+  const openDetails = useCallback((details: ReplyDetails) => {
+    setReplyDetails(details);
+    setOverlay("reply-details");
+  }, [setOverlay]);
   const slotKey = draftKey(chat.activeId);
   const draftSlot = useSyncExternalStore(drafts.subscribe, () => drafts.get(slotKey));
   useEffect(() => { if (chat.ready) void drafts.load(slotKey); }, [slotKey, chat.ready]);
@@ -607,7 +618,8 @@ export default function App() {
         stopPlayback={voice.stopSpeech}
         suggest={suggest}
         openImage={(image, generated) => { setViewImage({ image, generated }); setOverlay("image"); }}
-        openDetails={details => { setReplyDetails(details); setOverlay("reply-details"); }}
+        openDetails={openDetails}
+        openSources={openSources}
         openModels={() => { if (chat.config && !chat.busyId) setOverlay("models"); }}
         regenerate={(prompt) => void sendMessage(prompt, true)}
         stopReply={chat.stop}
@@ -972,6 +984,7 @@ export default function App() {
         />,
       )}
       {replyDetails && renderPanel("reply-details", <ReplyDetailsPanel details={replyDetails} close={close} />)}
+      {replySources && renderPanel("reply-sources", <SourcesPanel sources={replySources} close={close} />)}
       {viewImage && renderPanel("image",
         <ImageLightbox {...viewImage} close={close}
           ask={chat.model?.vision && canSend && !viewImage.jpeg

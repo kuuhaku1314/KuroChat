@@ -25,6 +25,7 @@ const jsxHook = registerHooks({
 });
 const { WebImageResults, WebImageCard } = await import("../apps/mobile/src/WebImageResults.tsx");
 const { ChatContent } = await import("../apps/mobile/src/ChatContent.tsx");
+const { SourcesPanel } = await import("../apps/mobile/src/ReplyDetails.tsx");
 jsxHook.deregister();
 
 const result = {
@@ -72,24 +73,76 @@ test("only the latest reply and the selected message show contextual actions, in
   assert.deepEqual(actions("3"), [0, 0, 1, 1, 1]);
 });
 
-test("completed and retained replies number their deduplicated citations only in the sources list", () => {
+test("source-only replies offer the complete source list with other message actions, including retained replies", () => {
   const user = { id: "q", role: "user", status: "completed", text: "Find sources", createdAt: 1 };
   const reply = {
-    id: "a", role: "assistant", status: "completed", text: "Cat Moon Cat", createdAt: 2,
+    id: "a", role: "assistant", status: "completed", text: "Cat and Moon", createdAt: 2,
     citations: [
-      { title: "Cat", url: "https://example.com/cat", range: { start: 0, end: 3 } },
-      { title: "Moon", url: "https://example.com/moon", range: { start: 4, end: 8 } },
-      { title: "Cat", url: "https://example.com/cat", range: { start: 9, end: 12 } },
+      { title: "Cat", url: "https://example.com/cat" },
+      { title: "Moon", url: "https://example.com/moon" },
+      { title: "Cat again", url: "https://example.com/cat" },
+      { title: "Sky", url: "https://sky.test/sky" },
+      { title: "Sun", url: "https://sun.test/sun" },
+      { title: "Earth", url: "https://earth.test/earth" },
     ],
   };
   const stream = { ...reply, id: "stream", status: "streaming", text: "**partial**", citations: [] };
-  for (const messages of [[user, reply, { ...user, id: "q2" }, stream], [user, { ...stream, replacing: { user, reply } }]]) {
-    const html = render(ChatContent, { messages, conversationId: "thread", ready: true, receipts: new Map() });
-    assert.match(html, /<p><a [^>]*>Cat<\/a> <a [^>]*>Moon<\/a> <a [^>]*>Cat<\/a><\/p>/);
-    assert.doesNotMatch(html, /class="citation-link"/);
-    const sources = html.split('aria-label="参考来源"')[1].split("</section>")[0];
-    assert.deepEqual([...sources.matchAll(/href="([^"]+)"/g)].map(m => m[1]), ["https://example.com/cat", "https://example.com/moon"]);
-    assert.deepEqual([...sources.matchAll(/class="source-number">(\d+)<\/span>/g)].map(m => m[1]), ["1", "2"]);
+  const later = [user, reply, { ...user, id: "q2" }, stream];
+  const chat = (messages, selectedMessage = null) => render(ChatContent, {
+    messages, selectedMessage, conversationId: "thread", ready: true, receipts: new Map(),
+  });
+  assert.doesNotMatch(chat(later), /查看全部来源/);
+  for (const html of [chat([user, reply]), chat(later, "a"), chat([user, { ...stream, replacing: { user, reply } }])]) {
+    assert.match(html, /<p>Cat and Moon<\/p>/);
+    assert.match(html, /aria-label="查看全部来源（5）"/);
+    assert.equal((html.match(/class="source-mark"/g) ?? []).length, 3);
+    assert.doesNotMatch(html, /aria-label="来源列表"|<img /);
+  }
+});
+
+test("the sources sheet lists every page in order, including different pages from the same site", () => {
+  const sources = [
+    { title: "Cat", url: "https://example.com/cat" },
+    { title: "Moon", url: "https://example.com/moon" },
+    { title: "Sky", url: "https://sky.test/sky" },
+    { title: "Sun", url: "https://sun.test/sun" },
+    { title: "Earth", url: "https://earth.test/earth" },
+  ];
+  const html = render(SourcesPanel, { sources, close() {} });
+  assert.match(html, /<dialog[^>]+class="dialog sheet handle-only"[^>]+aria-label="参考来源"/);
+  assert.match(html, /class="sheet-handle-button" aria-label="关闭"/);
+  assert.match(html, /<ol[^>]+aria-label="来源列表">/);
+  assert.deepEqual([...html.matchAll(/href="([^"]+)"/g)].map(m => m[1]), sources.map(s => s.url));
+  assert.deepEqual([...html.matchAll(/class="source-sheet-title">([^<]+)</g)].map(m => m[1]), sources.map(s => s.title));
+  assert.deepEqual([...html.matchAll(/class="source-sheet-domain">([^<]+)</g)].map(m => m[1]), sources.map(s => new URL(s.url).hostname));
+  assert.doesNotMatch(html, /<img /);
+});
+
+test("sources without a page title show the full URL so pages from one site remain distinguishable", () => {
+  const sources = [
+    { title: " www.GitHub.com ", url: "https://www.github.com/example/first?tab=code#usage" },
+    { title: "GitHub", url: "https://github.com/example/second?tab=issues#item" },
+    { title: "", url: "https://github.com/example/third#readme" },
+    { title: "GitHub Releases", url: "https://github.com/example/releases" },
+  ];
+  const html = render(SourcesPanel, { sources, close() {} });
+  assert.deepEqual([...html.matchAll(/class="source-sheet-title">([^<]+)</g)].map(m => m[1]),
+    [sources[0].url, sources[1].url, sources[2].url, "GitHub Releases"]);
+});
+
+test("a paragraph opens the sources sheet for both a single citation and a same-site group", () => {
+  const source = "See Github.";
+  const first = { title: "One", url: "https://github.com/example/one", range: { start: 4, end: 10 } };
+  const second = { ...first, title: "Two", url: "https://github.com/example/two" };
+  for (const citations of [[first], [first, second]]) {
+    const html = render(ChatContent, {
+      messages: [{ id: "a", role: "assistant", status: "completed", text: source, createdAt: 1, citations }],
+      conversationId: "thread", ready: true, receipts: new Map(), openSources() {},
+    });
+    assert.match(html, /<button[^>]+class="source-chip"[^>]+aria-haspopup="dialog"/);
+    assert.ok(html.includes(`aria-label="查看全部来源（${citations.length}）"`));
+    assert.equal(html.includes("+1"), citations.length === 2);
+    assert.doesNotMatch(html, /<a [^>]*href="https:\/\/github\.com/);
   }
 });
 

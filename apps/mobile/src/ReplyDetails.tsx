@@ -1,6 +1,11 @@
 import { App } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
+import type { Citation } from "@kuroneko/protocol/citations";
 import { useState } from "react";
+import { sourceSiteLabel } from "./citations";
+import { sourceDomain } from "./copy";
+import { ExternalLink } from "./ExternalLink";
+import { SourceMark } from "./SourceMark";
 import { diagnosticText, type ReplyDetails as Details } from "./message-details";
 import { storage } from "./storage";
 import { Panel } from "./Panels";
@@ -20,6 +25,27 @@ function Diagnostics({ details }: { details: Details }) {
     <button type="button" className="action-chip" onClick={() => void copy()}>复制诊断信息</button>
     <span role="status">{copyStatus}</span>
   </>;
+}
+
+export function SourcesPanel({ sources, close }: { sources: Citation[]; close(): void }) {
+  return <Panel title="参考来源" handleOnly close={close}>
+    <ol className="source-sheet-list" aria-label="来源列表">{sources.map(({ url, title }) => {
+      const site = sourceSiteLabel(url);
+      const domain = sourceDomain(url);
+      const label = title.trim().toLowerCase().replace(/^www\./, "");
+      const pageTitle = label && label !== domain && label !== site.toLowerCase() ? title : url;
+      return <li key={url}>
+        <ExternalLink href={url}>
+          <span className="source-sheet-site">
+            <SourceMark className="source-sheet-mark" site={site} />
+            {site}
+          </span>
+          <span className="source-sheet-title">{pageTitle}</span>
+          <span className="source-sheet-domain">{domain}</span>
+        </ExternalLink>
+      </li>;
+    })}</ol>
+  </Panel>;
 }
 
 export function ReplyDetailsPanel({ details, close }: { details: Details; close(): void }) {

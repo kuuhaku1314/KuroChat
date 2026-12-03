@@ -1,4 +1,5 @@
-import type { Citation } from "@kuroneko/protocol/citations";
+import { readCitations, type Citation } from "@kuroneko/protocol/citations";
+import { parseMarkdown } from "./streaming-markdown.ts";
 
 export function citationSources(citations: Citation[]): Citation[] {
   const byUrl = new Map<string, Citation>();
@@ -6,130 +7,190 @@ export function citationSources(citations: Citation[]): Citation[] {
   return [...byUrl.values()];
 }
 
-type MarkdownNode = {
+type Node = {
   type: string;
-  children?: MarkdownNode[];
+  children?: Node[];
   position?: { start: { offset?: number }; end: { offset?: number } };
-  url?: string;
-  title?: string;
   value?: string;
-  data?: { hProperties: { className: string[] } };
+  url?: string;
+  data?: object;
 };
-type SourceRange = { start: number; end: number; citation: Citation };
-const textNode = (value: string): MarkdownNode => ({ type: "text", value });
-const sourceLink = (value: string, citation: Citation): MarkdownNode => ({
-  type: "link", url: citation.url, title: citation.title, children: [textNode(value)],
-});
-const sourcePointer = (citation: Citation): MarkdownNode => ({
-  ...sourceLink("↗", citation), title: `查看来源：${citation.title}`,
-  data: { hProperties: { className: ["source-pointer"] } },
-});
+type Span = { start: number; end: number };
+type Hit = { at: number; citation: Citation };
+const blockTypes = new Set(["paragraph", "heading", "tableCell"]);
+const marker = /\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201|\uE200(?:c(?:i(?:t(?:e(?:\uE202[^\uE201\s]*)?)?)?)?)?$/gu;
+const shortHost = (hostname: string) => hostname.toLowerCase().replace(/^www\./, "");
 
-// A split provider marker can reach a preview before its URL annotation.
-// Only hide the provider's private-use syntax in prose; code remains literal.
-export function remarkHidePendingCitations() {
-  return (tree: MarkdownNode, file: { value: unknown }) => {
-    if (typeof file.value !== "string" || !file.value.includes("\uE200")) return;
-    function visit(node: MarkdownNode) {
-      if (node.type === "text" && node.value?.includes("\uE200")) {
-        node.value = node.value.replace(/\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201/g, "")
-          .replace(/\uE200(?:c(?:i(?:t(?:e(?:\uE202[^\uE201\s]*)?)?)?)?)?$/u, "");
-      }
-      node.children?.forEach(visit);
-    }
-    visit(tree);
+export function sourceSiteLabel(url: string) {
+  const host = shortHost(new URL(url).hostname);
+  if (host === "github.com") return "GitHub";
+  if (host === "v2ex.com") return "V2EX";
+  return host;
+}
+
+function sourceChip(sources: Citation[]): Node {
+  const { url } = sources[0];
+  const count = sources.length > 1 ? " +" + (sources.length - 1) : "";
+  return {
+    type: "link", url, children: [{ type: "text", value: sourceSiteLabel(url) + count }],
+    data: { hProperties: { className: ["source-chip"], dataSourceGroup: JSON.stringify(sources.map(({ url, title }) => ({ url, title }))) } },
   };
 }
 
-// Keep citation numbers in the source list. An annotated phrase can carry its
-// source link directly, so adding a citation does not add words to the answer.
-export function remarkSourceLinks(source: string, citations: Citation[]) {
-  return () => (tree: MarkdownNode) => {
-    const ranges: SourceRange[] = [];
-    const atBoundary = (index: number) => !(index > 0 && index < source.length &&
-      /[\uD800-\uDBFF]/.test(source[index - 1]) && /[\uDC00-\uDFFF]/.test(source[index]));
-    for (const citation of citations) {
-      const range = citation.range;
-      if (range && Number.isSafeInteger(range.start) && Number.isSafeInteger(range.end) &&
-          range.start >= 0 && range.end > range.start && range.end <= source.length &&
-          atBoundary(range.start) && atBoundary(range.end)) ranges.push({ ...range, citation });
-    }
-    if (!ranges.length) return;
-
-    function visit(parent: MarkdownNode) {
-      const children = parent.children;
-      if (!children) return;
-      // Unwrap only URL- and position-verified provider placeholders. Markdown
-      // links with descriptive labels and code examples retain their original text.
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child.type !== "link") continue;
-        const start = child.position?.start.offset, end = child.position?.end.offset;
-        const label = child.children?.length === 1 && child.children[0].type === "text" ? child.children[0].value : undefined;
-        if (start == null || end == null || !label || !child.url || !/^https?:\/\//i.test(child.url)) continue;
-        const left = children[i - 1], right = children[i + 1];
-        const open = source[start - 1], close = source[end];
-        const wrapped = ((open === "(" && close === ")") || (open === "（" && close === "）")) &&
-          left?.type === "text" && left.value?.endsWith(open) && right?.type === "text" && right.value?.startsWith(close);
-        let url: URL;
-        try { url = new URL(child.url); } catch { continue; }
-        const numeric = /^\d+$/.test(label);
-        if (!numeric && !(wrapped && label.toLowerCase() === url.hostname)) continue;
-        const match = ranges.find(range => range.citation.url === url.href && (
-          (range.start === start && range.end === end) || (wrapped && range.start === start - 1 && range.end === end + 1)
-        ));
-        if (!match) continue;
-        if (wrapped) {
-          left.value = left.value!.slice(0, -1);
-          right.value = right.value!.slice(1);
-          if (left.position) left.position.end = { ...left.position.end, offset: start - 1 };
-          if (right.position) right.position.start = { ...right.position.start, offset: end + 1 };
+// Attach each group after the sentence it supports. The insertion points are
+// in text nodes so emphasis, author links, code and table cells stay intact.
+function insertChips(block: Node, source: string, hits: Hit[], removed: Span[]) {
+  type Stop = { at: number; cut: number; text: Node; parent: Node };
+  const stops: Stop[] = [];
+  function collect(parent: Node) {
+    for (const text of parent.children ?? []) {
+      if (text.type === "link" || text.type === "linkReference") continue;
+      if (text.type !== "text") { collect(text); continue; }
+      const start = text.position?.start.offset, end = text.position?.end.offset;
+      if (start == null || end == null || !text.value) continue;
+      const raw = source.slice(start, end);
+      for (const match of raw.matchAll(/(?:[。！？!?]+|\.(?![\w.]))[”’」』"']*/gu)) {
+        const offset = match.index + match[0].length;
+        if (raw === text.value) {
+          stops.push({ at: start + offset, cut: offset, text, parent });
+          continue;
         }
-        if (numeric) {
-          // A numbered Markdown link following a claim can use the preceding
-          // word as its label. A standalone marker still offers a source link.
-          const nearby = left?.type === "text" && left.value?.match(/([\p{L}\p{N}\p{M}]+)[\s.,;:!?。，；：！？]*$/u);
-          const offset = left?.position?.start.offset;
-          if (nearby && Array.from(nearby[1]).length > 1 && nearby.index !== undefined && offset !== undefined &&
-              left.value === source.slice(offset, left.position?.end.offset)) {
-            const wordStart = offset + nearby.index;
-            ranges.push({ start: wordStart, end: wordStart + nearby[1].length, citation: match.citation });
-            children.splice(i, 1);
-          } else {
-            children[i] = sourcePointer(match.citation);
-          }
-        }
+        const tail = raw.slice(offset).replace(marker, "");
+        if (text.value.endsWith(tail)) stops.push({ at: start + offset, cut: text.value.length - tail.length, text, parent });
       }
-
-      parent.children = children.flatMap(child => {
-        if (child.type === "link" || child.type === "linkReference") return [child];
-        if (child.type !== "text") { visit(child); return [child]; }
-        const start = child.position?.start.offset, end = child.position?.end.offset;
-        if (start == null || end == null || child.value !== source.slice(start, end)) return [child];
-        const hits = ranges.filter(range => range.start < end && range.end > start).sort((a, b) => a.start - b.start);
-        if (!hits.length) return [child];
-        const parts: MarkdownNode[] = [];
-        let offset = start;
-        for (const { start: from, end: to, citation } of hits) {
-          const first = Math.max(offset, from), last = Math.min(end, to);
-          if (last <= first) continue;
-          const value = source.slice(first, last);
-          if (!/[\p{L}\p{N}\p{S}]/u.test(value)) continue;
-          if (offset < first) parts.push(textNode(source.slice(offset, first)));
-          const previous = parts.at(-1);
-          if (first === from && last === to && /^\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201$/.test(value)) {
-            parts.push(sourcePointer(citation));
-          } else if (previous?.type === "link" && previous.url === citation.url && !previous.data && previous.children) {
-            previous.children.push(textNode(value));
-          } else {
-            parts.push(sourceLink(value, citation));
-          }
-          offset = last;
-        }
-        if (offset < end) parts.push(textNode(source.slice(offset, end)));
-        return parts;
-      });
     }
-    visit(tree);
+  }
+  collect(block);
+  const groups = new Map<Stop | undefined, Citation[]>();
+  const hidden = removed.sort((a, b) => a.start - b.start);
+  function onlyCitationSyntax(start: number, end: number) {
+    let cursor = start;
+    for (const span of hidden) {
+      if (span.end <= cursor) continue;
+      if (span.start >= end) break;
+      if (/[^\s*_~]/u.test(source.slice(cursor, span.start))) return false;
+      cursor = Math.max(cursor, span.end);
+    }
+    return !/[^\s*_~]/u.test(source.slice(cursor, end));
+  }
+  for (const { at, citation } of hits) {
+    const next = stops.findIndex(stop => stop.at >= at);
+    const previous = stops[next < 0 ? stops.length - 1 : next - 1];
+    const stop = previous && onlyCitationSyntax(previous.at, at) ? previous : stops[next];
+    const group = groups.get(stop);
+    if (group) group.push(citation);
+    else groups.set(stop, [citation]);
+  }
+  const tail = groups.get(undefined);
+  if (tail) block.children!.push(sourceChip(citationSources(tail)));
+  for (const stop of stops.reverse()) {
+    const group = groups.get(stop);
+    if (!group) continue;
+    const { text, parent, cut } = stop;
+    const rest = text.value!.slice(cut);
+    text.value = text.value!.slice(0, cut);
+    const after = parent.children!.indexOf(text) + 1;
+    parent.children!.splice(after, 0, sourceChip(citationSources(group)), ...(rest ? [{ type: "text", value: rest }] : []));
+  }
+}
+
+function normalizeCitations(tree: Node, source: string, citations: Citation[], preview: boolean, omitted?: Span[]) {
+  const sources = readCitations(citations);
+  const byUrl = new Map(citationSources(sources).map(citation => [citation.url, citation]));
+  const boundary = (offset: number) => !(/[\uD800-\uDBFF]/.test(source.charAt(offset - 1)) && /[\uDC00-\uDFFF]/.test(source.charAt(offset)));
+  const located = sources.flatMap(citation => {
+    const r = citation.range;
+    return r && r.end <= source.length && boundary(r.start) && boundary(r.end) ? [{ ...r, citation }] : [];
+  }).sort((a, b) => a.start - b.start);
+
+  function block(parent: Node, hits: Hit[], removed: Span[]) {
+    const children = parent.children;
+    if (!children) return;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const n = children[i];
+      const start = n.position?.start.offset, end = n.position?.end.offset;
+      if (start == null || end == null) continue;
+      if (n.type === "text" && n.value !== undefined) {
+        const matches = located.filter(r => r.end > start && r.end <= end &&
+          /[\p{L}\p{N}\p{S}]/u.test(source.slice(Math.max(r.start, start), r.end)));
+        hits.unshift(...matches.map(r => ({ at: r.end, citation: r.citation })));
+        if (n.value.includes("\uE200")) {
+          for (const m of source.slice(start, end).matchAll(marker)) {
+            removed.push({ start: start + m.index, end: start + m.index + m[0].length });
+          }
+          n.value = n.value.replace(marker, "");
+        }
+        continue;
+      }
+      if (n.type !== "link") {
+        if (n.type !== "linkReference") block(n, hits, removed);
+        continue;
+      }
+      const label = n.children?.length === 1 && n.children[0].type === "text" ? n.children[0].value : undefined;
+      if (!label || !n.url || !/^https?:\/\//i.test(n.url)) continue;
+      let url: URL;
+      try { url = new URL(n.url); } catch { continue; }
+      const left = children[i - 1], right = children[i + 1];
+      const open = left?.type === "text" && left.value?.match(/[ \t]*([（(])[ \t]*$/u);
+      const close = right?.type === "text" && right.value?.match(/^[ \t]*([）)])/u);
+      const wrapped = open && close && (open[1] === "(" ? close[1] === ")" : close[1] === "）") &&
+        source.slice(start - open[0].length, start) === open[0] && source.slice(end, end + close[0].length) === close[0];
+      const domainLabel = shortHost(label) === shortHost(url.hostname);
+      const known = byUrl.get(url.href);
+      const numeric = /^\d+$/.test(label) && located.some(r => r.citation.url === url.href && r.start <= start && r.end >= end);
+      if (!(wrapped && domainLabel) && !numeric) continue;
+      // Before the annotations arrive, only infer a source from an explicit
+      // parenthesized domain link after sentence punctuation or another source.
+      const previewSource = preview && wrapped && /[。！？.!?）)]$/u.test(left.value!.slice(0, -open[0].length));
+      const citation = known ?? (previewSource ? readCitations([{ url: url.href, title: label }])[0] : undefined);
+      if (!citation) continue;
+      let from = start, to = end;
+      if (wrapped) {
+        left.value = left.value!.slice(0, -open[0].length);
+        right.value = right.value!.slice(close[0].length);
+        from -= open[0].length;
+        to += close[0].length;
+        if (left.position) left.position.end.offset = from;
+        if (right.position) right.position.start.offset = to;
+      }
+      hits.unshift({ at: from, citation });
+      removed.push({ start: from, end: to });
+      children.splice(i, 1);
+    }
+  }
+  function visit(node: Node) {
+    if (blockTypes.has(node.type)) {
+      const hits: Hit[] = [], removed: Span[] = [];
+      block(node, hits, removed);
+      if (omitted) omitted.push(...removed);
+      else if (hits.length) insertChips(node, source, hits, removed);
+    } else {
+      node.children?.forEach(visit);
+    }
+  }
+  visit(tree);
+}
+
+export function remarkSourceLinks(source: string, citations: Citation[]) {
+  return () => (tree: Node) => normalizeCitations(tree, source, citations, false);
+}
+
+export function remarkHidePendingCitations() {
+  return (tree: Node, file: { value: unknown }) => {
+    if (typeof file.value === "string" && (file.value.includes("\uE200") || file.value.includes("]("))) {
+      normalizeCitations(tree, file.value, [], true);
+    }
   };
+}
+
+export function copyReplyMarkdown(source: string, citations: Citation[] = []) {
+  if (!citations.length && !source.includes("\uE200")) return source;
+  const omitted: Span[] = [];
+  normalizeCitations(parseMarkdown(source), source, citations, false, omitted);
+  let result = "", cursor = 0;
+  for (const { start, end } of omitted.sort((a, b) => a.start - b.start)) {
+    if (start > cursor) result += source.slice(cursor, start);
+    cursor = Math.max(cursor, end);
+  }
+  return result + source.slice(cursor);
 }
