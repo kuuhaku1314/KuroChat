@@ -1,0 +1,120 @@
+import type { Citation } from "@kuroneko/protocol/citations";
+import { Children, PureComponent, createRef, isValidElement, memo, useDeferredValue, useState } from "react";
+import type { ReactNode } from "react";
+import Markdown, { type Components, type Options as MarkdownOptions } from "react-markdown";
+import rehypeKatex from "rehype-katex";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import { remarkHidePendingCitations, remarkSourceLinks } from "./citations";
+import { CopyButton } from "./CopyButton";
+import { ExternalLink } from "./ExternalLink";
+import { StreamingTable } from "./StreamingTable";
+import { remarkPendingMath, StreamingMarkdownBlocks } from "./streaming-markdown";
+
+function plainText(value: ReactNode): string {
+  return Children.toArray(value).map((child) => {
+    if (typeof child === "string" || typeof child === "number") return String(child);
+    if (isValidElement<{ children?: ReactNode }>(child)) return plainText(child.props.children);
+    return "";
+  }).join("");
+}
+
+const markdownComponents: Components = {
+  a({ href, children, className, title }) {
+    return <ExternalLink href={href} className={className} title={title}>{children}</ExternalLink>;
+  },
+  img() { return null; },
+  pre({ children }) {
+    const child = Children.toArray(children)[0];
+    const language = isValidElement<{ className?: string }>(child)
+      ? child.props.className?.match(/\blanguage-([\w-]+)/)?.[1] : undefined;
+    return <div className="code-block">
+      <div className="code-header">
+        <span className="code-lang">{language ?? "代码"}</span>
+        <CopyButton variant="code" text={plainText(children)} />
+      </div>
+      <pre>{children}</pre>
+    </div>;
+  },
+  table({ children }) { return <div className="table-scroll"><table>{children}</table></div>; },
+};
+const markdownPlugins = [remarkGfm, remarkMath];
+const livePlugins = [...markdownPlugins, remarkPendingMath, remarkHidePendingCitations];
+const mathPlugins: MarkdownOptions["rehypePlugins"] = [[rehypeKatex, { trust: false, maxExpand: 200, maxSize: 12 }]];
+
+function renderedMarkdown(source: string, citations?: Citation[], live = false) {
+  const base = live ? livePlugins : markdownPlugins;
+  const plugins = citations?.length ? [...base, remarkSourceLinks(source, citations)] : base;
+  return <Markdown skipHtml remarkPlugins={plugins} rehypePlugins={mathPlugins} components={markdownComponents}>{source}</Markdown>;
+}
+
+function renderLiveMarkdown(source: string) {
+  return renderedMarkdown(source, undefined, true);
+}
+
+class MarkdownReply extends PureComponent<{ source: string; citations?: Citation[]; live?: boolean }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    const { source, citations, live } = this.props;
+    if (this.state.failed) return <div className="live-text">{source}</div>;
+    if (live) return <StreamingTable source={source} components={markdownComponents}
+      remarkPlugins={livePlugins} rehypePlugins={mathPlugins} renderMarkdown={renderLiveMarkdown} />;
+    return renderedMarkdown(source, citations);
+  }
+}
+
+const StreamingBlock = memo(function StreamingBlock({ source, active }: { source: string; active: boolean }) {
+  // A long table or list may stay open for many frames. Let React skip obsolete
+  // previews when the device is busy, while sealing a block always uses its latest text.
+  const deferred = useDeferredValue(active && source.length >= 1_024 ? source : null);
+  const visible = active && deferred && source.startsWith(deferred) ? deferred : source;
+  return <MarkdownReply source={visible} live />;
+});
+
+function StreamingReplyMarkdown({ source }: { source: string }) {
+  const [blocks] = useState(() => new StreamingMarkdownBlocks());
+  const { stable, active } = blocks.update(source);
+  const children = stable.map(block => <StreamingBlock key={block.start} source={block.source} active={false} />);
+  if (active.source) children.push(<StreamingBlock key={active.start} source={active.source} active />);
+  return <>{children}</>;
+}
+
+type BodyProps = { source: string; streaming: boolean; citations?: Citation[] };
+const scrollableBlocks = [".table-scroll", ".code-block pre", ".katex-display"];
+type ScrollPosition = { selector: string; index: number; left: number };
+
+export class MessageMarkdown extends PureComponent<BodyProps> {
+  private body = createRef<HTMLDivElement>();
+
+  getSnapshotBeforeUpdate(previous: BodyProps): ScrollPosition[] | null {
+    if (!previous.streaming || this.props.streaming || !this.body.current) return null;
+    // Keep the reader's horizontal position when switching to the canonical full document.
+    const positions: ScrollPosition[] = [];
+    for (const selector of scrollableBlocks) {
+      this.body.current.querySelectorAll<HTMLElement>(selector).forEach((node, index) => {
+        if (node.scrollLeft) positions.push({ selector, index, left: node.scrollLeft });
+      });
+    }
+    return positions;
+  }
+
+  componentDidUpdate(_previous: BodyProps, _state: unknown, positions: ScrollPosition[] | null) {
+    if (!positions) return;
+    for (const { selector, index, left } of positions) {
+      const node = this.body.current?.querySelectorAll<HTMLElement>(selector)[index];
+      if (node) node.scrollLeft = left;
+    }
+  }
+
+  render() {
+    const { source, streaming, citations } = this.props;
+    return <div className={streaming ? "markdown markdown-stream" : "markdown"} ref={this.body}>
+      {streaming ? <StreamingReplyMarkdown source={source} /> : <MarkdownReply source={source} citations={citations} />}
+    </div>;
+  }
+}

@@ -35,6 +35,23 @@ const result = {
 };
 const render = (Component, props) => renderToStaticMarkup(createElement(Component, props));
 
+test("the streaming reply renders Markdown as its syntax arrives", () => {
+  function preview(text) {
+    const message = { id: "a", role: "assistant", status: "streaming", text };
+    return render(ChatContent, { messages: [message], conversationId: "thread", receipts: new Map() });
+  }
+  const source = "## 步骤\n\n1. **准备**\n2. 倒水\n\n";
+  const code = preview(source + "```js\nconst n = 3;");
+  assert.match(code, /<h2>步骤<\/h2>/);
+  assert.match(code, /<ol>[\s\S]*<li><strong>准备<\/strong><\/li>/);
+  assert.match(code, /<pre><code class="language-js">const n = 3;/);
+  assert.doesNotMatch(preview("| 水 | 粉 |"), /<table>/);
+  assert.match(preview("| 水 | 粉 |\n| --- | --- |\n| 16 | 1 |"), /<table>[\s\S]*<td>16<\/td>/);
+  assert.doesNotMatch(preview("$$\n\\frac{1}"), /class="katex|katex-error/);
+  assert.match(preview("$$\n\\frac{1}{2}\n$$"), /class="katex"/);
+  assert.doesNotMatch(preview("<script>alert(1)</script>\n\n![remote](https://example.com/a.png)"), /<script>|<img /);
+});
+
 test("only the latest reply and the selected message show contextual actions, including past image search replies", () => {
   const messages = ["user", "assistant", "user", "assistant"].map((role, index) => ({
     id: String(index), role, status: "completed", text: "消息" + index, createdAt: new Date(2025, 2, 1, index, 5).getTime(),
@@ -55,7 +72,7 @@ test("only the latest reply and the selected message show contextual actions, in
   assert.deepEqual(actions("3"), [0, 0, 1, 1, 1]);
 });
 
-test("completed and retained replies use the same citation numbering alongside a plain-text stream", () => {
+test("completed and retained replies number their deduplicated citations only in the sources list", () => {
   const user = { id: "q", role: "user", status: "completed", text: "Find sources", createdAt: 1 };
   const reply = {
     id: "a", role: "assistant", status: "completed", text: "Cat Moon Cat", createdAt: 2,
@@ -68,10 +85,11 @@ test("completed and retained replies use the same citation numbering alongside a
   const stream = { ...reply, id: "stream", status: "streaming", text: "**partial**", citations: [] };
   for (const messages of [[user, reply, { ...user, id: "q2" }, stream], [user, { ...stream, replacing: { user, reply } }]]) {
     const html = render(ChatContent, { messages, conversationId: "thread", ready: true, receipts: new Map() });
-    assert.deepEqual([...html.matchAll(/class="citation-link"[^>]*>(\d+)<\/a>/g)].map(m => m[1]), ["1", "2", "1"]);
+    assert.match(html, /<p><a [^>]*>Cat<\/a> <a [^>]*>Moon<\/a> <a [^>]*>Cat<\/a><\/p>/);
+    assert.doesNotMatch(html, /class="citation-link"/);
     const sources = html.split('aria-label="参考来源"')[1].split("</section>")[0];
     assert.deepEqual([...sources.matchAll(/href="([^"]+)"/g)].map(m => m[1]), ["https://example.com/cat", "https://example.com/moon"]);
-    assert.match(html, /class="markdown live-text">\*\*partial\*\*/);
+    assert.deepEqual([...sources.matchAll(/class="source-number">(\d+)<\/span>/g)].map(m => m[1]), ["1", "2"]);
   }
 });
 

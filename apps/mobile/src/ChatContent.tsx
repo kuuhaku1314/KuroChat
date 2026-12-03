@@ -1,28 +1,25 @@
 import type { Model } from "@kuroneko/protocol";
 import type { Citation } from "@kuroneko/protocol/citations";
 import {
-  AlertCircle, ArrowDown, ArrowUpRight, Calculator, CalendarDays, Check, ChevronDown, ChevronUp,
-  Clock, Compass, Copy, CornerDownRight, Ellipsis, Globe2, Lightbulb, Palette, PenLine, RotateCcw,
+  AlertCircle, ArrowDown, ArrowUpRight, Calculator, CalendarDays, ChevronDown, ChevronUp,
+  Clock, Compass, CornerDownRight, Ellipsis, Globe2, Lightbulb, Palette, PenLine, RotateCcw,
   Sparkles, Volume2,
 } from "lucide-react";
-import { Children, Component, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { MouseEvent, ReactNode } from "react";
-import Markdown from "react-markdown";
-import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent } from "react";
 import { BrandMark } from "./BrandMark";
 import { ArtifactCard } from "./ArtifactCard";
 import { ExternalLink } from "./ExternalLink";
 import { WebImageResults } from "./WebImageResults";
 import { liveSearchHistoryNotice } from "./chat-model";
 import type { Message } from "./chat-model";
-import { citationSources, remarkCitations } from "./citations";
+import { citationSources } from "./citations";
 import { formatClockTime, modelCapabilities, phaseMeta, sourceDomain, timeGreeting } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
 import { MessageImage } from "./ImagePreview";
 import type { ChatImage } from "./images";
-import { storage } from "./storage";
+import { CopyButton } from "./CopyButton";
+import { MessageMarkdown } from "./MessageMarkdown";
 import type { Playback } from "./use-voice";
 import { ActiveVoiceAction, ReplayVoice } from "./VoiceAudio";
 import type { VoiceReceipt } from "./voice-cache";
@@ -39,108 +36,6 @@ function GoogleSearchSuggestions({ html }: { html: string }) {
     referrerPolicy="no-referrer"
     srcDoc={`<!doctype html><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank">${html}`}
   />;
-}
-
-function CopyButton({ text, variant = "reply" }: { text: string; variant?: "reply" | "code" | "user" }) {
-  const [state, setState] = useState<"idle" | "copied" | "error">("idle");
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(() => () => clearTimeout(timer.current), []);
-
-  async function copy() {
-    clearTimeout(timer.current);
-    try {
-      await storage.copy(text);
-      setState("copied");
-    } catch {
-      setState("error");
-    }
-    timer.current = setTimeout(() => setState("idle"), 2000);
-  }
-
-  const label = state === "copied"
-    ? "已复制"
-    : state === "error"
-      ? "复制失败"
-      : variant === "code"
-        ? "复制代码"
-        : "复制";
-
-  if (variant === "code") {
-    return (
-      <button className={state === "copied" ? "code-copy copied" : "code-copy"} type="button"
-        title={label} aria-label={label} onClick={() => void copy()}>
-        {state === "copied" ? <Check size={14} strokeWidth={2.2} /> : <Copy size={14} strokeWidth={1.9} />}
-        <span>{label}</span>
-      </button>
-    );
-  }
-
-  if (variant === "user") {
-    return (
-      <button className={state === "copied" ? "user-copy copied" : "user-copy"} type="button"
-        title={label} aria-label={state === "copied" ? "已复制消息" : "复制这条消息"} onClick={() => void copy()}>
-        {state === "copied" ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.9} />}
-        <span>{state === "copied" ? "已复制" : "复制"}</span>
-      </button>
-    );
-  }
-
-  return (
-    <button className={state === "copied" ? "action-chip copied" : "action-chip"} type="button"
-      title={label} aria-label={state === "copied" ? "已复制回复" : "复制回复"} onClick={() => void copy()}>
-      {state === "copied" ? <Check size={15} strokeWidth={2.2} /> : <Copy size={15} strokeWidth={1.9} />}
-      <span>{label}</span>
-    </button>
-  );
-}
-
-function plainText(value: ReactNode): string {
-  return Children.toArray(value).map((child) => {
-    if (typeof child === "string" || typeof child === "number") return String(child);
-    if (isValidElement<{ children?: ReactNode }>(child)) return plainText(child.props.children);
-    return "";
-  }).join("");
-}
-
-function renderedMarkdown(source: string, citations: Citation[], sources: Citation[]) {
-  return <Markdown skipHtml
-    remarkPlugins={[remarkGfm, remarkMath, ...(citations.length ? [remarkCitations(source, citations, sources)] : [])]}
-    rehypePlugins={[[rehypeKatex, { trust: false, maxExpand: 200, maxSize: 12 }]]}
-    components={{
-      a({ href, children, className, title }) {
-        return <ExternalLink href={href} className={className} title={title}>{children}</ExternalLink>;
-      },
-      img() { return null; },
-      pre({ children }) {
-        const child = Children.toArray(children)[0];
-        const language = isValidElement<{ className?: string }>(child)
-          ? child.props.className?.match(/\blanguage-([\w-]+)/)?.[1] : undefined;
-        return <div className="code-block">
-          <div className="code-header">
-            <span className="code-lang">{language ?? "代码"}</span>
-            <CopyButton variant="code" text={plainText(children)} />
-          </div>
-          <pre>{children}</pre>
-        </div>;
-      },
-      table({ children }) { return <div className="table-scroll"><table>{children}</table></div>; },
-    }}
-  >{source}</Markdown>;
-}
-
-class MarkdownReply extends Component<{ source: string; citations: Citation[]; sources: Citation[] }, { failed: boolean }> {
-  state = { failed: false };
-
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-
-  render() {
-    return this.state.failed
-      ? <div className="live-text">{this.props.source}</div>
-      : renderedMarkdown(this.props.source, this.props.citations, this.props.sources);
-  }
 }
 
 function Sources({ sources }: { sources: Citation[] }) {
@@ -262,13 +157,13 @@ function welcomeCards(model: Model | undefined, searchReady: boolean): PromptCar
 }
 
 const ReplyContent = memo(function ReplyContent({ reply, token }: { reply: Message; token: string | null }) {
-  const citations = reply.citations ?? [];
-  const sources = citationSources(citations);
+  const streaming = reply.status === "streaming";
+  const sources = !streaming && reply.citations ? citationSources(reply.citations) : [];
   return <>
-    {reply.text && <div className="markdown"><MarkdownReply source={reply.text} citations={citations} sources={sources} /></div>}
-    {reply.webImages && <WebImageResults images={reply.webImages} />}
-    {reply.artifacts?.map(artifact => <ArtifactCard key={artifact.id} artifact={artifact} token={token} />)}
-    {reply.searchSuggestionsHtml && <GoogleSearchSuggestions html={reply.searchSuggestionsHtml} />}
+    {reply.text && <MessageMarkdown source={reply.text} streaming={streaming} citations={reply.citations} />}
+    {!streaming && reply.webImages && <WebImageResults images={reply.webImages} />}
+    {!streaming && reply.artifacts?.map(artifact => <ArtifactCard key={artifact.id} artifact={artifact} token={token} />)}
+    {!streaming && reply.searchSuggestionsHtml && <GoogleSearchSuggestions html={reply.searchSuggestionsHtml} />}
     {sources.length > 0 && <Sources sources={sources} />}
   </>;
 });
@@ -494,9 +389,7 @@ export function ChatContent({
                     {message.replacing && <PreviousTurn turn={message.replacing} token={token} openImage={openImage} expanded={!streaming} />}
                     {showPhase && <div className="reply-status"><PhasePill phase={phase} /></div>}
                     {image && <MessageImage image={image} generated open={() => openImage(image, true)} />}
-                    {streaming ? message.text && (
-                      <div className="markdown live-text">{message.text}<span className="stream-caret" aria-hidden="true" /></div>
-                    ) : <ReplyContent reply={message} token={token} />}
+                    <ReplyContent reply={message} token={token} />
                     {(incomplete || keptReply || message.cancelRequested) && (
                       <div className={`message-notice notice-${keptReply || message.cancelRequested ? "interrupted" : message.status}`} role="status">
                         <AlertCircle size={16} strokeWidth={2} aria-hidden="true" />
