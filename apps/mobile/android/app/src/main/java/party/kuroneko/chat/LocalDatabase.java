@@ -10,7 +10,7 @@ final class LocalDatabase extends SQLiteOpenHelper {
     }
 
     LocalDatabase(Context context, String name) {
-        super(context, name, null, 10);
+        super(context, name, null, 12);
     }
 
     @Override
@@ -28,7 +28,10 @@ final class LocalDatabase extends SQLiteOpenHelper {
                 + "role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, "
                 + "status TEXT NOT NULL CHECK (status IN ('completed','streaming','interrupted','stopped','failed')), "
                 + "error TEXT, created_at INTEGER NOT NULL, image_json TEXT, citations_json TEXT, document_json TEXT, "
-                + "image_generation INTEGER NOT NULL DEFAULT 0, reasoning_effort TEXT, resume_request_id TEXT, artifacts_json TEXT)");
+                + "image_generation INTEGER NOT NULL DEFAULT 0, reasoning_effort TEXT, resume_request_id TEXT, artifacts_json TEXT, "
+                + "finish_reason TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0, details_json TEXT, "
+                + "voice_reply INTEGER NOT NULL DEFAULT 0)");
+        createAttempts(db);
         db.execSQL("CREATE INDEX message_thread ON messages (conversation_id, ordinal)");
         db.execSQL("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     }
@@ -44,5 +47,17 @@ final class LocalDatabase extends SQLiteOpenHelper {
         if (oldVersion < 8) db.execSQL("ALTER TABLE messages ADD COLUMN resume_request_id TEXT");
         if (oldVersion < 9) db.execSQL("ALTER TABLE conversations ADD COLUMN custom_instructions TEXT");
         if (oldVersion < 10) db.execSQL("ALTER TABLE messages ADD COLUMN artifacts_json TEXT");
+        if (oldVersion < 11) {
+            db.execSQL("ALTER TABLE messages ADD COLUMN finish_reason TEXT");
+            db.execSQL("ALTER TABLE messages ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("ALTER TABLE messages ADD COLUMN details_json TEXT");
+            createAttempts(db);
+        }
+        if (oldVersion < 12) db.execSQL("ALTER TABLE messages ADD COLUMN voice_reply INTEGER NOT NULL DEFAULT 0");
+    }
+
+    private void createAttempts(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE reply_attempts (reply_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, "
+                + "request_id TEXT, data TEXT NOT NULL)");
     }
 }

@@ -2,11 +2,11 @@ import type { Model } from "@kuroneko/protocol";
 import type { Citation } from "@kuroneko/protocol/citations";
 import {
   AlertCircle, ArrowDown, ArrowUpRight, Calculator, CalendarDays, Check, ChevronDown, ChevronUp,
-  Clock, Compass, Copy, CornerDownRight, Globe2, Lightbulb, Palette, PenLine, RotateCcw,
-  Sparkles, VolumeX,
+  Clock, Compass, Copy, CornerDownRight, Ellipsis, Globe2, Lightbulb, Palette, PenLine, RotateCcw,
+  Sparkles, Volume2,
 } from "lucide-react";
-import { Children, Component, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { Children, Component, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import Markdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
@@ -18,13 +18,15 @@ import { WebImageResults } from "./WebImageResults";
 import { liveSearchHistoryNotice } from "./chat-model";
 import type { Message } from "./chat-model";
 import { citationSources, remarkCitations } from "./citations";
-import { modelCapabilities, phaseMeta, sourceDomain, timeGreeting } from "./copy";
+import { formatClockTime, modelCapabilities, phaseMeta, sourceDomain, timeGreeting } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
 import { MessageImage } from "./ImagePreview";
 import type { ChatImage } from "./images";
 import { storage } from "./storage";
 import type { Playback } from "./use-voice";
-import { VoiceAudio } from "./VoiceAudio";
+import { ActiveVoiceAction, ReplayVoice } from "./VoiceAudio";
+import type { VoiceReceipt } from "./voice-cache";
+import type { ReplyDetails } from "./message-details";
 
 export { BrandMark };
 
@@ -259,12 +261,58 @@ function welcomeCards(model: Model | undefined, searchReady: boolean): PromptCar
   return cards;
 }
 
+const ReplyContent = memo(function ReplyContent({ reply, token }: { reply: Message; token: string | null }) {
+  const citations = reply.citations ?? [];
+  const sources = citationSources(citations);
+  return <>
+    {reply.text && <div className="markdown"><MarkdownReply source={reply.text} citations={citations} sources={sources} /></div>}
+    {reply.webImages && <WebImageResults images={reply.webImages} />}
+    {reply.artifacts?.map(artifact => <ArtifactCard key={artifact.id} artifact={artifact} token={token} />)}
+    {reply.searchSuggestionsHtml && <GoogleSearchSuggestions html={reply.searchSuggestionsHtml} />}
+    {sources.length > 0 && <Sources sources={sources} />}
+  </>;
+});
+
+function MessageTime({ createdAt }: { createdAt: number }) {
+  const label = formatClockTime(createdAt);
+  return label ? <time className="message-time" dateTime={new Date(createdAt).toISOString()}
+    aria-label={`消息时间 ${label}`}>{label}</time> : null;
+}
+
+function MessageActionToggle({ question = false, selected, visible = false, timeOnly = false, toggle }: {
+  question?: boolean; selected: boolean; visible?: boolean; timeOnly?: boolean; toggle(): void;
+}) {
+  const label = `${selected ? "收起" : "显示"}${question ? "提问" : "回复"}${timeOnly ? "时间" : "操作"}`;
+  return <button type="button" className={visible ? "action-chip reply-more" : "message-action-toggle"}
+    aria-label={label} aria-expanded={selected} onClick={toggle}>
+    <Ellipsis size={16} aria-hidden="true" />{!visible && label}
+  </button>;
+}
+
+function PreviousTurn({ turn, token, openImage, expanded }: {
+  turn: NonNullable<Message["replacing"]>; token: string | null; expanded: boolean; openImage(image: ChatImage, generated?: boolean): void;
+}) {
+  const { user, reply } = turn;
+  const { image } = reply;
+  return <details className="previous-turn" open={expanded}>
+    <summary>查看原来的问答</summary>
+    <p className="user-text">{user.text}</p>
+    {image && <MessageImage image={image} generated open={() => openImage(image, true)} />}
+    <ReplyContent reply={reply} token={token} />
+  </details>;
+}
+
 export function ChatContent({
+  messageTarget, selectedMessage, selectMessage,
   messages, conversationId, phase, busyId, ready, contextFull, model, imageReady, searchReady, playback, stopPlayback,
-  suggest, regenerate, continueReply, openImage, openModels, token,
+  suggest, regenerate, editLastQuestion, stopReply, continueReply, openImage, openDetails, openModels, token, receipts, replay,
+  canSynthesizeVoice, readVoice,
 }: {
   messages: Message[];
   conversationId: string | null;
+  messageTarget: { conversationId: string; messageId: string } | null;
+  selectedMessage: string | null;
+  selectMessage(id: string | null): void;
   busyId: string | null;
   phase: string;
   ready: boolean;
@@ -275,15 +323,36 @@ export function ChatContent({
   searchReady: boolean;
   playback: Playback | null;
   stopPlayback(): void;
+  receipts: Map<string, VoiceReceipt>;
+  replay(receipt: VoiceReceipt, text: string): void;
+  canSynthesizeVoice: boolean;
+  readVoice(message: Message): void;
   suggest(text: string): void;
   regenerate(prompt: string): void;
+  editLastQuestion(text: string): void;
+  stopReply(): void;
   continueReply(): void;
   openImage(image: ChatImage, generated?: boolean): void;
+  openDetails(details: ReplyDetails): void;
   openModels(): void;
 }) {
   const element = useRef<HTMLElement>(null);
   const pinned = useRef(true);
+  const lastJump = useRef<typeof messageTarget>(null);
   const [showJump, setShowJump] = useState(false);
+  const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
+  const longPress = useRef(false);
+  useEffect(() => { setEdit(null); }, [conversationId, busyId]);
+  useEffect(() => {
+    if (!selectedMessage) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+      if (event.target instanceof HTMLTextAreaElement) setEdit(null);
+      selectMessage(null);
+    };
+    document.addEventListener("keydown", dismiss);
+    return () => document.removeEventListener("keydown", dismiss);
+  }, [selectedMessage, selectMessage]);
 
   const greeting = useMemo(() => timeGreeting(), [conversationId]);
   const cards = useMemo(() => welcomeCards(model, searchReady), [model, searchReady]);
@@ -293,9 +362,20 @@ export function ChatContent({
   useLayoutEffect(() => {
     const box = element.current;
     if (!box) return;
+    if (messageTarget && messageTarget.conversationId === conversationId && lastJump.current !== messageTarget) {
+      const row = document.getElementById(`message-${messageTarget.messageId}`);
+      if (row && box.contains(row)) {
+        lastJump.current = messageTarget;
+        pinned.current = false;
+        row.scrollIntoView({ block: "start", behavior: "instant" });
+        row.classList.add("search-target");
+        updatePin();
+        return;
+      }
+    }
     if (messages.length === 0) box.scrollTop = 0;
     else if (pinned.current) box.scrollTop = box.scrollHeight;
-  }, [messages]);
+  }, [messages, messageTarget, conversationId]);
 
   function updatePin() {
     const box = element.current;
@@ -304,9 +384,20 @@ export function ChatContent({
     setShowJump(!pinned.current);
   }
 
+  function selectFromContent(event: MouseEvent<HTMLElement>) {
+    const range = window.getSelection();
+    if (longPress.current || event.detail > 1 || (range && !range.isCollapsed)) return;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest("a, button, form, input, textarea, select, label, details, audio, iframe, [contenteditable=true], [role=button]")) return;
+    const id = target.closest<HTMLElement>("[data-select-message]")?.dataset.selectMessage;
+    selectMessage(id && id !== selectedMessage ? id : null);
+  }
+
   return (
     <div className="transcript-shell">
-      <section ref={element} className="transcript" aria-label="聊天消息" onScroll={updatePin}>
+      <section ref={element} className="transcript" aria-label="聊天消息" onScroll={updatePin}
+        onPointerDown={() => { longPress.current = false; }} onContextMenu={() => { longPress.current = true; }}
+        onClick={selectFromContent}>
         {messages.length === 0 ? (
           <div className="welcome">
             <div className="welcome-hero">
@@ -340,19 +431,38 @@ export function ChatContent({
         ) : (
           <div className="thread">
             {messages.map((message, index) => {
+              const selected = selectedMessage === message.id;
+              const toggle = () => selectMessage(selected ? null : message.id);
               if (message.role === "user") {
                 const { image } = message;
+                const editing = selected && edit?.id === message.id;
                 return (
-                  <div className="user-row" key={message.id}>
+                  <div className="user-row" id={`message-${message.id}`} key={message.id}>
                     <div className="user-stack">
-                      <div className="user-bubble">
+                      <div className="user-bubble" data-select-message={message.id}>
                         {image && <MessageImage image={image} open={() => openImage(image)} />}
                         {message.document && (
                           <span className="message-document"><DocumentBadge document={message.document} /></span>
                         )}
-                        {message.text && <div className="user-text">{message.text}</div>}
+                        {editing ? <form className="edit-question" onSubmit={event => {
+                          event.preventDefault();
+                          if (edit.text.trim() && edit.text.trim() !== message.text) editLastQuestion(edit.text);
+                        }}>
+                          <label>编辑提问<textarea value={edit.text} rows={3}
+                            onChange={event => setEdit({ id: message.id, text: event.target.value })} /></label>
+                          <div><button type="button" className="action-chip" onClick={() => setEdit(null)}>取消</button>
+                            <button type="submit" className="continue-button"
+                              disabled={!ready || !!busyId || !edit.text.trim() || edit.text.trim() === message.text}>重新发送</button></div>
+                        </form> : message.text && <div className="user-text">{message.text}</div>}
                       </div>
-                      {message.text && <div className="user-meta"><CopyButton variant="user" text={message.text} /></div>}
+                      {!editing && <MessageActionToggle question selected={selected} visible={!message.text && !selected} toggle={toggle} />}
+                      {selected && !editing && <div className="user-meta">
+                        {message.text && <CopyButton variant="user" text={message.text} />}
+                        {index === messages.length - 2 && !busyId && !messages[index + 1]?.resumeRequestId && ready &&
+                          <button type="button" className="user-copy" aria-label="编辑最后一条提问"
+                            onClick={() => setEdit({ id: message.id, text: message.text })}><PenLine size={13} />编辑</button>}
+                        <MessageTime createdAt={message.createdAt} />
+                      </div>}
                     </div>
                   </div>
                 );
@@ -365,57 +475,57 @@ export function ChatContent({
                 : message.status === "stopped"
                   ? "已停止生成"
                   : "回复未能完成";
-              const citations = message.citations ?? [];
-              const sources = citationSources(citations);
               const { image } = message;
-              const keptImage = message.status === "completed" && message.webImageEdit && image && message.error;
+              const keptReply = message.status === "completed" && message.error;
+              const details = message.details;
+              const showActions = last || selected;
+              const canSelect = !streaming;
+              const truncated = message.finishReason === "length" && message.status === "completed";
               const voiceReply = playback?.id === message.id ? playback : undefined;
-              const showPhase = streaming && (!message.text || ["searching", "image", "reading_web_images", "checking_time", "calculating", "processing_file"].includes(phase));
+              const cached = receipts.get(message.id);
+              const receipt = cached?.conversationId === conversationId ? cached : undefined;
+              const readable = showActions && !voiceReply && message.status === "completed" &&
+                !message.imageGeneration && Boolean(message.text.trim());
+              const showPhase = streaming && !message.cancelRequested && (!message.text || ["searching", "image", "reading_web_images", "checking_time", "calculating", "processing_file"].includes(phase));
 
               return (
-                <article className="reply" key={message.id} aria-label="KuroChat 回复">
-                  <div className="reply-body">
+                <article className="reply" id={`message-${message.id}`} key={message.id} aria-label="KuroChat 回复">
+                  <div className="reply-body" data-select-message={canSelect ? message.id : undefined}>
+                    {message.replacing && <PreviousTurn turn={message.replacing} token={token} openImage={openImage} expanded={!streaming} />}
                     {showPhase && <div className="reply-status"><PhasePill phase={phase} /></div>}
                     {image && <MessageImage image={image} generated open={() => openImage(image, true)} />}
-                    {message.text && (
-                      <div className={streaming ? "markdown live-text" : "markdown"}>
-                        {streaming ? (
-                          <>
-                            {message.text}
-                            <span className="stream-caret" aria-hidden="true" />
-                          </>
-                        ) : (
-                          <MarkdownReply source={message.text} citations={citations} sources={sources} />
-                        )}
-                      </div>
-                    )}
-                    {!streaming && sources.length > 0 && <Sources sources={sources} />}
-                    {!streaming && message.webImages && <WebImageResults images={message.webImages} />}
-                    {!streaming && message.artifacts?.map((artifact) => <ArtifactCard key={artifact.id} artifact={artifact} token={token} />)}
-                    {!streaming && message.searchSuggestionsHtml && <GoogleSearchSuggestions html={message.searchSuggestionsHtml} />}
-                    {(incomplete || keptImage) && (
-                      <div className={`message-notice notice-${keptImage ? "interrupted" : message.status}`} role="status">
+                    {streaming ? message.text && (
+                      <div className="markdown live-text">{message.text}<span className="stream-caret" aria-hidden="true" /></div>
+                    ) : <ReplyContent reply={message} token={token} />}
+                    {(incomplete || keptReply || message.cancelRequested) && (
+                      <div className={`message-notice notice-${keptReply || message.cancelRequested ? "interrupted" : message.status}`} role="status">
                         <AlertCircle size={16} strokeWidth={2} aria-hidden="true" />
                         <div>
-                          <strong>{keptImage ? "已保留上一张图片" : message.resumeRequestId ? "等待重连" : state}</strong>
-                          {message.resumeRequestId ? <span>连接恢复后会自动补收这条回复。</span> : message.error && <span>{message.error}</span>}
+                          <strong>{message.cancelRequested ? "正在确认取消" : keptReply ? "已保留原回复" : message.resumeRequestId ? "等待重连" : state}</strong>
+                          {message.cancelRequested ? <span>连网后会核对这次请求的最终状态。</span> : message.resumeRequestId ? <span>连接恢复后会自动补收这条回复。</span> : message.error && <span>{message.error}</span>}
                         </div>
                       </div>
                     )}
+                    {truncated && <div className="message-notice notice-interrupted" role="status">
+                      <AlertCircle size={16} aria-hidden="true" />
+                      <div><strong>已达本轮输出上限</strong>{last && contextFull && <span>会话上下文已满，请新建对话继续。</span>}</div>
+                    </div>}
+                    {canSelect && <MessageActionToggle selected={selected} timeOnly={last} toggle={toggle}
+                      visible={!last && !message.text && !selected} />}
                     {!streaming && (
-                      <div className="message-actions">
-                        {message.text && <CopyButton variant="reply" text={message.text} />}
-                        {voiceReply && (
-                          <button
-                            type="button"
-                            className="action-chip active"
-                            aria-label="停止朗读"
-                            onClick={stopPlayback}
-                          >
-                            <VolumeX size={15} strokeWidth={1.9} />
-                            <span>停止朗读</span>
+                      <div className="message-actions" hidden={!showActions}>
+                        {last && message.resumeRequestId && !message.cancelRequested && !busyId &&
+                          <button className="action-chip" type="button" onClick={stopReply}>取消原请求</button>}
+                        {showActions && message.text && <CopyButton variant="reply" text={message.text} />}
+                        {readable && message.voiceReply && (canSynthesizeVoice || receipt) && (
+                          <button className="action-chip" type="button" onClick={() => readVoice(message)}>
+                            <Volume2 size={15} strokeWidth={1.9} aria-hidden="true" /><span>朗读</span>
                           </button>
                         )}
+                        {readable && !message.voiceReply && receipt && (
+                          <ReplayVoice receipt={receipt} text={message.text} replay={replay} />
+                        )}
+                        {voiceReply && <ActiveVoiceAction playback={voiceReply} visible={showActions} stop={stopPlayback} />}
                         {last && !message.resumeRequestId && (
                           <button
                             className="action-chip"
@@ -429,7 +539,7 @@ export function ChatContent({
                             <span>重新生成</span>
                           </button>
                         )}
-                        {last && incomplete && !message.resumeRequestId && message.text && !message.imageGeneration && (
+                        {last && (incomplete || truncated) && !message.resumeRequestId && message.text && !message.imageGeneration && (
                           <button
                             className="continue-button"
                             type="button"
@@ -440,9 +550,13 @@ export function ChatContent({
                             <span>接着写</span>
                           </button>
                         )}
+                        {showActions && details && <button type="button" className="action-chip reply-more" aria-label="更多操作"
+                          title="消息详情" aria-haspopup="dialog" onClick={() => openDetails(details)}>
+                          <Ellipsis size={18} strokeWidth={1.9} aria-hidden="true" />
+                        </button>}
+                        {selected && <MessageTime createdAt={message.createdAt} />}
                       </div>
                     )}
-                    {voiceReply && <VoiceAudio playback={voiceReply} />}
                   </div>
                 </article>
               );

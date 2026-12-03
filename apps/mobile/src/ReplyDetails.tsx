@@ -1,0 +1,44 @@
+import { App } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
+import { useState } from "react";
+import { diagnosticText, type ReplyDetails as Details } from "./message-details";
+import { storage } from "./storage";
+import { Panel } from "./Panels";
+
+function Diagnostics({ details }: { details: Details }) {
+  const [copyStatus, setCopyStatus] = useState("");
+  async function copy() {
+    try {
+      const version = Capacitor.isNativePlatform() ? (await App.getInfo()).version : "Web";
+      await storage.copy(diagnosticText(details, version));
+      setCopyStatus("已复制");
+    } catch { setCopyStatus("复制失败"); }
+  }
+  return <>
+    {details.code && <p>错误码 <code>{details.code}</code></p>}
+    {details.requestId && <p>请求编号 <code>{details.requestId}</code></p>}
+    <button type="button" className="action-chip" onClick={() => void copy()}>复制诊断信息</button>
+    <span role="status">{copyStatus}</span>
+  </>;
+}
+
+export function ReplyDetailsPanel({ details, close }: { details: Details; close(): void }) {
+  const { usage, failedAttempt } = details;
+  return <Panel title="消息详情" close={close}>
+    <div className="reply-details">
+      {usage ? <dl className="reply-usage">
+        <div><dt>输入 Token</dt><dd>{usage.inputTokens.toLocaleString("zh-CN")}</dd></div>
+        <div className="usage-cached"><dt>其中缓存命中</dt><dd>{usage.cachedInputTokens?.toLocaleString("zh-CN") ?? "未提供"}</dd></div>
+        <div><dt>输出 Token</dt><dd>{usage.outputTokens.toLocaleString("zh-CN")}</dd></div>
+      </dl> : <p className="quiet">这次请求未返回用量明细。</p>}
+      {(details.requestId || details.code) && <details>
+        <summary>诊断信息</summary>
+        <Diagnostics details={details} />
+      </details>}
+      {failedAttempt && <details>
+        <summary>最近一次重试的诊断信息</summary>
+        <Diagnostics details={failedAttempt} />
+      </details>}
+    </div>
+  </Panel>;
+}

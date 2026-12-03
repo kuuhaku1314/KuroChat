@@ -18,6 +18,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
@@ -55,7 +57,7 @@ public class ChatBackupTest {
     public void importRestoresBytesAndIsIdempotent() throws Exception {
         byte[] archive = exportFixture(SNAPSHOT);
         ChatBackup targetBackup = new ChatBackup(target, destination, root);
-        JSONObject first = targetBackup.restoreFrom(new ByteArrayInputStream(archive));
+        JSONObject first = restore(targetBackup, archive);
         assertEquals(1, first.getInt("conversations"));
         assertEquals(2, first.getInt("messages"));
         assertTrue(first.getBoolean("instructionsRestored"));
@@ -72,8 +74,9 @@ public class ChatBackupTest {
         }
         assertEquals(CUSTOM, new JSONObject(value(db, "SELECT value FROM settings")).getString("customInstructions"));
         assertEquals(SNAPSHOT, value(db, "SELECT custom_instructions FROM conversations"));
+        assertEquals("1", value(db, "SELECT voice_reply FROM messages WHERE role='assistant'"));
 
-        JSONObject second = targetBackup.restoreFrom(new ByteArrayInputStream(archive));
+        JSONObject second = restore(targetBackup, archive);
         assertEquals(0, second.getInt("conversations"));
         assertEquals(1, second.getInt("skipped"));
         assertEquals("2", value(db, "SELECT COUNT(*) FROM messages"));
@@ -92,8 +95,8 @@ public class ChatBackupTest {
         String references = new JSONArray().put(new JSONObject().put("webImageEdit", recipe)).toString();
         db.execSQL("UPDATE messages SET status='streaming',citations_json=? WHERE role='assistant'", new Object[]{references});
         ByteArrayOutputStream archive = new ByteArrayOutputStream();
-        new ChatBackup(source, original, root).exportTo(archive);
-        new ChatBackup(target, destination, root).restoreFrom(new ByteArrayInputStream(archive.toByteArray()));
+        new ChatBackup(source, original, root).exportTo(archive, false);
+        restore(new ChatBackup(target, destination, root), archive.toByteArray());
         SQLiteDatabase restored = target.getReadableDatabase();
         assertEquals(references, value(restored, "SELECT citations_json FROM messages WHERE role='assistant'"));
         assertEquals("interrupted", value(restored, "SELECT status FROM messages WHERE role='assistant'"));
@@ -102,14 +105,14 @@ public class ChatBackupTest {
     @Test
     public void importPreservesAnEmptyConversationPreference() throws Exception {
         byte[] archive = exportFixture("");
-        new ChatBackup(target, destination, root).restoreFrom(new ByteArrayInputStream(archive));
+        restore(new ChatBackup(target, destination, root), archive);
         assertEquals("", value(target.getReadableDatabase(), "SELECT custom_instructions FROM conversations"));
     }
 
     @Test
     public void importUsesBackupPreferenceWhenConversationSnapshotIsMissing() throws Exception {
         byte[] archive = exportFixture(null);
-        new ChatBackup(target, destination, root).restoreFrom(new ByteArrayInputStream(archive));
+        restore(new ChatBackup(target, destination, root), archive);
         assertEquals(CUSTOM, value(target.getReadableDatabase(), "SELECT custom_instructions FROM conversations"));
     }
 
@@ -122,12 +125,79 @@ public class ChatBackupTest {
         addMessage(db, LOCAL_CHAT, UUID.randomUUID().toString(), "assistant", null);
         ChatBackup targetBackup = new ChatBackup(target, destination, root);
 
-        assertThrows(SQLiteConstraintException.class, () -> targetBackup.restoreFrom(new ByteArrayInputStream(archive)));
+        assertThrows(SQLiteConstraintException.class, () -> restore(targetBackup, archive));
         assertEquals(LOCAL_CHAT, value(db, "SELECT id FROM conversations"));
         assertEquals("1", value(db, "SELECT COUNT(*) FROM conversations"));
         assertEquals("2", value(db, "SELECT COUNT(*) FROM messages"));
         assertEquals("0", value(db, "SELECT COUNT(*) FROM settings"));
         assertEquals(0, new File(destination, "chat-documents").list().length);
+    }
+
+    @Test
+    public void previewCanBeCancelledAndNeverWritesHistory() throws Exception {
+        byte[] archive = exportFixture(SNAPSHOT);
+        ChatBackup backup = new ChatBackup(target, destination, root);
+        JSONObject preview = backup.prepareImport(new ByteArrayInputStream(archive));
+        assertEquals(1, preview.getInt("conversations"));
+        assertEquals(2, preview.getInt("messages"));
+        assertEquals(0, preview.getInt("skipped"));
+        String id = preview.getString("previewId");
+        backup.discardImport(id);
+        assertThrows(ChatBackup.Failure.class, () -> backup.confirmImport(id));
+        assertEquals("0", value(target.getReadableDatabase(), "SELECT COUNT(*) FROM conversations"));
+        assertEquals("0", value(target.getReadableDatabase(), "SELECT COUNT(*) FROM settings"));
+
+        restore(backup, archive);
+        JSONObject repeat = backup.prepareImport(new ByteArrayInputStream(archive));
+        assertEquals(0, repeat.getInt("conversations"));
+        assertEquals(0, repeat.getInt("messages"));
+        assertEquals(1, repeat.getInt("skipped"));
+        backup.discardImport(repeat.getString("previewId"));
+    }
+
+    @Test
+    public void textOnlyBackupWorksWithMissingOriginal() throws Exception {
+        exportFixture(SNAPSHOT);
+        assertTrue(new File(original, "chat-documents/" + ATTACHMENT + ".txt").delete());
+        ChatBackup backup = new ChatBackup(source, original, root);
+        assertThrows(ChatBackup.Failure.class, () -> backup.exportTo(new ByteArrayOutputStream(), false));
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        backup.exportTo(archive, true);
+        restore(new ChatBackup(target, destination, root), archive.toByteArray());
+        SQLiteDatabase db = target.getReadableDatabase();
+        assertEquals("Example", value(db, "SELECT text FROM messages WHERE role='user'"));
+        assertEquals("0", value(db, "SELECT COUNT(document_json) FROM messages"));
+    }
+
+    @Test
+    public void earlierVersionOneArchiveOmitsOptionalReplyFields() throws Exception {
+        assertTrue(root.mkdirs());
+        JSONObject chat = new JSONObject().put("id", SOURCE_CHAT).put("model_key", "mock").put("title", "旧对话")
+                .put("created_at", 1).put("updated_at", 1).put("reasoning_effort", JSONObject.NULL);
+        JSONObject user = new JSONObject().put("id", FIRST_MESSAGE).put("conversation_id", SOURCE_CHAT)
+                .put("role", "user").put("text", "问题").put("status", "completed").put("created_at", 1)
+                .put("image_generation", 0);
+        for (String key : new String[]{"reasoning_effort", "image_json", "document_json", "citations_json", "error"}) {
+            user.put(key, JSONObject.NULL);
+        }
+        JSONObject reply = new JSONObject(user.toString()).put("id", UUID.randomUUID().toString())
+                .put("role", "assistant").put("text", "回答");
+        JSONObject manifest = new JSONObject().put("format", "kuroneko-chat").put("version", 1).put("customInstructions", "")
+                .put("conversations", new JSONArray().put(chat)).put("messages", new JSONArray().put(user).put(reply));
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(archive)) {
+            zip.putNextEntry(new ZipEntry("manifest.json"));
+            zip.write(manifest.toString().getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
+        assertEquals(2, restore(new ChatBackup(target, destination, root), archive.toByteArray()).getInt("messages"));
+        assertEquals("0", value(target.getReadableDatabase(), "SELECT COUNT(details_json) + COUNT(finish_reason) FROM messages"));
+        assertEquals("0", value(target.getReadableDatabase(), "SELECT SUM(voice_reply) FROM messages"));
+    }
+
+    private static JSONObject restore(ChatBackup backup, byte[] bytes) throws Exception {
+        String id = backup.prepareImport(new ByteArrayInputStream(bytes)).getString("previewId");
+        return backup.confirmImport(id);
     }
 
     private byte[] exportFixture(String customInstructions) throws Exception {
@@ -144,10 +214,11 @@ public class ChatBackupTest {
                 .put("mimeType", "text/plain").put("size", bytes.length).put("inputTokens", 20);
         addMessage(db, SOURCE_CHAT, FIRST_MESSAGE, "user", document.toString());
         addMessage(db, SOURCE_CHAT, UUID.randomUUID().toString(), "assistant", null);
+        db.execSQL("UPDATE messages SET voice_reply=1 WHERE role='assistant'");
         db.execSQL("INSERT INTO settings (key,value) VALUES ('preferences',?)",
                 new Object[]{new JSONObject().put("customInstructions", CUSTOM).toString()});
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        new ChatBackup(source, original, root).exportTo(out);
+        new ChatBackup(source, original, root).exportTo(out, false);
         return out.toByteArray();
     }
 

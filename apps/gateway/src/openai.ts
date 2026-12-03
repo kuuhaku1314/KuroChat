@@ -17,7 +17,7 @@ import { imageInspectionOutput, inspectWebImagesTool, selectWebImages, thumbnail
 import { openAIHeaders } from "./openai-headers.ts";
 import { openAIModels } from "./openai-models.ts";
 import type { OpenAIModelProfile } from "./openai-models.ts";
-import { combineUsage, continuationReservation, maxProviderEventChars, ProviderError } from "./provider.ts";
+import { combineUsage, continuationReservation, initialUsage, maxProviderEventChars, ProviderError } from "./provider.ts";
 import type { ChatProvider, ProviderInput, ResolvedDocument } from "./provider.ts";
 
 type ResponseOutput = OutputItem & { name?: string; arguments?: string; status?: string; call_id?: string; container_id?: string };
@@ -318,7 +318,7 @@ export function createOpenAIProvider(
       const callIds = new Set<string>();
       const sources: Citation[] = [];
       let consultedPages: Citation[] = [];
-      let usage: Usage | undefined = { inputTokens: 0, outputTokens: 0 };
+      let usage: Usage | undefined = initialUsage;
       let visibleLength = 0;
       let searchRequested = false;
       let inspection: ImageInspection | undefined;
@@ -448,8 +448,7 @@ export function createOpenAIProvider(
           if (chunk.type === "response.incomplete") break;
           if (chunk.type === "response.failed" || chunk.type === "error") {
             const error = chunk.response?.error ?? chunk;
-            const failedUsage = readOpenAIUsage(chunk.response?.usage);
-            if (usage && failedUsage) usage = combineUsage(usage, failedUsage);
+            usage = combineUsage(usage, readOpenAIUsage(chunk.response?.usage));
             if (inspection) {
               const replacement = thumbnailRetry(error, inspection, visibleLength === startLength, usage);
               if (replacement) {
@@ -459,7 +458,7 @@ export function createOpenAIProvider(
               }
             }
             if (error.code === "rate_limit_exceeded" || error.code === "insufficient_quota") throw httpFailure(429, usage);
-            throw new ProviderError("OPENAI_STREAM_ERROR", "OpenAI 中断了生成，请稍后重试。", true, inspection ? usage : undefined);
+            throw new ProviderError("OPENAI_STREAM_ERROR", "OpenAI 中断了生成，请稍后重试。", true, usage);
           }
         }
         if (retryImages) continue;
@@ -472,7 +471,7 @@ export function createOpenAIProvider(
         }
         const passSources = citations?.read(output) ?? [];
         sources.push(...passSources.slice(0, maxCitations - sources.length));
-        usage = usage && combineUsage(usage, readOpenAIUsage(result.usage));
+        usage = combineUsage(usage, readOpenAIUsage(result.usage));
         if (imageSearchMode) {
           const webImages = imageSearchMode === "images" ? webSearchImages(output) : [];
           if (!sources.length) sources.push(...consultedPages);

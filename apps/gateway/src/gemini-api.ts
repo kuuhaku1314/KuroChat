@@ -45,5 +45,5 @@ export function geminiFailure(status: number, usage?: Usage) {
   if (status === 400 || status === 404) {
     return new ProviderError("GEMINI_INVALID_REQUEST", "Gemini 无法处理请求，请检查项目是否开通所选模型及其输入能力。", false, usage);
   }
-  return new ProviderError("GEMINI_UNAVAILABLE", "Gemini 暂时无法回复，请稍后重试。", status >= 500, usage);
+  return new ProviderError("GEMINI_UNAVAILABLE", "Gemini 暂时无法回复，请稍后重试。", status >= 500, status < 500 ? usage : undefined);
 }

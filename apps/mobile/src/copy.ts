@@ -103,12 +103,19 @@ export function formatDuration(seconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+export function formatClockTime(timestamp: number): string {
+  if (!Number.isFinite(timestamp)) return "";
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return "";
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
 export function formatTimeShort(timestamp: number): string {
+  const clock = formatClockTime(timestamp);
+  if (!clock) return "";
   const date = new Date(timestamp);
   const now = new Date();
-  if (date.toDateString() === now.toDateString()) {
-    return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
-  }
+  if (date.toDateString() === now.toDateString()) return clock;
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
   if (date.toDateString() === yesterday.toDateString()) return "昨天";

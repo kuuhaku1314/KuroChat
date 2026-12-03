@@ -46,16 +46,20 @@ export type ChatProvider = {
   generate(input: ProviderInput, signal: AbortSignal): AsyncIterable<ProviderEvent>;
 };
 
-export function combineUsage(total: Usage, next: Usage | undefined): Usage | undefined {
-  if (!next) return;
+// All counts start at zero. A missing count in any provider round makes
+// that aggregate unknown for the rest of the request.
+export const initialUsage: Readonly<Usage> = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
+
+export function combineUsage(total: Usage | undefined, next: Usage | undefined): Usage | undefined {
+  if (!total || !next) return;
   const usage = { inputTokens: total.inputTokens + next.inputTokens, outputTokens: total.outputTokens + next.outputTokens };
   if (!Number.isSafeInteger(usage.inputTokens + usage.outputTokens)) return;
   return {
     ...usage,
-    ...(total.cachedInputTokens !== undefined || next.cachedInputTokens !== undefined
-      ? { cachedInputTokens: (total.cachedInputTokens ?? 0) + (next.cachedInputTokens ?? 0) } : {}),
-    ...(total.cacheWriteInputTokens !== undefined || next.cacheWriteInputTokens !== undefined
-      ? { cacheWriteInputTokens: (total.cacheWriteInputTokens ?? 0) + (next.cacheWriteInputTokens ?? 0) } : {}),
+    ...(total.cachedInputTokens !== undefined && next.cachedInputTokens !== undefined
+      ? { cachedInputTokens: total.cachedInputTokens + next.cachedInputTokens } : {}),
+    ...(total.cacheWriteInputTokens !== undefined && next.cacheWriteInputTokens !== undefined
+      ? { cacheWriteInputTokens: total.cacheWriteInputTokens + next.cacheWriteInputTokens } : {}),
   };
 }
 

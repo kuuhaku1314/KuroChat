@@ -124,7 +124,18 @@ test("Gemini retains thought signatures across function calls and totals each tu
   assert.equal(functionResponse.id, "call-1");
   assert.equal(functionResponse.response.data.value, "6");
   assert.ok(events.some(({ data }) => data.phase === "calculating"));
-  assert.deepEqual(events.at(-1).data.usage, { inputTokens: 35, outputTokens: 10, cachedInputTokens: 4 });
+  assert.deepEqual(events.at(-1).data.usage, { inputTokens: 35, outputTokens: 10 });
+});
+
+test("a failed Gemini tool continuation cannot recover an unreported earlier usage total", async () => {
+  let calls = 0;
+  const provider = createGeminiProvider(fixtureKey, modelId, async () => ++calls === 1
+    ? stream({ candidates: [{ content: { parts: [{ functionCall: { name: "calculate", args: { expression: "2+2" } } }] }, finishReason: "STOP" }] })
+    : stream({ error: { message: "upstream error" }, usageMetadata: { promptTokenCount: 20, totalTokenCount: 25 } }));
+  await assert.rejects(Array.fromAsync(provider.generate(input, new AbortController().signal)), {
+    code: "GEMINI_STREAM_ERROR", usage: undefined,
+  });
+  assert.equal(calls, 2);
 });
 
 test("Gemini 4 Hydrogen starts at low and offers its own highest thinking level", async () => {

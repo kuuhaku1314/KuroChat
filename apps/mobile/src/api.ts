@@ -13,13 +13,17 @@ import type { ChatDocument } from "./documents";
 
 declare const __GATEWAY__: string;
 
+import { readReplyUsage } from "./message-details.ts";
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
-  constructor(message: string, status: number, code?: string) {
+  readonly requestId?: string;
+  constructor(message: string, status: number, code?: string, requestId?: string) {
     super(message);
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
   }
 }
 export class ChatConnectionError extends Error {}
@@ -39,7 +43,7 @@ async function request(path: string, init: RequestInit) {
   if (response.ok) return response;
   const body = await response.json().catch(() => null) as GatewayError | null;
   const fallback = response.status === 401 ? "设备需重新配对。" : `服务暂时不可用（HTTP ${response.status}）。`;
-  throw new ApiError(typeof body?.safeMessage === "string" ? body.safeMessage : fallback, response.status, body?.code);
+  throw new ApiError(typeof body?.safeMessage === "string" ? body.safeMessage : fallback, response.status, body?.code, body?.requestId);
 }
 
 async function timedRequest<T>(path: string, init: RequestInit, timeoutMs: number, read: (response: Response) => Promise<T>) {
@@ -204,7 +208,8 @@ export function streamChat(body: ChatRequest, token: string, signal: AbortSignal
     }), true);
 }
 
-export function resumeChat(requestId: string, token: string, signal: AbortSignal, progress: ResponseProgress) {
+export async function resumeChat(requestId: string, token: string, signal: AbortSignal, progress: ResponseProgress, cancelFirst = false) {
+  if (cancelFirst) await cancelChat(requestId, token);
   return receiveChat(requestId, true, signal, progress, (connection) => request(`/v1/chat/stream/${requestId}`, {
     headers: { ...authorize(token), Accept: "text/event-stream" }, signal: connection,
   }), false);
@@ -215,6 +220,11 @@ export async function cancelChat(requestId: string, token: string) {
   const timeout = setTimeout(() => controller.abort(), 12_000);
   try {
     await request(`/v1/chat/stream/${requestId}`, { method: "DELETE", headers: authorize(token), signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted || error instanceof ApiError && (error.status >= 500 || error.status === 429)) {
+      throw new ChatConnectionError("等待网络恢复后重试取消。");
+    }
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
@@ -265,7 +275,7 @@ async function receiveChat(
       try { payload = JSON.parse(data); }
       catch { throw new ApiError("服务返回了无法读取的流式事件。", 502); }
       if (event === "error") {
-        throw new ApiError(typeof payload?.safeMessage === "string" ? payload.safeMessage : "生成失败。", 502, payload?.code);
+        throw new ApiError(typeof payload?.safeMessage === "string" ? payload.safeMessage : "生成失败。", 502, payload?.code, payload?.requestId);
       }
       if (event === "start") {
         if (started || payload?.requestId !== requestId) throw new ApiError("回复编号不匹配。", 502);
@@ -287,7 +297,9 @@ async function receiveChat(
         if (event === "done") {
           if ((payload?.imageBytes ?? 0) !== imageBytes) throw invalidImage();
           return {
+            finishReason: payload?.finishReason === "length" ? "length" as const : "stop" as const,
             citations: readCitations(payload?.citations),
+            usage: readReplyUsage(payload?.usage),
             webImages: readWebImages(payload?.webImages),
             webImageEdit: imageBytes ? readEditState(payload?.webImageEdit) : undefined,
             artifacts: readArtifacts(payload?.artifacts),

@@ -56,6 +56,30 @@ test("chat does not retry after the reply stream has opened", async ({ mock }) =
   assert.equal(fetcher.mock.callCount(), 1);
 });
 
+test("a cancel confirmation replays the same job even when completion beat the stop request", async ({ mock }) => {
+  const methods = [];
+  let outcome = "network";
+  mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "/v1/chat/stream/" + body.requestId);
+    methods.push(init.method ?? "GET");
+    if (init.method === "DELETE") {
+      if (outcome === "network") throw new TypeError("offline");
+      return new Response(null, { status: 204 });
+    }
+    const event = outcome === "stopped" ? 'event: error\ndata: {"code":"GENERATION_STOPPED"}' :
+      'event: done\ndata: {"finishReason":"length"}';
+    return new Response(`event: start\ndata: ${JSON.stringify(body)}\n\n${event}\n\n`,
+      { headers: { "Content-Type": "text/event-stream" } });
+  });
+  const recover = () => resumeChat(body.requestId, "token", new AbortController().signal, {}, true);
+  await assert.rejects(recover(), TypeError);
+  outcome = "completed";
+  assert.equal((await recover()).finishReason, "length");
+  outcome = "stopped";
+  await assert.rejects(recover(), { code: "GENERATION_STOPPED" });
+  assert.deepEqual(methods, ["DELETE", "DELETE", "GET", "DELETE", "GET"]);
+});
+
 test("live and resumed image edits retain the exact source before completion and on replay", async ({ mock }) => {
   const image = { imageUrl: "https://photos.example.org/second.jpg", sourceUrl: "https://example.org/gallery" };
   const recipe = { image, prompt: "让第二张里两只猫都吐舌头。" };

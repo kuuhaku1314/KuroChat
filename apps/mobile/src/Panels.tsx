@@ -19,7 +19,9 @@ import { ImagePreview, useImageSave } from "./ImagePreview";
 import type { ChatImage } from "./images";
 import { nativeFiles } from "./private-files";
 import { storage } from "./storage";
-import type { BackupExport, BackupImport } from "./storage";
+import type { BackupExport, BackupImport, BackupPreview } from "./storage";
+import { messageHitLimit } from "./history-search";
+import type { MessageHit } from "./history-search";
 import { errorText } from "./use-chat";
 import type { Playback } from "./use-voice";
 import { VoiceAudio } from "./VoiceAudio";
@@ -88,12 +90,13 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
   activeId: string | null;
   device?: string;
   connected: boolean;
-  select(id: string | null): void;
+  select(id: string | null, messageId?: string): void;
   close(): void;
   settings(): void;
   action(item: Conversation): void;
 }) {
   const [filter, setFilter] = useState("");
+  const [bodyResults, setBodyResults] = useState<{ query: string; hits: MessageHit[]; error?: string } | null>(null);
   const press = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   const longPressed = useRef(false);
 
@@ -104,9 +107,22 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
   useEffect(() => cancelPress, []);
 
   const groups = new Map<string, Conversation[]>();
-  const query = filter.trim().toLowerCase();
+  const query = filter.trim();
+  useEffect(() => {
+    if (!query) { setBodyResults(null); return; }
+    let current = true;
+    const timer = setTimeout(() => {
+      void storage.searchMessages(query).then(
+        (hits) => { if (current) setBodyResults({ query, hits }); },
+        () => { if (current) setBodyResults({ query, hits: [], error: "暂时无法搜索本机消息。" }); },
+      );
+    }, 180);
+    return () => { current = false; clearTimeout(timer); };
+  }, [query, conversations]);
+  const results = bodyResults?.query === query ? bodyResults : null;
+  const titles = new Map(conversations.map(({ id, title }) => [id, title]));
   const matches = query
-    ? conversations.filter(({ title }) => title.toLowerCase().includes(query))
+    ? conversations.filter(({ title }) => title.toLowerCase().includes(query.toLowerCase())).slice(0, messageHitLimit)
     : conversations;
 
   for (const item of matches) {
@@ -126,7 +142,7 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
           </button>
           <div className="history-search">
             <Search size={16} strokeWidth={2} aria-hidden="true" />
-            <input type="search" aria-label="搜索聊天记录" placeholder="搜索历史对话…"
+            <input type="search" aria-label="搜索聊天记录" placeholder="搜索标题或消息正文…" maxLength={120}
               value={filter} onChange={(event) => setFilter(event.target.value)} />
             {filter && (
               <button type="button" className="search-clear" aria-label="清空搜索" onClick={() => setFilter("")}>
@@ -137,7 +153,9 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
         </div>
 
         <div className="history-list">
-          {matches.length === 0 ? (
+          {query && results === null && <p className="quiet" role="status">正在搜索消息…</p>}
+          {results?.error && <p className="form-error" role="alert">{results.error}</p>}
+          {matches.length === 0 && (!query || results && !results.error && !results.hits.length) ? (
             <div className="history-empty">
               <MessageSquare size={28} strokeWidth={1.6} aria-hidden="true" />
               <p>{query ? "没有找到相关对话" : "还没有聊天记录"}</p>
@@ -194,6 +212,18 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
                 ))}
               </section>
             ))
+          )}
+          {results && results.hits.length > 0 && (
+            <section className="history-group">
+              <h3>消息正文{results.hits.length === messageHitLimit ? ` · 最近 ${messageHitLimit} 条` : ""}</h3>
+              {results.hits.map((hit) => (
+                <button type="button" className="history-hit" key={hit.messageId}
+                  onClick={() => select(hit.conversationId, hit.messageId)}>
+                  <span className="history-name">{titles.get(hit.conversationId)}</span>
+                  <small>{hit.role === "user" ? "你" : "KuroChat"} · {hit.snippet}</small>
+                </button>
+              ))}
+            </section>
           )}
         </div>
 
@@ -523,7 +553,9 @@ export function SettingsPanel({
                   <UsageMeter label="今日请求次数" used={usage.requestCount} limit={usage.dailyRequests} />
                   <UsageMeter label="今日已确认 Token" used={Math.max(0, usage.usedUnits - usage.pendingUnits)}
                     limit={usage.dailyUnits} format="compact" />
-                  {usage.pendingUnits > 0 && (
+                  {(usage.inFlightUnits ?? 0) > 0 && <p className="setting-hint">生成中暂占 {usage.inFlightUnits!.toLocaleString("zh-CN")} Token。</p>}
+                  {(usage.unconfirmedUnits ?? 0) > 0 && <p className="setting-hint">另有 {usage.unconfirmedUnits!.toLocaleString("zh-CN")} Token 暂占额度，上游未返回最终用量。</p>}
+                  {usage.inFlightUnits === undefined && usage.pendingUnits > 0 && (
                     <p className="setting-hint">另有 {usage.pendingUnits.toLocaleString("zh-CN")} Token 暂占额度，实际用量待确认。</p>
                   )}
                   {models.some(({ chatImageGeneration }) => chatImageGeneration) && (
@@ -689,34 +721,54 @@ export function InstructionsPanel({ value, close, save }: {
 export function BackupPanel({ close, setBusy, save, restore }: {
   close(): void;
   setBusy(value: boolean): void;
-  save(): Promise<BackupExport>;
-  restore(): Promise<BackupImport>;
+  save(textOnly: boolean): Promise<BackupExport>;
+  restore?(previewId: string): Promise<BackupImport>;
 }) {
-  const [operation, setOperation] = useState<"export" | "import" | null>(null);
+  type Operation = "export" | "text" | "preview" | "import";
+  const [operation, setOperation] = useState<Operation | null>(null);
+  const [preview, setPreview] = useState<BackupPreview | null>(null);
+  const staged = useRef<string | null>(null);
+  const mounted = useRef(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
-  async function run(kind: "export" | "import") {
+  function discardPreview() {
+    if (staged.current) void storage.discardImport(staged.current).catch(() => undefined);
+    staged.current = null;
+  }
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; discardPreview(); };
+  }, []);
+
+  async function run(kind: Operation) {
     if (operation) return;
     setBusy(true);
     setOperation(kind);
     setNotice("");
     setError("");
     try {
-      if (kind === "export") {
-        const result = await save();
+      if (kind === "export" || kind === "text") {
+        const result = await save(kind === "text");
         if (!("cancelled" in result)) setNotice(`备份已保存，共打包 ${result.conversations} 段对话。`);
-      } else {
-        const result = await restore();
+      } else if (kind === "preview") {
+        const result = await storage.previewBackup();
         if (!("cancelled" in result)) {
-          const skipped = result.skipped ? `已自动跳过本机已有的 ${result.skipped} 段对话。` : "";
-          const instructions = result.instructionsRestored ? "同时已恢复回答偏好。" : "";
-          setNotice(`已成功导入 ${result.conversations} 段对话。${skipped}${instructions}`);
+          staged.current = result.previewId;
+          if (mounted.current) setPreview(result);
+          else discardPreview();
         }
+      } else if (preview && restore) {
+        const result = await restore(preview.previewId);
+        const skipped = result.skipped ? `已跳过本机已有的 ${result.skipped} 段对话。` : "";
+        const instructions = result.instructionsRestored ? "同时已恢复回答偏好。" : "";
+        setNotice(`已导入 ${result.conversations} 段对话、${result.messages} 条消息。${skipped}${instructions}`);
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "备份操作未完成，请稍后重试。");
     } finally {
+      if (kind === "import") { discardPreview(); setPreview(null); }
       setOperation(null);
       setBusy(false);
     }
@@ -725,7 +777,7 @@ export function BackupPanel({ close, setBusy, save, restore }: {
   return (
     <Panel title="聊天记录备份" subtitle="打包保存在自己的手机文件夹中" close={() => { if (!operation) close(); }}>
       <div className="backup-cards">
-        <div className="backup-card">
+        {!preview && <div className="backup-card">
           <div className="backup-card-head">
             <Download size={18} strokeWidth={2} />
             <strong>导出到本地备份</strong>
@@ -736,20 +788,32 @@ export function BackupPanel({ close, setBusy, save, restore }: {
             <Download size={16} strokeWidth={2} />
             <span>{operation === "export" ? "正在打包导出…" : "导出备份文件"}</span>
           </button>
-        </div>
+          <button type="button" className="secondary-button" disabled={operation !== null}
+            onClick={() => void run("text")}>{operation === "text" ? "正在导出文字…" : "仅导出文字"}</button>
+          <p className="quiet">仅文字备份会保留对话正文和回答偏好，适合附件缺失或只需保存文字时使用。</p>
+        </div>}
 
-        <div className="backup-card">
+        {restore && <div className="backup-card">
           <div className="backup-card-head">
             <Upload size={18} strokeWidth={2} />
             <strong>从备份文件恢复</strong>
           </div>
-          <p className="quiet">不会覆盖本机已有的对话。如果本机尚未设置回答偏好，也会一并恢复。</p>
+          {preview ? <>
+            <p role="status">将新增 {preview.conversations} 段对话、{preview.messages} 条消息，跳过 {preview.skipped} 段已有对话。</p>
+            <p className="quiet">本机的回答偏好为空时，将从备份恢复。</p>
+            <button type="button" className="primary-button" disabled={operation !== null}
+              onClick={() => void run("import")}>{operation === "import" ? "正在导入…" : "确认导入"}</button>
+            <button type="button" className="secondary-button" disabled={operation !== null}
+              onClick={() => { discardPreview(); setPreview(null); }}>取消</button>
+          </> : <>
+          <p className="quiet">选择备份文件，预览将新增和跳过的对话数量。</p>
           <button type="button" className="secondary-button" disabled={operation !== null}
-            onClick={() => void run("import")}>
+            onClick={() => void run("preview")}>
             <Upload size={16} strokeWidth={2} />
-            <span>{operation === "import" ? "正在读取恢复…" : "选择备份并导入"}</span>
+            <span>{operation === "preview" ? "正在读取预览…" : "选择备份文件"}</span>
           </button>
-        </div>
+          </>}
+        </div>}
 
         {notice && <p className="form-success" role="status"><Check size={16} strokeWidth={2.2} /><span>{notice}</span></p>}
         {error && <p className="form-error" role="alert">{error}</p>}
@@ -945,12 +1009,13 @@ export function ConfirmPanel({ title, description, cancelLabel = "取消", confi
   );
 }
 
-export function ImageLightbox({ image, jpeg, generated = false, close, edit }: {
+export function ImageLightbox({ image, jpeg, generated = false, close, edit, ask }: {
   image: ChatImage;
   jpeg?: Blob;
   generated?: boolean;
   close(): void;
   edit?(): void;
+  ask?(): void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const closing = useContext(PanelClosing);
@@ -970,9 +1035,6 @@ export function ImageLightbox({ image, jpeg, generated = false, close, edit }: {
         <div className="lightbox-bar">
           <span className="lightbox-name">{image.name}</span>
           <div className="lightbox-actions">
-            {edit && <button type="button" className="lightbox-btn" onClick={edit} disabled={saving}>
-              <SquarePen size={17} strokeWidth={2} /><span>继续编辑</span>
-            </button>}
             {!jpeg && (
               <button type="button" className="lightbox-btn" onClick={() => void download()} aria-label="保存图片" disabled={saving}>
                 {notice ? <Check size={17} strokeWidth={2.2} /> : <Download size={17} strokeWidth={2} />}
@@ -988,6 +1050,14 @@ export function ImageLightbox({ image, jpeg, generated = false, close, edit }: {
         <div className="lightbox-stage" onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
           <ImagePreview image={image} jpeg={jpeg} onLongPress={jpeg ? undefined : download} />
         </div>
+        {(ask || edit) && <div className="lightbox-draft-actions">
+          {ask && <button type="button" className="lightbox-btn" onClick={ask} disabled={saving}>
+            <MessageSquare size={17} strokeWidth={2} /><span>用这张图提问</span>
+          </button>}
+          {edit && <button type="button" className="lightbox-btn" onClick={edit} disabled={saving}>
+            <SquarePen size={17} strokeWidth={2} /><span>继续编辑</span>
+          </button>}
+        </div>}
       </div>
     </dialog>
   );

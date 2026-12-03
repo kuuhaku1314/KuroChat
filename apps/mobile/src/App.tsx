@@ -4,26 +4,32 @@ import {
   AlertCircle, ArrowUp, ChevronDown, ClipboardPaste, Globe2,
   Lightbulb, LoaderCircle, Mic, Plus, Settings, ShieldCheck, Square, SquarePen, WifiOff, X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ClipboardEvent, DragEvent, FormEvent, ReactNode } from "react";
 import type { DeviceUsage } from "@kuroneko/protocol";
 import { voiceMaxSeconds } from "@kuroneko/protocol/voice";
 import { fetchUsage } from "./api";
 import { BrandMark } from "./BrandMark";
-import type { Conversation } from "./chat-model";
+import type { Conversation, Message } from "./chat-model";
+import { composerCapacity, composerBudget, attachmentPrompt } from "./chat-model";
+import { maxTextPartLength } from "@kuroneko/protocol/context-budget";
+import { draftKey, type Draft, type SubmittedDraft } from "./drafts";
 import { ChatContent } from "./ChatContent";
+import { ReplyDetailsPanel } from "./ReplyDetails";
+import type { ReplyDetails } from "./message-details";
 import { effortMeta, formatDuration } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
 import { documentMime, prepareDocument } from "./documents";
 import type { PreparedDocument } from "./documents";
 import { ImagePreview } from "./ImagePreview";
+import { IncomingShare, sharedFile, type SharedItem } from "./IncomingShare";
 import { imageFiles, prepareImage } from "./images";
 import type { ChatImage, PreparedImage } from "./images";
 import {
   BackupPanel, ConfirmPanel, ConversationInfoPanel, DeviceNamePanel, HistoryPanel, ImageLightbox,
   InstructionsPanel, ManagePanel, ModelPanel, Panel, PanelClosing, panelExitMs, ReasoningPanel, SettingsPanel,
 } from "./Panels";
-import { storage } from "./storage";
+import { drafts, storage } from "./storage";
 import { errorText, useChat } from "./use-chat";
 import { useAppUpdate } from "./use-app-update";
 import { useVoice, voicePreviewId } from "./use-voice";
@@ -37,14 +43,15 @@ type Overlay =
   | "device-name"
   | "instructions"
   | "backup"
+  | "rescue"
   | "manage"
   | "delete"
   | "clear"
   | "disconnect"
   | "update"
+  | "reply-details"
   | "image";
 
-const emptyDraft = { text: "", fromVoice: false };
 
 function includesOverlay(current: Overlay | null, panel: Overlay) {
   if (current === panel) return true;
@@ -53,7 +60,7 @@ function includesOverlay(current: Overlay | null, panel: Overlay) {
   return current === "manage" && panel === "history";
 }
 
-function Pairing({ pair }: { pair(code: string): Promise<void> }) {
+function Pairing({ pair, exportLocal }: { pair(code: string): Promise<void>; exportLocal?: () => void }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -133,6 +140,7 @@ function Pairing({ pair }: { pair(code: string): Promise<void> }) {
           </button>
         </form>
 
+        {exportLocal && <button type="button" className="secondary-button" onClick={exportLocal}>导出本机聊天记录</button>}
         <div className="pair-footnote">
           <ShieldCheck size={15} strokeWidth={2} aria-hidden="true" />
           <span>配对码 24 小时内有效。聊天记录保存在本机，回复在服务端暂存 7 天以便断线补收。提问和附件会发送给模型服务处理。</span>
@@ -170,7 +178,16 @@ export default function App() {
   }
 
   const [managed, setManaged] = useState<Conversation | null>(null);
-  const [draft, setDraft] = useState(emptyDraft);
+  const [selectedMessage, setSelectedMessage] = useState<string | null>(null);
+  const selectionRef = useRef<string | null>(null);
+  selectionRef.current = selectedMessage;
+  useEffect(() => { setSelectedMessage(null); }, [chat.activeId]);
+  const [replyDetails, setReplyDetails] = useState<ReplyDetails | null>(null);
+  const slotKey = draftKey(chat.activeId);
+  const draftSlot = useSyncExternalStore(drafts.subscribe, () => drafts.get(slotKey));
+  useEffect(() => { if (chat.ready) void drafts.load(slotKey); }, [slotKey, chat.ready]);
+  const draft = draftSlot.draft;
+  const setDraft = (value: Draft | ((previous: Draft) => Draft)) => { void drafts.set(slotKey, value); };
   const [attachmentDraft, setAttachmentDraft] = useState<PreparedImage | PreparedDocument | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -180,9 +197,9 @@ export default function App() {
   const [usageError, setUsageError] = useState("");
   const [recordSeconds, setRecordSeconds] = useState(0);
 
-  const voice = useVoice(chat.token, (text) => {
+  const voice = useVoice(chat.token, chat.activeId, (text) => {
     setDraft((previous) => ({
-      text: [previous.text.trimEnd(), text].filter(Boolean).join("\n").slice(0, 16400),
+      text: [previous.text.trimEnd(), text].filter(Boolean).join("\n").slice(0, maxTextPartLength),
       fromVoice: true,
     }));
   }, setActionError);
@@ -192,11 +209,14 @@ export default function App() {
   const input = useRef<HTMLTextAreaElement>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
   const draftRevision = useRef(0);
+  const currentDraft = useRef({ attachmentDraft, slotKey });
+  currentDraft.current = { attachmentDraft, slotKey };
   const voicePreferences = useRef(chat.preferences);
   voicePreferences.current = chat.preferences;
   const overlayRef = useRef(overlay);
   overlayRef.current = overlay;
   const backupRunning = useRef(false);
+  const [messageTarget, setMessageTarget] = useState<{ conversationId: string; messageId: string } | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = chat.preferences.theme;
@@ -241,7 +261,8 @@ export default function App() {
       else if (overlayRef.current) setOverlay(null);
       else if (document.activeElement instanceof HTMLElement && document.activeElement.matches("textarea, input")) {
         document.activeElement.blur();
-      } else void NativeApp.minimizeApp();
+      } else if (selectionRef.current) setSelectedMessage(null);
+      else void NativeApp.minimizeApp();
     });
     return () => { void listener.then((handle) => handle.remove()); };
   }, [setOverlay]);
@@ -261,18 +282,44 @@ export default function App() {
     });
   }
 
-  function discardDraft() {
+  function resetComposerMedia() {
     voice.cancelRecording();
     voice.stopSpeech();
     ++draftRevision.current;
-    setDraft(emptyDraft);
     setAttachmentDraft(null);
     setPreparing(false);
   }
 
-  function select(id: string | null) {
-    discardDraft();
+  function select(id: string | null, messageId?: string) {
+    setMessageTarget(id && messageId ? { conversationId: id, messageId } : null);
+    resetComposerMedia();
     act(() => chat.select(id));
+  }
+
+  async function prepareForModel(file: File) {
+    const mime = documentMime(file.name);
+    if (mime && !chat.model?.files) throw new Error("当前助手暂不支持读取文件，可以切换到支持文件的助手。");
+    if (!mime && !chat.model?.vision) throw new Error("当前助手暂不支持图片，请选择 PDF、TXT、CSV 或 Markdown 文件。");
+    return mime ? prepareDocument(file, mime) : prepareImage(file);
+  }
+
+  async function receiveShare(item: SharedItem) {
+    const revision = draftRevision.current;
+    setPreparing(true);
+    try {
+      const file = await sharedFile(item);
+      const attachment = file ? await prepareForModel(file) : undefined;
+      const current = currentDraft.current;
+      if (revision !== draftRevision.current || slotKey !== current.slotKey) throw new Error("对话已切换，请重新加入草稿。");
+      if (attachment && current.attachmentDraft) throw new Error("请先发送或移除草稿中的附件。");
+      if (item.text) await drafts.addSharedText(slotKey, item.id, item.text);
+      if (attachment && (revision !== draftRevision.current || slotKey !== currentDraft.current.slotKey)) {
+        throw new Error("对话已切换，附件仍在分享列表中。");
+      }
+      if (attachment) setAttachmentDraft(attachment);
+    } finally {
+      if (revision === draftRevision.current) setPreparing(false);
+    }
   }
 
   async function chooseAttachment(file: File) {
@@ -280,10 +327,7 @@ export default function App() {
     setPreparing(true);
     setActionError("");
     try {
-      const mime = documentMime(file.name);
-      if (mime && !chat.model?.files) throw new Error("当前助手暂不支持读取文件，可以切换到支持文件的助手。");
-      if (!mime && !chat.model?.vision) throw new Error("当前助手暂不支持图片，请选择 PDF、TXT、CSV 或 Markdown 文件。");
-      const attachment = mime ? await prepareDocument(file, mime) : await prepareImage(file);
+      const attachment = await prepareForModel(file);
       if (draftRevision.current === revision) setAttachmentDraft(attachment);
     } catch (error) {
       if (draftRevision.current === revision) setActionError(errorText(error));
@@ -304,9 +348,10 @@ export default function App() {
     }
   }
 
-  async function selectImageForEdit(image: ChatImage, generated?: boolean) {
+  async function selectImageForDraft(image: ChatImage, generated?: boolean) {
     const revision = draftRevision.current;
     setOverlay(null);
+    if (attachmentDraft) { setActionError("请先发送或移除草稿中的附件，再选择这张图片。"); return; }
     setPreparing(true);
     try {
       const blob = await imageFiles.exportBlob(image, !generated);
@@ -349,32 +394,36 @@ export default function App() {
     if (chat.token) void fetchUsage(chat.token).then(setUsage).catch(() => setUsageError("暂不可用"));
   }
 
-  async function sendMessage(text: string, regenerate = false, attachment?: PreparedImage | PreparedDocument, fromVoice = false, continueIncomplete = false) {
+  async function sendMessage(text: string, regenerate = false, attachment?: PreparedImage | PreparedDocument, fromVoice = false, continueIncomplete = false,
+    submission?: SubmittedDraft) {
     voice.stopSpeech();
-    const sent = await chat.send(text, regenerate, attachment, continueIncomplete);
-    if (!fromVoice || !sent || !sent.reply?.text.trim() || sent.reply.imageGeneration || !chat.model?.voice || document.hidden ||
+    const sent = await chat.send(text, regenerate, attachment, continueIncomplete, submission);
+    if (!fromVoice || !sent || !sent.reply?.voiceReply || !sent.reply.text.trim() || sent.reply.imageGeneration || !chat.model?.voice || document.hidden ||
         overlayRef.current) return sent;
     const { voice: selectedVoice, voiceAutoplay } = voicePreferences.current;
     if (voiceAutoplay === "voice") {
-      void voice.play(sent.reply.id, sent.reply.text, selectedVoice);
+      void voice.play(sent.conversationId, sent.reply.id, sent.reply.text, selectedVoice, true);
     }
     return sent;
   }
 
+  function readVoice(message: Message) {
+    if (!chat.activeId || !message.voiceReply || message.role !== "assistant" || message.status !== "completed" ||
+        message.imageGeneration || !message.text.trim()) return;
+    void voice.play(chat.activeId, message.id, message.text, voicePreferences.current.voice, Boolean(chat.token && chat.model?.voice));
+  }
+
   function submit() {
-    if (!canSend || !hasDraft) return;
+    if (!canSend || !hasDraft || budget?.blocked) return;
     const value = draft;
     const attachment = attachmentDraft;
     const revision = draftRevision.current;
-    setDraft(emptyDraft);
-    setAttachmentDraft(null);
     setActionError("");
-    void sendMessage(value.text, false, attachment ?? undefined, value.fromVoice).then((sent) => {
-      if (!sent && draftRevision.current === revision) {
-        setDraft((current) => current.text ? current : value);
-        setAttachmentDraft((current) => current ?? attachment);
-      }
-    });
+    void sendMessage(value.text, false, attachment ?? undefined, value.fromVoice, false, { key: slotKey, value, accepted(id) {
+      const sameView = draftRevision.current === revision;
+      void drafts.accepted(slotKey, value, sameView ? draftKey(id) : slotKey);
+      if (sameView) setAttachmentDraft(current => current === attachment ? null : current);
+    } });
   }
 
   function suggest(text: string) {
@@ -392,10 +441,15 @@ export default function App() {
   const activeRun = chat.busyId !== null && (chat.busyId === chat.activeId || (chat.activeId === null && uploading));
   const draftImage = attachmentDraft && "image" in attachmentDraft ? attachmentDraft : null;
   const draftDocument = attachmentDraft && "document" in attachmentDraft ? attachmentDraft.document : null;
+  const instructions = chat.conversations.find(item => item.id === chat.activeId)?.customInstructions ?? chat.preferences.customInstructions;
+  const capacity = useMemo(() => chat.model && !chat.busyId && !chat.loadingHistory
+    ? composerCapacity(chat.messages, chat.model, { image: draftImage?.image, document: draftDocument ?? undefined, customInstructions: instructions })
+    : undefined, [chat.model, chat.messages, chat.busyId, chat.loadingHistory, draftImage, draftDocument, instructions]);
+  const budget = capacity && composerBudget(capacity, attachmentPrompt(draft.text, Boolean(draftImage), Boolean(draftDocument)));
   const incompatible = Boolean((draftImage && !chat.model?.vision) || (draftDocument && !chat.model?.files));
   const speechLoading = Boolean(voice.playback && !voice.playback.url);
   const awaitingReply = Boolean(chat.messages[chat.messages.length - 1]?.resumeRequestId);
-  const canSend = Boolean(chat.config && chat.model && !chat.busyId && !chat.loadingHistory && !chat.contextFull &&
+  const canSend = Boolean(draftSlot.ready && chat.config && chat.model && !chat.busyId && !chat.loadingHistory && !chat.contextFull &&
     !preparing && !incompatible && !voice.capture && !speechLoading && !awaitingReply);
   const canRecord = !chat.busyId && !chat.loadingHistory && !chat.contextFull && !preparing && !speechLoading && !awaitingReply;
   const hasDraft = Boolean(draft.text.trim() || attachmentDraft);
@@ -461,7 +515,12 @@ export default function App() {
     );
   }
 
-  if (!chat.token) return <Pairing pair={chat.pair} />;
+  if (!chat.token) return <>
+    <Pairing pair={chat.pair} exportLocal={chat.conversations.length && Capacitor.getPlatform() === "android"
+      ? () => setOverlay("rescue") : undefined} />
+    {renderPanel("rescue", <BackupPanel close={() => setOverlay(null)} save={storage.exportBackup}
+      setBusy={(value) => { backupRunning.current = value; }} />)}
+  </>;
 
   return (
     <main className="chat-app">
@@ -527,6 +586,9 @@ export default function App() {
       )}
 
       <ChatContent
+        selectedMessage={selectedMessage}
+        selectMessage={setSelectedMessage}
+        messageTarget={messageTarget}
         messages={chat.messages}
         conversationId={chat.activeId}
         phase={chat.phase}
@@ -537,16 +599,25 @@ export default function App() {
         token={chat.token}
         imageReady={Boolean(chat.model?.chatImageGeneration)}
         searchReady={searchEnabled}
-        playback={chat.model?.voice ? voice.playback : null}
+        playback={voice.playback}
+        receipts={voice.receipts}
+        replay={voice.replay}
+        canSynthesizeVoice={Boolean(chat.token && chat.model?.voice && !voice.capture && navigator.onLine)}
+        readVoice={readVoice}
         stopPlayback={voice.stopSpeech}
         suggest={suggest}
         openImage={(image, generated) => { setViewImage({ image, generated }); setOverlay("image"); }}
+        openDetails={details => { setReplyDetails(details); setOverlay("reply-details"); }}
         openModels={() => { if (chat.config && !chat.busyId) setOverlay("models"); }}
         regenerate={(prompt) => void sendMessage(prompt, true)}
+        stopReply={chat.stop}
+        editLastQuestion={text => { voice.stopSpeech(); void chat.editLastQuestion(text); }}
         continueReply={() => void sendMessage("请接着上一条回复继续写。", false, undefined, false, true)}
       />
 
       <div className="composer-area">
+        <IncomingShare receive={receiveShare} disabled={!draftSlot.ready || chat.loadingHistory || chat.contextFull || preparing || Boolean(voice.capture || chat.busyId)}
+          hasAttachment={Boolean(attachmentDraft)} />
         {error && (
           <div className={actionError ? "composer-banner error" : "composer-banner"} role="status">
             <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
@@ -649,12 +720,12 @@ export default function App() {
             value={draft.text}
             onChange={(event) => {
               const text = event.currentTarget.value;
-              setDraft({ text, fromVoice: Boolean(text.trim()) && draft.fromVoice });
+              setDraft({ ...draft, text, fromVoice: Boolean(text.trim()) && draft.fromVoice });
             }}
             onPaste={handlePaste}
             rows={1}
-            maxLength={16400}
-            disabled={chat.contextFull || unavailableModel}
+            maxLength={maxTextPartLength}
+            disabled={!draftSlot.ready || chat.contextFull || unavailableModel}
             placeholder={composerPlaceholder}
             aria-label="输入消息"
             enterKeyHint="enter"
@@ -666,6 +737,8 @@ export default function App() {
             }}
           />
 
+          {draftSlot.problem && <p className="composer-budget" role="status">本机草稿读写失败，请先复制保留文字。</p>}
+          {!chat.contextFull && budget?.hint && <p className="composer-budget" role="status">{budget.hint}</p>}
           <div className="composer-actions">
             <div className="composer-tools">
               {accepts && (
@@ -724,9 +797,6 @@ export default function App() {
             </div>
 
             <div className="composer-right">
-              {draft.text.length > 12000 && (
-                <span className="char-count" aria-live="polite">{draft.text.length}/16400</span>
-              )}
               {chat.model?.voice && (
                 <button
                   className={voice.capture === "recording" ? "tool-icon-btn voice-mic recording" : "tool-icon-btn voice-mic"}
@@ -744,7 +814,7 @@ export default function App() {
                   <Square size={15} fill="currentColor" />
                 </button>
               ) : (
-                <button className="send-button" type="submit" aria-label="发送消息" title="发送消息" disabled={!canSend || !hasDraft}>
+                <button className="send-button" type="submit" aria-label="发送消息" title="发送消息" disabled={!canSend || !hasDraft || budget?.blocked}>
                   <ArrowUp size={20} strokeWidth={2.3} />
                 </button>
               )}
@@ -783,7 +853,7 @@ export default function App() {
             void chat.chooseReasoning(effort).catch((error) => { setActionError(errorText(error)); close(); });
           }}
           startNewChat={() => {
-            discardDraft();
+            resetComposerMedia();
             act(() => chat.select(null), "models");
           }}
           close={close}
@@ -877,8 +947,9 @@ export default function App() {
           confirmLabel="确认删除"
           close={() => setOverlay("manage")}
           confirm={() => act(async () => {
+            const revision = draftRevision.current;
             await chat.remove(managed.id);
-            if (chat.activeId === managed.id) discardDraft();
+            if (chat.activeId === managed.id && revision === draftRevision.current) resetComposerMedia();
           }, "history")}
         />,
       )}
@@ -888,7 +959,7 @@ export default function App() {
           description="这台设备上的所有对话历史与本地图片、文件都将被清空，操作后无法恢复。"
           confirmLabel="确认清空"
           close={() => setOverlay("settings")}
-          confirm={() => act(async () => { await chat.clear(); discardDraft(); })}
+          confirm={() => act(async () => { await chat.clear(); resetComposerMedia(); })}
         />,
       )}
       {renderPanel("disconnect",
@@ -897,13 +968,16 @@ export default function App() {
           description="解除后将退出当前连接，下次使用时需要向家人索取新的配对码。"
           confirmLabel="确认解除"
           close={() => setOverlay("settings")}
-          confirm={() => act(async () => { await chat.disconnect(); discardDraft(); })}
+          confirm={() => act(async () => { await chat.disconnect(); resetComposerMedia(); })}
         />,
       )}
+      {replyDetails && renderPanel("reply-details", <ReplyDetailsPanel details={replyDetails} close={close} />)}
       {viewImage && renderPanel("image",
         <ImageLightbox {...viewImage} close={close}
+          ask={chat.model?.vision && canSend && !viewImage.jpeg
+            ? () => void selectImageForDraft(viewImage.image, viewImage.generated) : undefined}
           edit={chat.model?.imageEditing && canSend && !viewImage.jpeg
-            ? () => void selectImageForEdit(viewImage.image, viewImage.generated) : undefined} />,
+            ? () => void selectImageForDraft(viewImage.image, viewImage.generated) : undefined} />,
       )}
     </main>
   );

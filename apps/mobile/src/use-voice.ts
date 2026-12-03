@@ -5,16 +5,34 @@ import { synthesize, transcribe } from "./api";
 import { createId } from "./chat-model";
 import { errorText } from "./use-chat";
 import { startRecording } from "./voice-recording";
+import { conversationVoices, onVoiceCacheClearing, recordedAudio, saveVoice, subscribeVoiceCache, voiceDigest } from "./voice-cache";
+import type { VoiceReceipt } from "./voice-cache";
 
 type Recording = { controller: AbortController; timer?: ReturnType<typeof setTimeout>; finish?: () => Promise<Blob> };
-export type Playback = { id: string; truncated: boolean; url?: string };
+export type Playback = { id: string; truncated: boolean; url?: string; replaying?: boolean };
 export const voicePreviewId = "voice-preview";
 
-export function useVoice(token: string | null, onTranscript: (text: string) => void, onError: (message: string) => void) {
+export function useVoice(token: string | null, conversationId: string | null, onTranscript: (text: string) => void, onError: (message: string) => void) {
   const recording = useRef<Recording | null>(null);
-  const speech = useRef<{ id: string; abort?: AbortController; url?: string } | null>(null);
+  const speech = useRef<{ id: string; conversationId?: string; abort?: AbortController; url?: string } | null>(null);
   const [capture, setCapture] = useState<"requesting" | "recording" | "transcribing" | null>(null);
   const [playback, setPlayback] = useState<Playback | null>(null);
+  const [receipts, setReceipts] = useState<Map<string, VoiceReceipt>>(new Map());
+
+  useEffect(() => {
+    let revision = 0;
+    setReceipts(new Map());
+    if (!conversationId) return;
+    const refresh = () => {
+      const current = ++revision;
+      void conversationVoices(conversationId).then((items) => {
+        if (revision === current) setReceipts(new Map(items.map((item) => [item.id, item])));
+      }).catch(() => undefined);
+    };
+    const unsubscribe = subscribeVoiceCache(refresh);
+    refresh();
+    return () => { revision++; unsubscribe(); };
+  }, [conversationId]);
 
   const cancelRecording = useCallback(() => {
     const run = recording.current;
@@ -34,6 +52,9 @@ export function useVoice(token: string | null, onTranscript: (text: string) => v
   }, []);
 
   useEffect(() => {
+    const unsubscribe = onVoiceCacheClearing(id => {
+      if (id === undefined || speech.current?.conversationId === id) stopSpeech();
+    });
     const onVisibility = () => {
       if (document.hidden) {
         cancelRecording();
@@ -42,6 +63,7 @@ export function useVoice(token: string | null, onTranscript: (text: string) => v
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
       cancelRecording();
       stopSpeech();
@@ -86,29 +108,49 @@ export function useVoice(token: string | null, onTranscript: (text: string) => v
     }
   }
 
-  async function play(id: string, script: string, voice: Voice) {
-    if (!token || recording.current) return;
+  async function play(threadId: string, id: string, script: string, voice: Voice, allowSynthesis: boolean, saved?: VoiceReceipt) {
+    if (recording.current || document.hidden) return;
     const text = script.trim();
     if (!text) return;
-    if (speech.current?.id === id) { stopSpeech(); return; }
+    if (speech.current?.id === id) return;
     stopSpeech();
     onError("");
     const abort = new AbortController();
-    const run: NonNullable<typeof speech.current> = { id, abort };
+    const run: NonNullable<typeof speech.current> = { id, conversationId: threadId, abort };
     const truncated = text.length > voiceMaxText;
     speech.current = run;
-    setPlayback({ id, truncated });
+    setPlayback({ id, truncated, replaying: Boolean(saved) });
     try {
       const limit = text.slice(0, voiceMaxText).replace(/[\uD800-\uDBFF]$/, "");
-      const audio = await synthesize({ requestId: createId(), text: limit, voice }, token, abort.signal);
+      const receipt = { id, conversationId: threadId, voice, digest: await voiceDigest(script) };
+      if (saved && (receipt.digest !== saved.digest || threadId !== saved.conversationId)) {
+        throw new Error("这条回复已更新。");
+      }
+      // Playback reuses the recorded voice even if the user picked another voice for future replies.
+      let audio = await recordedAudio({ ...receipt, voice: saved?.voice }).catch(() => {
+        throw new Error("无法读取本机朗读，请检查设备存储后重试。");
+      });
+      if (speech.current !== run) return;
+      if (!audio) {
+        if (saved || !allowSynthesis || !token || !navigator.onLine) throw new Error("本机还没有这段朗读，可在联网后使用支持语音的助手生成。");
+        audio = await synthesize({ requestId: createId(), text: limit, voice }, token, abort.signal);
+        if (speech.current !== run) return;
+        await saveVoice(receipt, audio, abort.signal).catch(() => {
+          if (speech.current === run) onError("朗读已生成，但未能保存在本机。");
+        });
+      }
       if (speech.current !== run) return;
       run.url = URL.createObjectURL(audio);
-      setPlayback({ id, truncated, url: run.url });
+      setPlayback({ id, truncated, url: run.url, replaying: Boolean(saved) });
     } catch (error) {
       if (speech.current !== run) return;
       stopSpeech();
       onError(errorText(error));
     }
+  }
+
+  function replay(receipt: VoiceReceipt, text: string) {
+    return play(receipt.conversationId, receipt.id, text, receipt.voice, false, receipt);
   }
 
   function preview(voice: Voice) {
@@ -123,5 +165,5 @@ export function useVoice(token: string | null, onTranscript: (text: string) => v
     setPlayback({ id: voicePreviewId, url, truncated: false });
   }
 
-  return { capture, record, finish, cancelRecording, playback, play, preview, stopSpeech };
+  return { capture, record, finish, cancelRecording, playback, play, preview, stopSpeech, receipts, replay };
 }

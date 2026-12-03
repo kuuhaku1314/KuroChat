@@ -199,11 +199,13 @@ export async function dailyUsage(db: D1Database, deviceId: string, now: number) 
       (SELECT COUNT(*) FROM requests WHERE image_day_utc = ? AND device_id = ?) AS imageRequestCount,
       COUNT(CASE WHEN is_voice = 1 THEN 1 END) AS voiceRequestCount,
       COALESCE(SUM(CASE WHEN kind = 'chat' AND is_voice = 0 THEN COALESCE(actual_units, reserved_units) ELSE 0 END), 0) AS usedUnits,
-      COALESCE(SUM(CASE WHEN kind = 'chat' AND is_voice = 0 AND status <> 'completed' THEN reserved_units ELSE 0 END), 0) AS pendingUnits
+      COALESCE(SUM(CASE WHEN kind = 'chat' AND is_voice = 0 AND status <> 'completed' THEN reserved_units ELSE 0 END), 0) AS pendingUnits,
+      COALESCE(SUM(CASE WHEN kind = 'chat' AND is_voice = 0 AND status = 'running' AND lease_expires_at > ? THEN reserved_units ELSE 0 END), 0) AS inFlightUnits
     FROM requests WHERE day_utc = ? AND device_id = ?
-  `).bind(dayUtc, deviceId, dayUtc, deviceId).first<{
-    requestCount: number; imageRequestCount: number; voiceRequestCount: number; usedUnits: number; pendingUnits: number;
+  `).bind(dayUtc, deviceId, now, dayUtc, deviceId).first<{
+    requestCount: number; imageRequestCount: number; voiceRequestCount: number; usedUnits: number; pendingUnits: number; inFlightUnits: number;
   }>();
   if (!result) throw new Error("Usage aggregate was unavailable");
-  return { dayUtc, ...result, dailyImages: dailyImagesPerDevice, dailyVoice: dailyVoicePerDevice };
+  return { dayUtc, ...result, unconfirmedUnits: result.pendingUnits - result.inFlightUnits,
+    dailyImages: dailyImagesPerDevice, dailyVoice: dailyVoicePerDevice };
 }

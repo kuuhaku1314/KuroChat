@@ -13,7 +13,7 @@ import { createGeminiFiles, geminiFileInput } from "./gemini-files.ts";
 import { geminiGrounding } from "./gemini-grounding.ts";
 import { editImageFunction } from "./image-edit.ts";
 import type { GroundingMetadata } from "./gemini-grounding.ts";
-import { combineUsage, continuationReservation, maxProviderEventChars, ProviderError } from "./provider.ts";
+import { combineUsage, continuationReservation, initialUsage, maxProviderEventChars, ProviderError } from "./provider.ts";
 import type { ChatProvider, ResolvedDocument } from "./provider.ts";
 import { titleInstructions, titleOutputLimit, titleSchema } from "./title-prompt.ts";
 
@@ -223,7 +223,7 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
       let searchRequested = false;
       let localCalls = 0;
       let visibleLength = 0;
-      let usage: Usage | undefined = { inputTokens: 0, outputTokens: 0 };
+      let usage: Usage | undefined = initialUsage;
       for (;;) {
         const functions = [
           ...(!retryImage && localCalls < maxAssistantToolRounds ? localFunctions : []),
@@ -251,12 +251,12 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
         let result;
         try { result = yield* readTurn(response, messageId, searchRequested, signal); }
         catch (error) {
-          if (error instanceof ProviderError && usage && error.usage) {
+          if (error instanceof ProviderError) {
             throw new ProviderError(error.code, error.message, error.retryable, combineUsage(usage, error.usage));
           }
           throw error;
         }
-        usage = usage && combineUsage(usage, result.usage);
+        usage = combineUsage(usage, result.usage);
         const calls = result.parts.flatMap(({ functionCall }) => functionCall ? [functionCall] : []);
         if (searchRequested) {
           const grounded = geminiGrounding(result.grounding, result.text, visibleLength);
@@ -303,21 +303,21 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
               }, sandboxSignal, true);
               if (!response.ok) {
                 await response.body?.cancel();
-                throw geminiFailure(response.status);
+                throw geminiFailure(response.status, initialUsage);
               }
               execution = yield* readTurn(response, messageId, true, sandboxSignal, geminiSandboxEventChars);
-              usage = usage && combineUsage(usage, execution.usage);
+              usage = combineUsage(usage, execution.usage);
               outcome = execution.parts.findLast((part) => part.codeExecutionResult?.outcome &&
                 part.codeExecutionResult.outcome !== "OUTCOME_UNSPECIFIED")?.codeExecutionResult;
               if (outcome) break;
             }
           } catch (error) {
             if (sandboxSignal.reason?.name === "TimeoutError") {
-              throw new ProviderError("GENERATION_TIMEOUT", "Gemini Python 执行超时，请重试。", true, usage);
+              throw new ProviderError("GENERATION_TIMEOUT", "Gemini Python 执行超时，请重试。", true);
             }
             if (error instanceof ProviderError) {
               throw new ProviderError(error.code, error.message, error.retryable,
-                usage && error.usage ? combineUsage(usage, error.usage) : usage ?? error.usage);
+                combineUsage(usage, error.usage));
             }
             throw error;
           }

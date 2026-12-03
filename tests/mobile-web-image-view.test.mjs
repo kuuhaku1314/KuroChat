@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { transformSync } from "esbuild";
@@ -8,6 +8,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 // Load the real React components with the same automatic JSX runtime used by Vite.
 const jsxHook = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.startsWith("./") && context.parentURL?.includes("/apps/mobile/src/") && !/\.\w+$/.test(specifier)) {
+      for (const ext of [".ts", ".tsx"]) {
+        const url = new URL(specifier + ext, context.parentURL);
+        if (existsSync(url)) return { shortCircuit: true, url: url.href };
+      }
+    }
+    return next(specifier, context);
+  },
   load(url, context, nextLoad) {
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
     const source = readFileSync(new URL(url), "utf8");
@@ -15,6 +24,7 @@ const jsxHook = registerHooks({
   },
 });
 const { WebImageResults, WebImageCard } = await import("../apps/mobile/src/WebImageResults.tsx");
+const { ChatContent } = await import("../apps/mobile/src/ChatContent.tsx");
 jsxHook.deregister();
 
 const result = {
@@ -24,6 +34,46 @@ const result = {
   caption: "山上的猫",
 };
 const render = (Component, props) => renderToStaticMarkup(createElement(Component, props));
+
+test("only the latest reply and the selected message show contextual actions, including past image search replies", () => {
+  const messages = ["user", "assistant", "user", "assistant"].map((role, index) => ({
+    id: String(index), role, status: "completed", text: "消息" + index, createdAt: new Date(2025, 2, 1, index, 5).getTime(),
+    ...(role === "assistant" ? { details: { usage: { inputTokens: 9, outputTokens: 4 } } } : {}),
+  }));
+  messages[1].webImages = [result];
+  const actions = selectedMessage => {
+    const html = render(ChatContent, { messages, conversationId: "thread", selectedMessage, receipts: new Map(), ready: true });
+    const visibleTimes = [...html.matchAll(/<time\b[^>]*>(\d{2}:\d{2})<\/time>/g)].map(match => match[1]);
+    assert.deepEqual(visibleTimes, selectedMessage === null ? [] : [`0${selectedMessage}:05`]);
+    return ["复制这条消息", "编辑最后一条提问", "复制回复", "更多操作", "重新生成"].map(label =>
+      html.split(`aria-label="${label}"`).length - 1);
+  };
+  assert.deepEqual(actions(null), [0, 0, 1, 1, 1]);
+  assert.deepEqual(actions("0"), [1, 0, 1, 1, 1]);
+  assert.deepEqual(actions("1"), [0, 0, 2, 2, 1]);
+  assert.deepEqual(actions("2"), [1, 1, 1, 1, 1]);
+  assert.deepEqual(actions("3"), [0, 0, 1, 1, 1]);
+});
+
+test("completed and retained replies use the same citation numbering alongside a plain-text stream", () => {
+  const user = { id: "q", role: "user", status: "completed", text: "Find sources", createdAt: 1 };
+  const reply = {
+    id: "a", role: "assistant", status: "completed", text: "Cat Moon Cat", createdAt: 2,
+    citations: [
+      { title: "Cat", url: "https://example.com/cat", range: { start: 0, end: 3 } },
+      { title: "Moon", url: "https://example.com/moon", range: { start: 4, end: 8 } },
+      { title: "Cat", url: "https://example.com/cat", range: { start: 9, end: 12 } },
+    ],
+  };
+  const stream = { ...reply, id: "stream", status: "streaming", text: "**partial**", citations: [] };
+  for (const messages of [[user, reply, { ...user, id: "q2" }, stream], [user, { ...stream, replacing: { user, reply } }]]) {
+    const html = render(ChatContent, { messages, conversationId: "thread", ready: true, receipts: new Map() });
+    assert.deepEqual([...html.matchAll(/class="citation-link"[^>]*>(\d+)<\/a>/g)].map(m => m[1]), ["1", "2", "1"]);
+    const sources = html.split('aria-label="参考来源"')[1].split("</section>")[0];
+    assert.deepEqual([...sources.matchAll(/href="([^"]+)"/g)].map(m => m[1]), ["https://example.com/cat", "https://example.com/moon"]);
+    assert.match(html, /class="markdown live-text">\*\*partial\*\*/);
+  }
+});
 
 test("search results start expanded with up to three validated, lazily loaded images", () => {
   const images = [0, 1, 2, 3].map((index) => ({

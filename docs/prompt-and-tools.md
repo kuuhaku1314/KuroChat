@@ -16,7 +16,9 @@ KuroChat 在网关组装模型请求。聊天提示词约定回答语言、格�
 2. 网关检查设备授权、上下文长度和附件归属，然后组装供应商请求。OpenAI Responses 的第一条输入是应用的 `developer` 指令，随后是用户偏好和对话。Gemini 聊天使用 `streamGenerateContent` 的 `systemInstruction` 和 `contents`，偏好放在首条用户消息中。[OpenAI 适配器](../apps/gateway/src/openai.ts) · [Gemini 适配器](../apps/gateway/src/gemini.ts)
 3. 模型请求工具时，网关根据工具名称、参数、能力和剩余额度决定是否执行。需要模型继续回答时，适配器把这一轮原始调用与结果配对后继续请求，保留该供应商在本轮返回的签名或推理项。App 接收 KuroChat 的状态、正文、图片和完成事件。[事件定义](../packages/protocol/src/index.ts)
 
-会话首条消息发送后，模型保持固定，推理档位仍可调整。OpenAI 适配器保留模型的基础档位，在发生变化的用户轮次前插入 `configuration_update`，后续重放历史时保持其位置。相同的工具定义、偏好和历史顺序有助于复用前缀。更换工具集或重传到期附件可能缩短可复用的前缀。需要检查实际命中量时，读取 `done.usage.cachedInputTokens`。供应商返回写入统计时还会有 `cacheWriteInputTokens`。[OpenAI 请求与用量映射](../apps/gateway/src/openai.ts)
+会话首条消息发送后，模型保持固定，推理档位仍可调整。OpenAI 适配器保留模型的基础档位，在发生变化的用户轮次前插入 `configuration_update`，后续重放历史时保持其位置。相同的工具定义、偏好和历史顺序有助于复用前缀。更换工具集或重传到期附件可能缩短可复用的前缀。[OpenAI 请求组装](../apps/gateway/src/openai.ts)
+
+`done.usage.cachedInputTokens` 表示已计入输入的缓存命中量，`cacheWriteInputTokens` 表示供应商报告的缓存写入量。一次回复可能因调用工具而产生多次模型请求。网关分别汇总这两项，某项缺少完整数据时便省略该字段。消息详情中的「未提供」表示无法确定命中量，`0` 表示已确认零命中。[多次请求的用量汇总](../apps/gateway/src/provider.ts)
 
 ## 时间和计算
 

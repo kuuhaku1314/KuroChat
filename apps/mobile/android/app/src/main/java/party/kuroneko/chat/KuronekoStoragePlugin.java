@@ -56,6 +56,7 @@ public class KuronekoStoragePlugin extends Plugin {
     public void load() {
         database = new LocalDatabase(getContext().getApplicationContext());
         backup = new ChatBackup(database, getContext().getFilesDir(), getContext().getCacheDir());
+        backup.clearPreview();
     }
 
     @PluginMethod
@@ -186,15 +187,31 @@ public class KuronekoStoragePlugin extends Plugin {
     @PluginMethod
     public void exportBackup(PluginCall call) {
         String date = new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date());
-        pickFile(call, DownloadFiles.createDocument("KuroChat-" + date + ".zip", "application/zip"), "exportBackupResult");
+        String prefix = call.getBoolean("textOnly", false) ? "KuroChat-text-" : "KuroChat-";
+        pickFile(call, DownloadFiles.createDocument(prefix + date + ".zip", "application/zip"), "exportBackupResult");
     }
 
     @PluginMethod
-    public void importBackup(PluginCall call) {
+    public void previewBackup(PluginCall call) {
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         picker.setType("*/*");
         picker.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
         pickFile(call, picker, "importBackupResult");
+    }
+
+    @PluginMethod
+    public void confirmImport(PluginCall call) {
+        try {
+            call.resolve(JSObject.fromJSONObject(backup.confirmImport(call.getString("previewId"))));
+        } catch (Exception error) {
+            call.reject(error instanceof ChatBackup.Failure ? error.getMessage() : "恢复失败，请检查备份文件和设备剩余空间。");
+        }
+    }
+
+    @PluginMethod
+    public void discardImport(PluginCall call) {
+        backup.discardImport(call.getString("previewId"));
+        call.resolve();
     }
 
     private void pickFile(PluginCall call, Intent picker, String callback) {
@@ -235,12 +252,12 @@ public class KuronekoStoragePlugin extends Plugin {
                 if (export) {
                     try (OutputStream output = resolver.openOutputStream(uri, "w")) {
                         if (output == null) throw new IOException();
-                        summary = backup.exportTo(output);
+                        summary = backup.exportTo(output, call.getBoolean("textOnly", false));
                     }
                 } else {
                     try (InputStream input = resolver.openInputStream(uri)) {
                         if (input == null) throw new IOException();
-                        summary = backup.restoreFrom(input);
+                        summary = backup.prepareImport(input);
                     }
                 }
                 call.resolve(JSObject.fromJSONObject(summary));

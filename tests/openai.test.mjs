@@ -625,19 +625,21 @@ test("a rejected original retries only its corresponding thumbnail and keeps the
   assert.equal(events.at(-1).data.usage.inputTokens, 14);
 });
 
-test("a streaming image-download failure retries a thumbnail once before any visible answer and counts reported usage", async () => {
-  let requests = 0;
-  const provider = createOpenAIProvider(fixtureKey, modelId, async (_url, init) => {
-    if (++requests === 1) return finishSearch([inspectCall([1])]);
-    if (requests === 2) return fixtureStream({ type: "response.failed", response: {
-      error: { code: "invalid_image_url", message: "Could not download the image" }, usage: { input_tokens: 2, output_tokens: 0 },
-    } });
-    assert.equal(JSON.parse(init.body).input.at(-1).output[1].image_url, webImageRefs[0].thumbnailUrl);
-    return finishSearch([]);
-  }, true);
-  const events = await Array.fromAsync(provider.generate(inspectionJob("off"), new AbortController().signal));
-  assert.equal(requests, 3);
-  assert.deepEqual(events.at(-1).data.usage, { inputTokens: 16, outputTokens: 4 });
+test("a streaming image-download failure retries once and preserves missing usage through the final round", async () => {
+  for (const failedUsage of [{ input_tokens: 2, output_tokens: 0 }, undefined]) {
+    let requests = 0;
+    const provider = createOpenAIProvider(fixtureKey, modelId, async (_url, init) => {
+      if (++requests === 1) return finishSearch([inspectCall([1])]);
+      if (requests === 2) return fixtureStream({ type: "response.failed", response: {
+        error: { code: "invalid_image_url", message: "Could not download the image" }, usage: failedUsage,
+      } });
+      assert.equal(JSON.parse(init.body).input.at(-1).output[1].image_url, webImageRefs[0].thumbnailUrl);
+      return finishSearch([]);
+    }, true);
+    const events = await Array.fromAsync(provider.generate(inspectionJob("off"), new AbortController().signal));
+    assert.equal(requests, 3);
+    assert.deepEqual(events.at(-1).data.usage, failedUsage ? { inputTokens: 16, outputTokens: 4 } : undefined);
+  }
 });
 
 test("a temporary reservation failure is retryable and preserves the first model turn", async () => {

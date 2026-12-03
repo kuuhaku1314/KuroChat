@@ -158,6 +158,8 @@ export type DeviceUsage = {
   requestCount: number;
   usedUnits: number;
   pendingUnits: number;
+  inFlightUnits?: number;
+  unconfirmedUnits?: number;
   dailyRequests: number;
   dailyUnits: number;
   imageRequestCount: number;

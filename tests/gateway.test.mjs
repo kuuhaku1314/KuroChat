@@ -7,7 +7,7 @@ import { maxDocumentBytes } from "@kuroneko/protocol/documents";
 import { imageChunkBytes } from "@kuroneko/protocol/images";
 import { readEvents } from "@kuroneko/protocol/sse";
 import app from "../apps/gateway/src/app.ts";
-import { extendChatReservation, issuePairCode, reserve } from "../apps/gateway/src/repository.ts";
+import { dailyUsage, extendChatReservation, issuePairCode, reserve, settle } from "../apps/gateway/src/repository.ts";
 
 let platform;
 const tasks = new Set();
@@ -1589,4 +1589,19 @@ test("expired generation leases free the slot while their reserved usage remains
   const usage = await (await call("/v1/usage", { token })).json();
   assert.equal(usage.requestCount, 2);
   assert.equal(usage.pendingUnits, 200);
+  const asOfNoon = await dailyUsage(db, deviceId, now);
+  assert.deepEqual([asOfNoon.inFlightUnits, asOfNoon.unconfirmedUnits], [100, 100]);
+});
+
+test("unknown reservations and confirmed usage remain distinct after settlement", async () => {
+  const { deviceId } = await pair();
+  const db = platform.env.DB;
+  const now = Date.now();
+  for (const usage of [undefined, { inputTokens: 14, cachedInputTokens: 10, outputTokens: 2 }]) {
+    const requestId = crypto.randomUUID();
+    assert.equal(await reserve(db, { deviceId, modelKey: "mock", requestId, now, units: 100, globalUnits: 2000 }), "reserved");
+    await settle(db, deviceId, requestId, usage);
+  }
+  const daily = await dailyUsage(db, deviceId, now);
+  assert.deepEqual([daily.usedUnits, daily.pendingUnits, daily.inFlightUnits, daily.unconfirmedUnits], [116, 100, 0, 100]);
 });

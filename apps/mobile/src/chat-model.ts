@@ -22,6 +22,7 @@ export type Conversation = {
   reasoningEffort?: ReasoningEffort;
 };
 export type Message = {
+  details?: import("./message-details").ReplyDetails;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -30,6 +31,7 @@ export type Message = {
   createdAt: number;
   image?: ChatImage;
   imageGeneration?: boolean;
+  voiceReply?: boolean;
   // Null identifies a non-web image operation. Older replies have no record of the source.
   webImageEdit?: WebImageEditRecipe | null;
   document?: ChatDocument;
@@ -39,6 +41,10 @@ export type Message = {
   searchSuggestionsHtml?: string;
   reasoningEffort?: ReasoningEffort;
   resumeRequestId?: string;
+  finishReason?: "stop" | "length";
+  cancelRequested?: boolean;
+  /** In-memory view of the committed turn while a replacement is in flight. */
+  replacing?: { user: Message; reply: Message };
 };
 export type Preferences = {
   theme: "system" | "light" | "dark";
@@ -57,6 +63,10 @@ export const defaultPreferences: Preferences = {
 
 export const initialTitle = (text: string) => Array.from(text.trim().replace(/\s+/g, " ")).slice(0, 28).join("");
 export const liveSearchHistoryNotice = "Gemini 联网回复和来源仅在本次打开的对话中显示。";
+
+export function retainedReply(previous: Message, attempt: Message, reason: string): Message {
+  return { ...previous, error: reason, details: { ...previous.details, failedAttempt: attempt.details } };
+}
 
 export function createId() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -145,5 +155,35 @@ export function buildContext(
   if (inputUnits > textContextLimit(model.maxInputBytes, attachmentUnits)) {
     throw new ContextLimitError("附件和聊天上下文合计超出上限，请拆小文件或新建对话。");
   }
-  return { messages, inputUnits, attachments, omittedImages, omittedDocuments, webImageReferences };
+  return { messages, inputUnits, textLimit: textContextLimit(model.maxInputBytes, attachmentUnits),
+    attachments, omittedImages, omittedDocuments, webImageReferences };
+}
+
+export function attachmentPrompt(text: string, hasImage: boolean, hasDocument: boolean) {
+  return text.trim() || (hasDocument ? "请概括这份文件的主要内容。" : hasImage ? "请描述这张图片。" : "");
+}
+
+// The empty final user turn includes its own overhead. Only its UTF-8 text changes while typing.
+export function composerCapacity(previous: Message[], model: Model, options: Parameters<typeof buildContext>[3]) {
+  try {
+    const context = buildContext(previous, "", model, options);
+    return { available: context.textLimit - context.inputUnits, limit: context.textLimit,
+      unknownFileSize: context.attachments.some(item => "document" in item && item.document.inputTokens == null) };
+  } catch (error) {
+    if (!(error instanceof ContextLimitError)) throw error;
+    return { error: error.message };
+  }
+}
+
+export function composerBudget(capacity: ReturnType<typeof composerCapacity>, prompt: string) {
+  if (capacity.available === undefined) return { blocked: true, hint: capacity.error };
+  const text = prompt.trim();
+  const remaining = capacity.available - encoder.encode(text).byteLength;
+  if (remaining < 0 || text.length > maxTextPartLength) {
+    return { blocked: true, hint: "这条草稿超出当前会话预算，请缩短文字、移除附件或开启新对话。" };
+  }
+  const hints: string[] = [];
+  if (remaining <= capacity.limit * 0.2) hints.push(`本轮输入预算还可容纳 ${remaining.toLocaleString("zh-CN")} 字节文字。`);
+  if (capacity.unknownFileSize) hints.push("文件用量将在上传后核算。");
+  return { blocked: false, hint: hints.join("") };
 }

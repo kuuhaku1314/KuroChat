@@ -46,10 +46,11 @@ final class ChatBackup {
     private static final String[] CHATS = {"id", "title", "model_key", "created_at", "updated_at",
             "reasoning_effort", "custom_instructions"};
     private static final String[] MESSAGES = {"id", "conversation_id", "role", "text", "status", "error", "created_at",
-            "image_json", "citations_json", "document_json", "image_generation", "reasoning_effort"};
+            "image_json", "citations_json", "document_json", "image_generation", "reasoning_effort", "details_json", "finish_reason", "voice_reply"};
     private final LocalDatabase database;
     private final File files;
     private final File staging;
+    private String previewId;
 
     static final class Failure extends IOException {
         Failure(String message) { super(message); }
@@ -61,14 +62,21 @@ final class ChatBackup {
         this.staging = new File(cache, "kuroneko-backup-work");
     }
 
-    JSONObject exportTo(OutputStream destination) throws Exception {
+    JSONObject exportTo(OutputStream destination, boolean textOnly) throws Exception {
         SQLiteDatabase db = database.getReadableDatabase();
         Manifest manifest;
         db.beginTransaction();
         try {
             long[] budget = {MAX_MANIFEST};
             JSONArray chats = readRows(db, "conversations", CHATS, "rowid", budget);
-            JSONArray messages = readRows(db, "messages", MESSAGES, "ordinal", budget);
+            String[] columns = MESSAGES.clone();
+            if (textOnly) {
+                for (int i = 0; i < columns.length; i++) {
+                    if (columns[i].equals("image_json") || columns[i].equals("document_json")) columns[i] = "NULL AS " + columns[i];
+                    else if (columns[i].equals("image_generation")) columns[i] = "0 AS image_generation";
+                }
+            }
+            JSONArray messages = readRows(db, "messages", columns, "ordinal", budget);
             JSONObject root = new JSONObject().put("format", FORMAT).put("version", VERSION)
                     .put("conversations", chats).put("messages", messages)
                     .put("customInstructions", preferences(db).optString("customInstructions", ""));
@@ -87,7 +95,7 @@ final class ChatBackup {
             zip.closeEntry();
             for (Asset asset : manifest.assets.values()) {
                 File source = new File(files, asset.path);
-                if (!source.isFile()) throw new Failure("本机有附件原件缺失，无法完整导出备份。");
+                if (!source.isFile()) throw new Failure("本机有附件原件缺失。可改选「仅导出文字」保留聊天记录。");
                 long length = source.length();
                 asset.checkSize(length);
                 if (length > remaining) throw tooLarge();
@@ -103,8 +111,8 @@ final class ChatBackup {
         return new JSONObject().put("conversations", manifest.chats.length()).put("messages", manifest.messages.length());
     }
 
-    JSONObject restoreFrom(InputStream source) throws Exception {
-        deleteTree(staging);
+    synchronized JSONObject prepareImport(InputStream source) throws Exception {
+        clearPreview();
         if (!staging.mkdir()) throw new Failure("无法准备备份暂存空间。");
         File archive = new File(staging, "backup.zip");
         try {
@@ -112,21 +120,51 @@ final class ChatBackup {
                 copy(source, out, MAX_PACKED);
             }
             try (ZipFile zip = new ZipFile(archive)) {
-                ZipEntry index = zip.getEntry(MANIFEST);
-                if (index == null || index.getSize() < 1 || index.getSize() > MAX_MANIFEST) throw invalid();
-                ByteArrayOutputStream json = new ByteArrayOutputStream();
-                unpack(zip, index, json);
-                Manifest manifest = new Manifest(new JSONObject(json.toString("UTF-8")));
-                verifyEntries(zip, manifest, index.getSize());
-                return merge(zip, manifest);
+                Manifest manifest = readManifest(zip);
+                Set<String> newChats = newConversationIds(manifest);
+                int messages = 0;
+                for (int i = 0; i < manifest.messages.length(); i++) {
+                    if (newChats.contains(manifest.messages.getJSONObject(i).getString("conversation_id"))) messages++;
+                }
+                previewId = UUID.randomUUID().toString();
+                return new JSONObject().put("previewId", previewId).put("conversations", newChats.size())
+                        .put("messages", messages).put("skipped", manifest.chats.length() - newChats.size());
             }
         } finally {
-            deleteTree(staging);
+            if (previewId == null) clearPreview();
         }
     }
 
-    private JSONObject merge(ZipFile zip, Manifest manifest) throws Exception {
-        SQLiteDatabase db = database.getWritableDatabase();
+    synchronized JSONObject confirmImport(String id) throws Exception {
+        if (previewId == null || !previewId.equals(id)) throw new Failure("导入预览已失效，请重新选择备份文件。");
+        try (ZipFile zip = new ZipFile(new File(staging, "backup.zip"))) {
+            return merge(zip, readManifest(zip));
+        } finally {
+            clearPreview();
+        }
+    }
+
+    synchronized void discardImport(String id) {
+        if (previewId != null && previewId.equals(id)) clearPreview();
+    }
+
+    synchronized void clearPreview() {
+        previewId = null;
+        deleteTree(staging);
+    }
+
+    private static Manifest readManifest(ZipFile zip) throws Exception {
+        ZipEntry index = zip.getEntry(MANIFEST);
+        if (index == null || index.getSize() < 1 || index.getSize() > MAX_MANIFEST) throw invalid();
+        ByteArrayOutputStream json = new ByteArrayOutputStream();
+        unpack(zip, index, json);
+        Manifest manifest = new Manifest(new JSONObject(json.toString("UTF-8")));
+        verifyEntries(zip, manifest, index.getSize());
+        return manifest;
+    }
+
+    private Set<String> newConversationIds(Manifest manifest) throws Exception {
+        SQLiteDatabase db = database.getReadableDatabase();
         Set<String> existing = new HashSet<>();
         try (Cursor cursor = db.rawQuery("SELECT id FROM conversations", null)) {
             while (cursor.moveToNext()) existing.add(cursor.getString(0));
@@ -136,6 +174,12 @@ final class ChatBackup {
             String id = manifest.chats.getJSONObject(i).getString("id");
             if (!existing.contains(id)) newChats.add(id);
         }
+        return newChats;
+    }
+
+    private JSONObject merge(ZipFile zip, Manifest manifest) throws Exception {
+        SQLiteDatabase db = database.getWritableDatabase();
+        Set<String> newChats = newConversationIds(manifest);
 
         // Read and validate every entry before changing existing database or history.
         Map<String, File> staged = new HashMap<>();
@@ -267,8 +311,16 @@ final class ChatBackup {
                 timestamp(row, "created_at");
                 reasoning(row);
                 long generated = number(row, "image_generation", 1);
+                if (!row.has("voice_reply")) row.put("voice_reply", 0);
+                if (number(row, "voice_reply", 1) != 0 && user) throw invalid();
                 String citations = optionalText(row, "citations_json", 131_072);
                 if (citations != null) new JSONArray(citations);
+                String details = row.has("details_json") ? optionalText(row, "details_json", 8192) : null;
+                if (details == null) row.put("details_json", JSONObject.NULL);
+                else new JSONObject(details);
+                String finish = row.has("finish_reason") ? optionalText(row, "finish_reason", 8) : null;
+                if (finish == null) row.put("finish_reason", JSONObject.NULL);
+                else if (!finish.equals("stop") && !finish.equals("length")) throw invalid();
                 String image = optionalText(row, "image_json", 4096);
                 String document = optionalText(row, "document_json", 4096);
                 if ((image != null && document != null) || (!user && document != null) || (user && generated != 0)
@@ -372,7 +424,7 @@ final class ChatBackup {
                 for (int i = 0; i < columns.length; i++) {
                     Object value = cursor.isNull(i) ? JSONObject.NULL
                             : cursor.getType(i) == Cursor.FIELD_TYPE_INTEGER ? cursor.getLong(i) : cursor.getString(i);
-                    row.put(columns[i], value);
+                    row.put(cursor.getColumnName(i), value);
                 }
                 budget[0] -= row.toString().getBytes(StandardCharsets.UTF_8).length + 1L;
                 if (budget[0] < 0 || rows.length() >= MAX_ROWS) throw tooLarge();
