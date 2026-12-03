@@ -102,9 +102,9 @@ test("source-only replies offer the complete source list with other message acti
 
 test("the sources sheet lists every page in order, including different pages from the same site", () => {
   const sources = [
-    { title: "Cat", url: "https://example.com/cat" },
+    { title: "Cat", url: "https://example.com/cat", siteName: "Field Notes" },
     { title: "Moon", url: "https://example.com/moon" },
-    { title: "Sky", url: "https://sky.test/sky" },
+    { title: "Sky", url: "https://developer.mozilla.org/en-US/docs/Web" },
     { title: "Sun", url: "https://sun.test/sun" },
     { title: "Earth", url: "https://earth.test/earth" },
   ];
@@ -115,6 +115,8 @@ test("the sources sheet lists every page in order, including different pages fro
   assert.deepEqual([...html.matchAll(/href="([^"]+)"/g)].map(m => m[1]), sources.map(s => s.url));
   assert.deepEqual([...html.matchAll(/class="source-sheet-title">([^<]+)</g)].map(m => m[1]), sources.map(s => s.title));
   assert.deepEqual([...html.matchAll(/class="source-sheet-domain">([^<]+)</g)].map(m => m[1]), sources.map(s => new URL(s.url).hostname));
+  assert.match(html, /Field Notes<\/span>/);
+  assert.match(html, /MDN Web Docs<\/span>/);
   assert.doesNotMatch(html, /<img /);
 });
 

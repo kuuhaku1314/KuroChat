@@ -26,7 +26,7 @@ function SourceChip({ sources }: { sources: Citation[] }) {
   const open = useContext(SourceNavigation);
   const first = sources[0];
   if (!first) return null;
-  const label = sourceSiteLabel(first.url);
+  const label = sourceSiteLabel(first.url, first.siteName);
   const content = <><SourceMark site={label} className="source-monogram" />
     <span className="source-chip-name">{label}</span>{sources.length > 1 && <span>+{sources.length - 1}</span>}</>;
   return <><wbr />{open

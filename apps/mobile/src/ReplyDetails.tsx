@@ -29,8 +29,8 @@ function Diagnostics({ details }: { details: Details }) {
 
 export function SourcesPanel({ sources, close }: { sources: Citation[]; close(): void }) {
   return <Panel title="参考来源" handleOnly close={close}>
-    <ol className="source-sheet-list" aria-label="来源列表">{sources.map(({ url, title }) => {
-      const site = sourceSiteLabel(url);
+    <ol className="source-sheet-list" aria-label="来源列表">{sources.map(({ url, title, siteName }) => {
+      const site = sourceSiteLabel(url, siteName);
       const domain = sourceDomain(url);
       const label = title.trim().toLowerCase().replace(/^www\./, "");
       const pageTitle = label && label !== domain && label !== site.toLowerCase() ? title : url;

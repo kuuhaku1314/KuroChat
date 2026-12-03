@@ -1255,6 +1255,36 @@ test("only OpenAI test devices can use Responses and D1 settles the reported tok
   assert.equal(usage.pendingUnits, 0);
 });
 
+test("web search streams article titles and full URLs with site names for recognized hosts", async ({ mock }) => {
+  const { token } = await pair("资料检索", ["openai"]);
+  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "search-fixture", WEB_SEARCH_PROVIDER: "openai" };
+  const sources = [
+    { url: "https://docs.github.com/en/search?version=latest#syntax", title: "Search syntax" },
+    { url: "https://notes.example.org/article?id=7#details", title: "Search notes" },
+  ];
+  const answer = "两篇文章都介绍了搜索语法。";
+  mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    assert.ok(JSON.parse(init.body).tools.some(tool => tool.type === "web_search"));
+    const annotations = sources.map(source => ({ type: "url_citation", ...source, start_index: 0, end_index: answer.length }));
+    const events = [
+      { type: "response.output_text.delta", output_index: 1, content_index: 0, delta: answer },
+      { type: "response.completed", response: { output: [{ type: "web_search_call" }, {
+        type: "message", content: [{ type: "output_text", text: answer, annotations }],
+      }], usage: { input_tokens: 10, output_tokens: 6 } } },
+    ];
+    return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""),
+      { headers: { "Content-Type": "text/event-stream" } });
+  });
+  const body = { ...question("搜索语法"), modelKey: "openai", searchMode: "on" };
+  const response = await call("/v1/chat/stream", { token, body, bindings });
+  if (!response.ok) assert.fail(await response.text());
+  const last = (await readChat(response)).at(-1);
+  assert.equal(last.event, "done");
+  const range = { start: 0, end: answer.length };
+  assert.deepEqual(last.data.citations, [{ ...sources[0], range, siteName: "GitHub Docs" }, { ...sources[1], range }]);
+});
+
 test("an OpenAI access rejection releases its token reservation", async ({ mock }) => {
   const originalFetch = globalThis.fetch;
   const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "synthetic-openai-key" };

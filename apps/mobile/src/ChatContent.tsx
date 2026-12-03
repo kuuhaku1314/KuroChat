@@ -152,7 +152,7 @@ const ReplyInfoActions = memo(function ReplyInfoActions({ reply, openDetails, op
 }) {
   const { details, citations } = reply;
   const sources = citationSources(citations ?? []);
-  const sites = [...new Set(sources.map(({ url }) => sourceSiteLabel(url)))].slice(0, 3);
+  const sites = [...new Set(sources.map(({ url, siteName }) => sourceSiteLabel(url, siteName)))].slice(0, 3);
   return <>
     {details && <button type="button" className="action-chip reply-more" aria-label="更多操作" title="消息详情"
       aria-haspopup="dialog" onClick={() => openDetails(details)}>

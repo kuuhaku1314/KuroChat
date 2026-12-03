@@ -1,4 +1,5 @@
 import { readCitations, type Citation } from "@kuroneko/protocol/citations";
+import { knownCitationSite } from "@kuroneko/protocol/citation-sites";
 import { parseMarkdown } from "./streaming-markdown.ts";
 
 export function citationSources(citations: Citation[]): Citation[] {
@@ -21,19 +22,17 @@ const blockTypes = new Set(["paragraph", "heading", "tableCell"]);
 const marker = /\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201|\uE200(?:c(?:i(?:t(?:e(?:\uE202[^\uE201\s]*)?)?)?)?)?$/gu;
 const shortHost = (hostname: string) => hostname.toLowerCase().replace(/^www\./, "");
 
-export function sourceSiteLabel(url: string) {
+export function sourceSiteLabel(url: string, siteName?: string) {
   const host = shortHost(new URL(url).hostname);
-  if (host === "github.com") return "GitHub";
-  if (host === "v2ex.com") return "V2EX";
-  return host;
+  return siteName || knownCitationSite(host) || host;
 }
 
 function sourceChip(sources: Citation[]): Node {
-  const { url } = sources[0];
+  const { url, siteName } = sources[0];
   const count = sources.length > 1 ? " +" + (sources.length - 1) : "";
   return {
-    type: "link", url, children: [{ type: "text", value: sourceSiteLabel(url) + count }],
-    data: { hProperties: { className: ["source-chip"], dataSourceGroup: JSON.stringify(sources.map(({ url, title }) => ({ url, title }))) } },
+    type: "link", url, children: [{ type: "text", value: sourceSiteLabel(url, siteName) + count }],
+    data: { hProperties: { className: ["source-chip"], dataSourceGroup: JSON.stringify(sources.map(({ url, title, siteName }) => ({ url, title, siteName }))) } },
   };
 }
 

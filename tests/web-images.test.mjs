@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { chatRequestSchema } from "@kuroneko/protocol";
+import { readCitations } from "@kuroneko/protocol/citations";
 import { maxWebImages, readWebImages } from "@kuroneko/protocol/web-images";
 import { decodeWebReferences, encodeWebReferences } from "../apps/mobile/src/web-references.ts";
 
@@ -33,13 +34,26 @@ test("image results require a valid source, omit unsafe thumbnails and respect t
 });
 
 test("text citations and online image references survive storage and backup in the same JSON array", () => {
-  const citations = [{ url: "https://example.org/guide", title: "资料", range: { start: 0, end: 2 } }];
+  const citations = [
+    { url: "https://example.org/guide", title: "资料", range: { start: 0, end: 2 } },
+    { url: "https://example.org/guide/2", title: "续篇", siteName: "例站" },
+  ];
   assert.deepEqual(decodeWebReferences(JSON.stringify(citations)), { citations });
   const encoded = encodeWebReferences(citations, [photo]);
   assert.ok(Array.isArray(JSON.parse(encoded)));
   assert.deepEqual(decodeWebReferences(encoded), { citations, webImages: [photo] });
   assert.deepEqual(decodeWebReferences(encodeWebReferences([], [photo])), { webImages: [photo] });
   assert.equal(encodeWebReferences([], []), null);
+});
+
+test("citation site names are optional, single-line and bounded without splitting Unicode characters", () => {
+  const page = { url: "https://example.org/guide", title: "资料" };
+  for (const siteName of [undefined, 3, {}, "\t\u202e\n"]) {
+    assert.deepEqual(readCitations([{ ...page, siteName }]), [page]);
+  }
+  assert.deepEqual(readCitations([{ ...page, siteName: "  Example\r\n\u2066  Guide  " }]), [{ ...page, siteName: "Example Guide" }]);
+  const label = "A".repeat(79) + "🌙";
+  assert.equal(readCitations([{ ...page, siteName: label + "more" }])[0].siteName, label);
 });
 
 test("stored web edits preserve the chosen source without adding search cards", () => {

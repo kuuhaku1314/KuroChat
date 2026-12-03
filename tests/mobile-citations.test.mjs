@@ -37,6 +37,38 @@ test("a source list preserves the first title and order for duplicate URLs", () 
   assert.deepEqual(citationSources([first, second, { ...first, title: "再次引用" }]), [first, second]);
 });
 
+test("citation chips use known site names while retaining independent hosts and full destination URLs", () => {
+  const cases = [
+    ["en.wikipedia.org", "Wikipedia"],
+    ["www.zhihu.com", "知乎"],
+    ["docs.github.com", "GitHub Docs"],
+    ["someone.github.io", "someone.github.io"],
+    ["en.wikipedia.org.example.net", "en.wikipedia.org.example.net"],
+    ["notwikipedia.org", "notwikipedia.org"],
+    ["wiki.example.net", "wiki.example.net"],
+  ];
+  for (const [host, label] of cases) {
+    const url = `https://${host}/guide?lang=en#overview`;
+    const citation = { url, title: "文章标题" };
+    const text = `更多资料。 ([${host}](${url}))`;
+    const { html, groups } = render(text, [citation]);
+    assert.equal(html, `<p>更多资料。<a href="${url}">${label}</a></p>`);
+    assert.deepEqual(groups, [[citation]]);
+    assert.equal(render(text, [], true).html, html);
+    assert.equal(copyReplyMarkdown(text, [citation]), "更多资料。");
+  }
+});
+
+test("grouped chips prefer the supplied site name and keep article titles, destinations and copied prose intact", () => {
+  const first = { url: "https://en.wikipedia.org/wiki/Git#History", title: "Git", siteName: "Wikipedia English" };
+  const second = { url: "https://docs.github.com/en/get-started?ref=guide", title: "Set up Git", siteName: "GitHub Documentation" };
+  const text = `可从这里入门。 ([en.wikipedia.org](${first.url})) ([docs.github.com](${second.url}))`;
+  const { html, groups } = render(text, [first, second]);
+  assert.equal(html, `<p>可从这里入门。<a href="${first.url}">Wikipedia English +1</a></p>`);
+  assert.deepEqual(groups, [[first, second]]);
+  assert.equal(copyReplyMarkdown(text, [first, second]), "可从这里入门。");
+});
+
 test("streaming prose hides even partial native citation markers, while code and ordinary links stay literal", () => {
   const marker = "\uE200cite\uE202turn2search1\uE201";
   const preview = text => render(text, [], true).html;
@@ -56,12 +88,12 @@ test("wrapped domain and numeric placeholders attach to their respective sentenc
   const citations = [annotation(text, wrapper), annotation(text, numbered)];
   const { html, groups } = render(text, citations);
   assert.deepEqual(groups, [[source], [source]]);
-  const chip = `<a href="${url}">science.nasa.gov</a>`;
+  const chip = `<a href="${url}">NASA</a>`;
   assert.equal(html, `<p>🌙<strong>资料</strong>。${chip}另见月球轨道。${chip}（月球）</p>`);
   assert.equal(copyReplyMarkdown(text, citations), "🌙**资料**。另见月球轨道。（月球）");
   const standalone = render(numbered, [annotation(numbered, numbered)]);
   assert.deepEqual(standalone.groups, [[source]]);
-  assert.equal(standalone.html, `<p><a href="${url}">science.nasa.gov</a></p>`);
+  assert.equal(standalone.html, `<p><a href="${url}">NASA</a></p>`);
 });
 
 test("ordinary prose, hand-written numbers, descriptive links and unrelated domain links survive", () => {
@@ -75,7 +107,7 @@ test("ordinary prose, hand-written numbers, descriptive links and unrelated doma
   assert.equal(copyReplyMarkdown(text, citations), ordinary);
   const { html, groups } = render(text, citations);
   assert.deepEqual(groups, [[source], [source]]);
-  assert.match(html, /🌙月球。<a [^>]*>science\.nasa\.gov<\/a> \[1\] \(<a [^>]*>官方原文<\/a>\)/);
+  assert.match(html, /🌙月球。<a [^>]*>NASA<\/a> \[1\] \(<a [^>]*>官方原文<\/a>\)/);
   const unrelated = { url: "https://example.org/unrelated", title: "其他" };
   assert.deepEqual(render(text, [unrelated]), render(text));
   assert.equal(copyReplyMarkdown(text, [unrelated]), text);
@@ -108,7 +140,7 @@ test("a complete source URL recovers stored links with missing or stale offsets 
     for (const citation of [article, { ...article, range: { start: 900, end: 950 } }]) {
       const { html, groups } = render(text, [citation]);
       assert.deepEqual(groups, [[article]]);
-      assert.equal(html, `<p>结论。<a href="${article.url}">hongxiu.com</a></p>`);
+      assert.equal(html, `<p>结论。<a href="${article.url}">红袖添香</a></p>`);
       assert.equal(copyReplyMarkdown(text, [citation]), "结论。");
     }
     const preview = render(text, [], true);
@@ -123,7 +155,7 @@ test("each sentence deduplicates by full URL and preserves different articles fr
   const text = `第一段。 ${link(article)} ${link(other)} ${link(article)}\n\n第二段。 ${link(other)}`;
   const { html, groups } = render(text, [other, article]);
   assert.deepEqual(groups, [[article, other], [other]]);
-  assert.equal(html, `<p>第一段。<a href="${article.url}">hongxiu.com +1</a></p>\n<p>第二段。<a href="${other.url}">hongxiu.com</a></p>`);
+  assert.equal(html, `<p>第一段。<a href="${article.url}">红袖添香 +1</a></p>\n<p>第二段。<a href="${other.url}">红袖添香</a></p>`);
   assert.equal(copyReplyMarkdown(text, [other, article]), "第一段。\n\n第二段。");
   assert.deepEqual(render(`结论。 ${link(other)}`, [article]).groups, []);
 });
@@ -134,7 +166,7 @@ test("two sentences retain separate chips and multiple sites for one sentence sh
   const text = `第一句。 ([hongxiu.com](${article.url}))第二句！ ([github.com](${code.url})) （[v2ex.com](${forum.url})）`;
   const { html, groups } = render(text, [forum, code, article]);
   assert.deepEqual(groups, [[article], [code, forum]]);
-  assert.equal(html, `<p>第一句。<a href="${article.url}">hongxiu.com</a>第二句！<a href="${code.url}">GitHub +1</a></p>`);
+  assert.equal(html, `<p>第一句。<a href="${article.url}">红袖添香</a>第二句！<a href="${code.url}">GitHub +1</a></p>`);
   assert.equal(copyReplyMarkdown(text, [forum, code, article]), "第一句。第二句！");
 });
 
@@ -143,7 +175,7 @@ test("precise text ranges stay with their sentences across emphasis and are inde
   const citations = [annotation(text, "太阳", article.url), annotation(text, "月球")];
   const { html, groups } = render(text, citations);
   assert.deepEqual(groups.map(group => group.map(s => s.url)), [[url], [article.url]]);
-  assert.equal(html, `<p>第一句讲<strong>月球</strong>。<a href="${url}">science.nasa.gov</a>第二句讲太阳！<a href="${article.url}">hongxiu.com</a></p>`);
+  assert.equal(html, `<p>第一句讲<strong>月球</strong>。<a href="${url}">NASA</a>第二句讲太阳！<a href="${article.url}">红袖添香</a></p>`);
   assert.equal(copyReplyMarkdown(text, citations), text);
 });
 
@@ -177,7 +209,7 @@ test("an annotated OpenAI private-use citation token has an accessible link inst
   const { html, groups } = render(text, annotations);
   assert.doesNotMatch(html, /turn0search0|\uE200|\uE202|\uE201/);
   assert.deepEqual(groups, [[source]]);
-  assert.ok(html.includes(`<a href="${url}">science.nasa.gov</a>`));
+  assert.ok(html.includes(`<a href="${url}">NASA</a>`));
   assert.equal(copyReplyMarkdown(text, annotations), "月球");
   assert.deepEqual(render(text).groups, []);
   assert.equal(copyReplyMarkdown(text), "月球");

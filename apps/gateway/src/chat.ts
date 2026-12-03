@@ -1,6 +1,7 @@
 import { chatRequestSchema, requestIdSchema } from "@kuroneko/protocol";
 import type { ChatEvent, ChatRequest, Usage } from "@kuroneko/protocol";
 import type { Artifact } from "@kuroneko/protocol/artifacts";
+import { knownCitationSite } from "@kuroneko/protocol/citation-sites";
 import { attachmentContextUnits, customInstructionsContextUnits, messageContextUnits, textContextLimit } from "@kuroneko/protocol/context-budget";
 import { imageChunkBytes, imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
 import type { WebImageEditRecipe } from "@kuroneko/protocol/web-images";
@@ -153,6 +154,10 @@ export async function runReply(
             throw error;
           }
           event.data.artifacts = saved;
+        }
+        for (const citation of event.data.citations ?? []) {
+          const siteName = citation.siteName ?? knownCitationSite(new URL(citation.url).hostname);
+          if (siteName) citation.siteName = siteName;
         }
         await settle(db, deviceId, requestId, usage);
         settled = true;

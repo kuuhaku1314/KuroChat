@@ -281,7 +281,7 @@ export function createOpenAIProvider(
     files,
     outputBudget,
     additionalReservation(request, initialUnits, webImageReadLimit = 0) {
-      const rounds = request.imageMode === "retry" ? 0 : maxAssistantToolRounds + Number(request.searchMode === "auto" || (request.searchMode === "on" && request.imageSearch)) + Number(Boolean(request.fileOutput))
+      const rounds = request.imageMode === "retry" ? 0 : maxAssistantToolRounds + Number(request.searchMode === "auto" || (request.searchMode === "on" && request.imageSearch === true)) + Number(Boolean(request.fileOutput))
         + Number(webImageReadLimit > 0);
       return continuationReservation(rounds, initialUnits, request.fileOutput ? Math.max(4096, outputBudget(request.reasoningEffort)) : outputBudget(request.reasoningEffort));
     },

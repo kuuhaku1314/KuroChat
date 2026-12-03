@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./citations": "./src/citations.ts",
+    "./citation-sites": "./src/citation-sites.ts",
     "./artifacts": "./src/artifacts.ts",
     "./android-release": "./src/android-release.ts",
     "./context-budget": "./src/context-budget.ts",
