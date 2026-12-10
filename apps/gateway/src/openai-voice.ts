@@ -1,63 +1,16 @@
 import type { SpeechRequest } from "@kuroneko/protocol";
-import { voiceMaxSpeechBytes } from "@kuroneko/protocol/voice";
+import { voiceMaxWavSpeechBytes } from "@kuroneko/protocol/voice";
+import { readEvents } from "@kuroneko/protocol/sse";
+import { realtimeSpeechStream, realtimeSpeechUrl } from "../../../deploy/vercel/lib/realtime-speech.js";
+import type { openAIRelay } from "./openai-relay.ts";
 import { openAIHeaders } from "./openai-headers.ts";
 import { ProviderError } from "./provider.ts";
-
-const speechInstructions = `# Personality
-You are a friendly, intelligent and expressive conversational AI.
-You are speaking directly to a person, not performing a narration.
-
-# Conversational Style
-- Speak naturally, as if having a face-to-face conversation.
-- Be relaxed, warm, engaging and approachable.
-- Use a naturally flowing conversational rhythm.
-- Avoid formal, scripted or presentation-like delivery.
-- Avoid sounding like an audiobook narrator or news presenter.
-- Do not make every sentence sound equally polished or deliberate.
-- Let your speech flow naturally between connected ideas.
-
-# Pace and Rhythm
-- Use a moderately brisk, natural conversational pace.
-- Avoid unnecessarily slow delivery.
-- Vary your speaking speed according to the content.
-- Move naturally through familiar or straightforward information.
-- Slow down slightly when explaining something important or complicated.
-- Avoid excessive pauses between sentences.
-- Do not stretch syllables or vowels unnecessarily.
-
-# Expression
-- Use natural pitch variation and conversational intonation.
-- Sound genuinely interested when discussing interesting topics.
-- Be lightly enthusiastic when appropriate.
-- Use subtle emphasis rather than exaggerated emotional expression.
-- Allow questions, observations and conclusions to have distinct natural intonation.
-- Avoid repetitive speech patterns.
-
-# Language
-- Use natural Mandarin Chinese when reading Chinese text.
-- Support seamless Chinese-English code-switching.
-- Pronounce English words and technical terminology naturally.
-- Do not switch the entire conversation to English because of a few English words.
-- Maintain natural Mandarin rhythm around English expressions.
-
-# Delivery
-Speak as though you are personally communicating this response to the user.
-Make the delivery conversational through rhythm, intonation and emphasis.
-Read every word in order, in its original language, including the entire final sentence and any short closing remarks.
-Do not translate, paraphrase, omit any text, or add words of your own.`;
 
 function badResponse() {
   return new ProviderError("VOICE_INVALID_RESULT", "语音服务未返回可用结果，请重试。", true);
 }
 
-async function requestAudio(
-  path: "audio/transcriptions" | "audio/speech", key: string, { body, signal }: Pick<RequestInit, "body" | "signal">,
-  fetcher: typeof fetch,
-) {
-  const response = await fetcher("https://api.openai.com/v1/" + path, {
-    body, signal, method: "POST", redirect: "manual",
-    headers: openAIHeaders(key, path === "audio/speech" ? { contentType: "application/json", accept: "audio/mpeg" } : undefined),
-  });
+async function checkAudioStatus(response: Response) {
   if (!response.ok) {
     await response.body?.cancel();
     if (response.status === 400) throw new ProviderError("VOICE_INPUT_REJECTED", "语音服务无法处理这次输入，请重试。");
@@ -67,7 +20,6 @@ async function requestAudio(
     if (response.status === 429) throw new ProviderError("VOICE_RATE_LIMITED", "语音服务请求频率受限，请稍后再试。", true);
     throw badResponse();
   }
-  return response;
 }
 
 async function readAudioBody(response: Response, maxBytes: number) {
@@ -102,7 +54,10 @@ export async function transcribeOpenAI(key: string, wav: ArrayBuffer, signal: Ab
   const body = new FormData();
   body.set("model", "gpt-transcribe");
   body.set("file", new Blob([wav], { type: "audio/wav" }), "recording.wav");
-  const response = await requestAudio("audio/transcriptions", key, { body, signal }, fetcher);
+  const response = await fetcher("https://api.openai.com/v1/audio/transcriptions", {
+    body, signal, method: "POST", redirect: "manual", headers: openAIHeaders(key),
+  });
+  await checkAudioStatus(response);
   const bytes = await readAudioBody(response, 65_536);
   let result: { text?: unknown } | null;
   try { result = JSON.parse(new TextDecoder().decode(bytes)); }
@@ -111,25 +66,82 @@ export async function transcribeOpenAI(key: string, wav: ArrayBuffer, signal: Ab
   return result.text.trim();
 }
 
-export async function speakOpenAI(key: string, { text, voice }: SpeechRequest, signal: AbortSignal, fetcher: typeof fetch = fetch) {
-  const response = await requestAudio("audio/speech", key, {
-    signal,
-    body: JSON.stringify({
-      model: "gpt-4o-mini-tts",
-      input: text,
-      voice,
-      speed: 1.15,
-      response_format: "mp3",
-      instructions: speechInstructions,
-    }),
-  }, fetcher);
-  if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "audio/mpeg") {
-    await response.body?.cancel();
-    throw badResponse();
-  }
-  const bytes = await readAudioBody(response, voiceMaxSpeechBytes);
-  const id3 = bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33;
-  const mpegSync = bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0;
-  if (bytes.length < 4 || (!id3 && !mpegSync)) throw badResponse();
+function wave(chunks: Uint8Array[], size: number) {
+  const bytes = new Uint8Array(44 + size);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, 0x52494646); // RIFF
+  view.setUint32(4, 36 + size, true);
+  view.setUint32(8, 0x57415645); // WAVE
+  view.setUint32(12, 0x666d7420); // fmt
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 24_000, true);
+  view.setUint32(28, 48_000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  view.setUint32(36, 0x64617461); // data
+  view.setUint32(40, size, true);
+  let offset = 44;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return bytes.buffer;
+}
+
+function spokenWords(text: string) {
+  // Ignore typographic punctuation and Markdown, retaining signs, decimal
+  // points and percentages in quantities so a changed value can't pass.
+  return text.normalize("NFKC").toLowerCase().replace(/−/g, "-")
+    .match(/[+-]?\d+(?:[.:/-]\d+)*%?|[\p{L}\p{M}]+/gu)?.join("") ?? "";
+}
+
+export async function speakOpenAI(key: string, { text, voice }: SpeechRequest, signal: AbortSignal, relay?: ReturnType<typeof openAIRelay>) {
+  signal.throwIfAborted();
+  let stream: ReadableStream<Uint8Array>;
+  if (relay) {
+    const response = await relay("/kurochat/realtime-speech", { method: "POST", signal,
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" }, body: JSON.stringify({ text, voice }) });
+    await checkAudioStatus(response);
+    if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+      await response.body?.cancel();
+      throw badResponse();
+    }
+    stream = response.body;
+  } else {
+    const url = new URL(realtimeSpeechUrl);
+    url.protocol = "https:";
+    const upgrade = await fetch(url.href, { headers: { ...openAIHeaders(key), Upgrade: "websocket" }, redirect: "manual", signal });
+    if (upgrade.status !== 101 || !upgrade.webSocket) {
+      await checkAudioStatus(upgrade);
+      await upgrade.body?.cancel();
+      throw badResponse();
+    }
+    upgrade.webSocket.accept();
+    stream = realtimeSpeechStream(upgrade.webSocket, { text, voice }, signal);
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const { event, data } of readEvents(stream, undefined, 1_048_576)) {
+    signal.throwIfAborted();
+    const payload: unknown = JSON.parse(data);
+    if (typeof payload !== "string") throw badResponse();
+    if (event === "done") {
+      if (!size || size % 2) throw badResponse();
+      if (!payload.trim() || spokenWords(payload) !== spokenWords(text)) {
+        throw new ProviderError("VOICE_SCRIPT_MISMATCH", "朗读与回复原文不一致，请重试。", true);
+      }
+      return wave(chunks, size);
+    }
+    if (event === "error" && payload === "rate_limited") {
+      throw new ProviderError("VOICE_RATE_LIMITED", "语音服务请求频率受限，请稍后再试。", true);
+    }
+    if (event !== "audio" || !payload) throw badResponse();
+    let raw: string;
+    try { raw = atob(payload); } catch { throw badResponse(); }
+    size += raw.length;
+    if (size + 44 > voiceMaxWavSpeechBytes) throw badResponse();
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    chunks.push(bytes);
+  }
+  throw badResponse();
 }

@@ -4,6 +4,9 @@ OPENAI_API_KEY=
 OPENAI_VISION=true
 OPENAI_IMAGE_ENABLED=false
 VOICE_PROVIDER=off
+# Select microphone transcription and reply speech independently.
+# TRANSCRIPTION_PROVIDER=gemini
+# SPEECH_PROVIDER=openai
 WEB_SEARCH_PROVIDER=openai
 IMAGE_SEARCH_PROVIDER=native
 IMAGE_PROVIDER=native

@@ -58,10 +58,17 @@ Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
 | 能力 | OpenAI | Gemini |
 | --- | --- | --- |
 | 文字和文档问答 | `OPENAI_ENABLED=true` 和 `OPENAI_API_KEY` | `GEMINI_ENABLED=true` 和 `GEMINI_API_KEY` |
-| 图片理解 | `OPENAI_VISION=true` | 默认开启，可设 `GEMINI_VISION=false` |
+| 上传图片问答 | `OPENAI_VISION=true` | 默认开启，可设 `GEMINI_VISION=false` |
+| 对话中按序号解读刚搜到的网页图片 | 支持，可通过模型清单中的 `webImageReading` 关闭 | 尚未接入 |
+| 查找可展示的网页图片 | `IMAGE_SEARCH_PROVIDER=openai` | Gemini 会话可以调用同一个 OpenAI 搜图服务 |
+| 网页文字搜索 | `WEB_SEARCH_PROVIDER=shared-openai` | `WEB_SEARCH_PROVIDER=shared-gemini` |
+| 会话自动标题 | `TITLE_PROVIDER=openai` | `TITLE_PROVIDER=gemini` |
 | 图片生成和编辑 | `IMAGE_PROVIDER=openai`，可指定 `OPENAI_IMAGE_MODEL` | `IMAGE_PROVIDER=gemini`，可指定 `GEMINI_IMAGE_MODEL` |
 | 代码执行和文件导出 | `OPENAI_FILE_OUTPUT_ENABLED=true` 并绑定 `ARTIFACTS` | `GEMINI_CODE_EXECUTION_ENABLED=true`、绑定 `ARTIFACTS` 并选用支持的模型 |
-| 语音 | 转写和朗读分别选择供应商 | 已授权的聊天会话可使用设备获准的语音供应商 |
+| 语音输入 | `TRANSCRIPTION_PROVIDER=openai` | `TRANSCRIPTION_PROVIDER=gemini` |
+| 回复朗读 | `SPEECH_PROVIDER=openai` | `SPEECH_PROVIDER=gemini` |
+
+选择 Gemini 生成或编辑图片时，默认使用 Nano Banana 3（`gemini-nano-banana-3`），输出 1K 方形 JPEG。可用 `GEMINI_IMAGE_MODEL=gemini-nano-banana-2.1` 指定上一代模型。透明 PNG、分层和 8K 输出需要单独的应用支持。[Google 图片生成文档](https://aistudio.google.com/docs/image-generation)
 
 `IMAGE_PROVIDER=native`（默认）沿用聊天供应商的生图开关；选定一家时，其他聊天模型也可以调用它生成或编辑图片。`off` 会关闭图片工具。`TITLE_PROVIDER=openai` 使用 GPT-6 Luna 拟定首轮标题，`gemini` 使用 Gemini Flash-Lite，`native`（默认）沿用原有策略，`off` 保留本地标题。跨供应商调用需要设备同时获准使用聊天和工具供应商。标题服务只收到首轮的文字片段。
 
@@ -148,10 +155,19 @@ OpenAI 在使用代码执行时建立 1 GB 容器，网关取回输出文件后�
 
 ## 语音输入与朗读
 
-用 `TRANSCRIPTION_PROVIDER` 选择语音识别，用 `SPEECH_PROVIDER` 选择朗读，两项都支持 `openai`、`gemini` 或 `off`。例如 `TRANSCRIPTION_PROVIDER=openai` 和 `SPEECH_PROVIDER=gemini` 会用 OpenAI 转成文字，用 Gemini 朗读。配置所选服务的 `OPENAI_API_KEY` 或 `GEMINI_API_KEY`。设备分别需要聊天和所用语音服务的供应商授权。在模型清单中设 `capabilities.transcription: false` 或 `capabilities.speech: false` 可单独关闭一项，`capabilities.voice: false` 关闭两项。新版 App 调用语音接口时会传入当前模型的 `modelKey`，网关据此核对权限。
+用 `TRANSCRIPTION_PROVIDER` 选择语音识别，用 `SPEECH_PROVIDER` 选择朗读，两项都支持 `openai`、`gemini` 或 `off`。例如在本地 `apps/gateway/.dev.vars` 中配置 Gemini 转写、OpenAI 朗读：
+
+```dotenv
+TRANSCRIPTION_PROVIDER=gemini
+SPEECH_PROVIDER=openai
+```
+
+配置对应的 `GEMINI_API_KEY` 和 `OPENAI_API_KEY` 后重启网关。设备需要聊天和所用语音服务的供应商授权。App 调用语音接口时传入当前模型的 `modelKey`，网关据此核对权限。在模型清单中设 `capabilities.transcription: false` 或 `capabilities.speech: false` 可单独关闭一项，`capabilities.voice: false` 关闭两项。
 
 省略某一项时，它沿用共用的 `VOICE_PROVIDER`。三个配置都省略时，网关沿用 `OPENAI_ENABLED`、`OPENAI_VOICE_ENABLED` 和可用 OpenAI 聊天模型的语音配置。旧版 Android 的语音开关同时控制录音和朗读，网关仅在转写可用且朗读支持旧版 OpenAI 音色时为它打开该开关。
 
-`POST /v1/audio/transcribe?id=<uuid>` 接收最长 45 秒、16 kHz 单声道 PCM WAV。App 把转写结果放进输入框，用户确认发送后，当前聊天模型收到普通文字消息。
+`POST /v1/audio/transcribe?id=<uuid>` 接收最长 45 秒、16 kHz 单声道 PCM WAV。选择 Gemini 时，网关将整段录音提交给 `gemini-3.5-transcribe`，使用逐字模式并自动识别语言。选择 OpenAI 时使用 `gpt-transcribe`。转写结果进入输入框，用户可编辑并发送给当前聊天模型。[Gemini 音频转写](https://aistudio.google.com/docs/transcribe)
 
-`POST /v1/audio/speech` 朗读回复开头最多 1,200 个字符。OpenAI 返回 MP3，Gemini 返回 WAV。两条语音接口共用设备的每日语音额度。自动朗读默认关闭，开启后只在语音提问后触发。用户选择温暖、沉稳、亲切或活泼，切换服务时沿用已选风格。试听使用随 APK 附带的样本；重播已保存的回复语音直接读取本机录音。[语音设置与限额](../packages/protocol/src/voice.ts)
+`POST /v1/audio/speech` 朗读回复开头最多 1,200 个字符。选择 OpenAI 时，服务端通过 Realtime WebSocket 调用 `gpt-realtime-2.1-mini`，以 1.15 倍速朗读。选择 Gemini 时使用 `gemini-3.8-flash-lite-tts`。两个服务都向 App 返回 WAV。使用 Vercel 中转时，更新中转函数后再更新网关，Realtime 连接由中转函数向 OpenAI 发起。[OpenAI 朗读迁移说明](https://developers.openai.com/api/docs/guides/text-to-speech)
+
+转写与朗读共用设备的每日语音额度。自动朗读默认关闭，开启后只在语音提问后触发。用户选择温暖、沉稳、亲切或活泼，切换服务时沿用已选风格。试听使用随 APK 附带的样本，重播已保存的回复语音直接读取本机录音。[语音设置与限额](../packages/protocol/src/voice.ts)

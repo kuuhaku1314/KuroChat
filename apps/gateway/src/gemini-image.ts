@@ -8,7 +8,7 @@ type ImageInteraction = { steps?: Array<{ type: string; content?: ImageContent[]
 // An interaction also carries intermediate steps and signatures. Bound the entire
 // JSON response independently of the 2 MiB cap on the single JPEG sent to the app.
 const maxImageInteractionBytes = 16 * 1024 * 1024;
-export const defaultGeminiImageModel = "gemini-nano-banana-2.1";
+export const defaultGeminiImageModel = "gemini-nano-banana-3";
 
 export function createGeminiImage(apiKey: string, modelId: string, fetcher: typeof fetch) {
   const model = validateGeminiModelId(modelId);

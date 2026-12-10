@@ -317,7 +317,7 @@ test("Luna calls the image tool for a completed request, streams JPEG chunks and
   assert.equal(imageCalls, 3);
 });
 
-test("voice is device-scoped, validates audio before dispatch, returns text and MP3, and enforces shared voice quota", async ({ mock }) => {
+test("voice is device-scoped, validates audio before dispatch, returns text and WAV, and enforces shared voice quota", async ({ mock }) => {
   const { token, deviceId } = await pair("语音测试设备", ["openai"]);
   const { token: mockOnly } = await pair("语音未启用设备");
   const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "audio-fixture-key", OPENAI_VOICE_ENABLED: "true",
@@ -335,7 +335,7 @@ test("voice is device-scoped, validates audio before dispatch, returns text and 
   wav.writeUInt16LE(16, 34);
   wav.write("data", 36);
   wav.writeUInt32LE(wav.length - 44, 40);
-  const mp3 = Buffer.from([0x49, 0x44, 0x33, 0x04]);
+  const pcm = Buffer.from([0x10, 0, 0xf0, 0xff]);
   const script = "第一步，打开 KuroChat。\n第二步，检查 API token 是否有效。";
   let upstreamCalls = 0;
   mock.method(globalThis, "fetch", async (url, init) => {
@@ -348,22 +348,29 @@ test("voice is device-scoped, validates audio before dispatch, returns text and 
       assert.deepEqual(Buffer.from(await recording.arrayBuffer()), wav);
       return Response.json({ text: "月球是地球唯一的天然卫星。" });
     }
-    assert.equal(url, "https://api.openai.com/v1/audio/speech");
-    assert.deepEqual(init.headers, {
-      Authorization: `Bearer ${bindings.OPENAI_API_KEY}`, "Content-Type": "application/json", Accept: "audio/mpeg",
-    });
-    const body = JSON.parse(init.body);
-    assert.deepEqual([body.model, body.input, body.voice, body.response_format],
-      ["gpt-4o-mini-tts", script, "alloy", "mp3"]);
-    assert.equal(body.speed, 1.15);
-    assert.match(body.instructions, /face-to-face conversation/);
-    assert.match(body.instructions, /Vary your speaking speed according to the content/);
-    assert.match(body.instructions, /natural Mandarin Chinese/);
-    assert.match(body.instructions, /Chinese-English code-switching/);
-    assert.match(body.instructions, /Read every word in order/);
-    assert.match(body.instructions, /the entire final sentence/);
-    assert.equal(body.messages, undefined);
-    return new Response(mp3, { headers: { "Content-Type": "audio/mpeg" } });
+    assert.equal(String(url), "https://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini");
+    assert.deepEqual(Object.fromEntries(new Headers(init.headers)),
+      { authorization: `Bearer ${bindings.OPENAI_API_KEY}`, upgrade: "websocket" });
+    const socket = new EventTarget();
+    const emit = event => queueMicrotask(() => socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) })));
+    socket.readyState = 1;
+    socket.accept = () => {};
+    socket.close = () => { socket.readyState = 3; };
+    socket.send = data => {
+      const event = JSON.parse(data);
+      if (event.type === "session.update") {
+        assert.equal(event.session.audio.output.voice, "alloy");
+        assert.equal(event.session.audio.output.speed, 1.15);
+        emit({ type: "session.updated" });
+      } else {
+        assert.equal(event.type, "response.create");
+        assert.ok(JSON.stringify(event.response.input).includes(JSON.stringify(script).slice(1, -1)));
+        emit({ type: "response.output_audio.delta", delta: pcm.toString("base64") });
+        emit({ type: "response.output_audio_transcript.done", transcript: script });
+        emit({ type: "response.done", response: { status: "completed" } });
+      }
+    };
+    return { status: 101, webSocket: socket };
   });
   const transcribe = (id, raw = wav, device = token, flags = bindings) => call("/v1/audio/transcribe?id=" + id, {
     token: device, raw, headers: { ...privateClientHeaders, "Content-Type": "audio/wav" }, bindings: flags,
@@ -381,8 +388,11 @@ test("voice is device-scoped, validates audio before dispatch, returns text and 
   assert.deepEqual(await transcript.json(), { text: "月球是地球唯一的天然卫星。" });
   assert.equal((await transcribe(id)).status, 409);
   const audio = await speech();
-  assert.equal(audio.headers.get("Content-Type"), "audio/mpeg");
-  assert.deepEqual(Buffer.from(await audio.arrayBuffer()), mp3);
+  assert.equal(audio.headers.get("Content-Type"), "audio/wav");
+  const bytes = Buffer.from(await audio.arrayBuffer());
+  assert.equal(bytes.toString("ascii", 0, 4), "RIFF");
+  assert.equal(bytes.readUInt32LE(24), 24000);
+  assert.deepEqual(bytes.subarray(44), pcm);
   await seedMediaUsage(deviceId, 97, "voice");
   assert.equal((await speech()).status, 200);
   const rejected = await transcribe(crypto.randomUUID());
@@ -456,11 +466,13 @@ test("voice is device-scoped, validates audio before dispatch, returns text and 
   mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(init.headers["x-goog-api-key"], bindings.GEMINI_API_KEY);
     googleCalls++;
-    if (String(url).endsWith(":generateContent")) return Response.json({
-      candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ text: "语音输入" }) }] } }],
-    });
     assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/interactions");
-    assert.equal(JSON.parse(init.body).generation_config.speech_config[0].voice, "Kore");
+    const body = JSON.parse(init.body);
+    if (body.model === "gemini-3.5-transcribe") {
+      assert.deepEqual(body.input, [{ type: "audio", mime_type: "audio/wav", data: wav.toString("base64") }]);
+      return Response.json({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: "语音输入" }] }] });
+    }
+    assert.equal(body.generation_config.speech_config[0].voice, "Kore");
     return Response.json({ status: "completed", steps: [{ type: "model_output", content: [
       { type: "audio", mime_type: "audio/wav", data: speechWav.toString("base64") },
     ] }] });

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { maxInlineBase64Length, maxInlineImageBytes } from "@kuroneko/protocol/images";
-import { createGeminiImage } from "../apps/gateway/src/gemini-image.ts";
+import { createGeminiImage, defaultGeminiImageModel } from "../apps/gateway/src/gemini-image.ts";
 import { readImageResult } from "../apps/gateway/src/generated-image.ts";
 
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 4, 0, 4, 0, 1, 1, 0x11, 0, 0xff, 0xd9]);
 const outputPart = data => ({ type: "model_output", content: [{ type: "image", mime_type: "image/jpeg", data }] });
-const edit = response => createGeminiImage("fixture", "gemini-nano-banana-2.1", async () => response)(
+const edit = response => createGeminiImage("fixture", defaultGeminiImageModel, async () => response)(
   "给桥塔换颜色", AbortSignal.timeout(5000), { type: "webImage", imageUrl: "https://images.example.org/bridge.jpg" });
 
 test("Gemini accepts a compact output image in a larger multi-step interaction", async () => {

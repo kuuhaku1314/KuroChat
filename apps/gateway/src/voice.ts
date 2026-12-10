@@ -2,7 +2,7 @@ import { speechRequestSchema, voiceRequestIdSchema } from "@kuroneko/protocol";
 import { voiceBelongsTo, voiceMaxRecordingBytes, voiceMinSamples, voiceSampleRate, voiceWavHeaderBytes, type AudioProvider } from "@kuroneko/protocol/voice";
 import { fail } from "./context.ts";
 import type { GatewayContext } from "./context.ts";
-import { openAIFetch } from "./openai-relay.ts";
+import { openAIFetch, openAIRelay } from "./openai-relay.ts";
 import { speakOpenAI, transcribeOpenAI } from "./openai-voice.ts";
 import { speakGemini, transcribeGemini } from "./gemini-audio.ts";
 import { ProviderError } from "./provider.ts";
@@ -97,6 +97,6 @@ export async function speak(c: GatewayContext) {
   }
   return runVoice(c, parsed.data.requestId, service.provider, async (signal) => {
     if (service.provider === "gemini") return c.body(await speakGemini(service.key, parsed.data, signal), 200, { "Content-Type": "audio/wav" });
-    return c.body(await speakOpenAI(service.key, parsed.data, signal, openAIFetch(c.env)), 200, { "Content-Type": "audio/mpeg" });
+    return c.body(await speakOpenAI(service.key, parsed.data, signal, openAIRelay(c.env)), 200, { "Content-Type": "audio/wav" });
   });
 }

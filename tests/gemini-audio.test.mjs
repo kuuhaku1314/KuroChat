@@ -22,23 +22,39 @@ test("Gemini transcription sends the supplied PCM recording and extracts only th
   const bytes = wave(16000);
   const signal = AbortSignal.timeout(5000);
   const transcript = await transcribeGemini("fixture", asBuffer(bytes), signal, async (url, request) => {
-    assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
+    assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/interactions");
     assert.equal(request.signal, signal);
     assert.equal(request.headers["x-goog-api-key"], "fixture");
     const body = JSON.parse(request.body);
-    assert.deepEqual(body.contents[0].parts[0].inlineData, { mimeType: "audio/wav", data: bytes.toString("base64") });
-    assert.equal(body.generationConfig.responseMimeType, "application/json");
-    assert.match(body.systemInstruction.parts[0].text, /Do not answer/);
-    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
-      { thought: true, text: "hidden" }, { text: '{"text":" 请' }, { text: '查天气。 "}' },
-    ] } }] });
+    assert.equal(request.headers["Api-Revision"], "2026-05-20");
+    assert.deepEqual(body, {
+      model: "gemini-3.5-transcribe", store: false,
+      input: [{ type: "audio", mime_type: "audio/wav", data: bytes.toString("base64") }],
+      generation_config: { transcription_config: { mode: { type: "verbatim" } } },
+    });
+    return Response.json({ status: "completed", steps: [
+      { type: "user_input", content: [{ type: "text", text: "ignored" }] },
+      { type: "model_output", content: [{ type: "text", text: " 请查 " }, { type: "text", text: "API 文档。 " }] },
+    ] });
   });
-  assert.equal(transcript, "请查天气。");
+  assert.equal(transcript, "请查 API 文档。");
   const silent = await transcribeGemini("fixture", asBuffer(bytes), signal, async () =>
-    Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: '{"text":""}' }] } }] }));
+    Response.json({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: "" }] }] }));
   assert.equal(silent, "");
+  for (const steps of [undefined, []]) {
+    assert.equal(await transcribeGemini("fixture", asBuffer(bytes), signal, async () =>
+      Response.json({ status: "completed", steps, usage: { total_output_tokens: 0 } })), "");
+  }
   await assert.rejects(transcribeGemini("fixture", asBuffer(wave(16000, 0)), signal, () => assert.fail("empty WAV must not be sent")), { code: "VOICE_INPUT_REJECTED" });
-  await assert.rejects(transcribeGemini("fixture", asBuffer(bytes), signal, async () => Response.json({ candidates: [{ finishReason: "MAX_TOKENS" }] })), { code: "VOICE_INVALID_RESULT" });
+  for (const result of [
+    { status: "failed", steps: [{ type: "model_output", content: [{ type: "text", text: "partial" }] }] },
+    { status: "completed" },
+    { status: "completed", usage: { total_output_tokens: 1 } },
+    { status: "completed", steps: {}, usage: { total_output_tokens: 0 } },
+    { status: "completed", steps: [{ type: "user_input", content: [{ type: "text", text: "input" }] }] },
+    { status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: 123 }] }] },
+    { status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: "x".repeat(6001) }] }] },
+  ]) await assert.rejects(transcribeGemini("fixture", asBuffer(bytes), signal, async () => Response.json(result)), { code: "VOICE_INVALID_RESULT" });
 });
 
 test("Flash-Lite speech generation keeps the requested text separate from the style and verifies the WAV", async () => {
