@@ -75,6 +75,37 @@ test("the gateway packages PCM only after the complete transcript matches the su
   await assert.rejects(run(packet("error", "rate_limited")), { code: "VOICE_RATE_LIMITED" });
 });
 
+test("spoken numbers, technical names and brief connectors survive transcript formatting changes", async () => {
+  for (const [script, transcript] of [
+    ["2026年12月12日，下午3:30见。", "二〇二六年十二月十二日，下午三点半见。"],
+    ["2026-09-02，上午09:05。", "二零二六年九月二日，上午九点零五分。"],
+    ["温度为 -3°C，湿度 45%。", "温度为零下三摄氏度，湿度百分之四十五。"],
+    ["第2，称取 2.5 kg。", "第二，称取两点五公斤。"],
+    ["共 1002 件，每件 2kg。", "共一千零二件，每件两千克。"],
+    ["1,299 元，步行 3.2 公里。", "一千二百九十九元，步行三点二千米。"],
+    ["Use GPT-6.1, the PDF and the OpenAI API.", "Use GPT six point one, the P.D.F. and the Open AI A P I."],
+    ["Use 2.5 kilograms, then add 12%.", "Use two point five kg, then add twelve percent."],
+    ["Keep 23 files.", "Keep twenty-three files."],
+    ["上传 12 MB 到 Wi-Fi 设备。", "上传十二兆字节到 Wi‑Fi 设备。"],
+    ["操作步骤：第一，打开文件。", "操作步骤是这样：第一，打开文件。"],
+  ]) {
+    await assert.doesNotReject(run(delta + packet("done", transcript), script), script);
+  }
+});
+
+test("spoken values and meaning cannot be silently changed when transcript formatting differs", async () => {
+  for (const [script, transcript] of [
+    ["有 2.5 公斤", "有二十五公斤"], ["-3°C", "三摄氏度"], ["12%", "百分之二十"],
+    ["第 12 项", "第 1、2 项"], ["运行 GPT-6.1", "运行 GPT-6.2"],
+    ["上午09:05", "上午九点五十分"], ["1002 元", "一千二元"],
+    ["总计 $23", "总计 €23"], ["x-2", "x2"],
+    ["Use 12 MB", "Use twelve GB"], ["可以关闭。", "不可以关闭。"],
+    ["请发给 Alice。", "请发给 Alex。"], ["先保存，再退出。", "先保存。"],
+  ]) {
+    await assert.rejects(run(delta + packet("done", transcript), script), { code: "VOICE_SCRIPT_MISMATCH" }, script);
+  }
+});
+
 test("streamed relay audio can exceed a buffered Vercel response and still respects the mobile WAV limit", async () => {
   const samples = Buffer.alloc(256 * 1024, 1);
   const frame = packet("audio", samples.toString("base64"));

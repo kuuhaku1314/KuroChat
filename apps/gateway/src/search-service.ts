@@ -5,6 +5,7 @@ import { openAICitations, verifiedMarkdownCitations, webSearchImages, webSearchP
 import { openAIHeaders } from "./openai-headers.ts";
 import { readOpenAIUsage } from "./openai-usage.ts";
 import { initialUsage, ProviderError } from "./provider.ts";
+import { hasUnsafePageLink } from "./page-links.ts";
 
 export type SearchKind = "web" | "images";
 export type SearchResult = {
@@ -27,7 +28,7 @@ export const searchQueryParameters = {
 export function searchQuery(args: unknown): string | undefined {
   if (!args || typeof args !== "object" || Object.keys(args).length !== 1 || !("query" in args) || typeof args.query !== "string") return;
   const query = args.query.trim();
-  if (query && query.length <= maxQueryLength) return query;
+  if (query && query.length <= maxQueryLength && !hasUnsafePageLink(query)) return query;
 }
 
 export function searchResultsAtOffset(citations: Citation[], offset: number): Citation[] {

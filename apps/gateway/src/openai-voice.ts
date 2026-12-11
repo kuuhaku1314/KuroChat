@@ -5,6 +5,7 @@ import { realtimeSpeechStream, realtimeSpeechUrl } from "../../../deploy/vercel/
 import type { openAIRelay } from "./openai-relay.ts";
 import { openAIHeaders } from "./openai-headers.ts";
 import { ProviderError } from "./provider.ts";
+import { matchesSpokenScript } from "./speech-consistency.ts";
 
 function badResponse() {
   return new ProviderError("VOICE_INVALID_RESULT", "语音服务未返回可用结果，请重试。", true);
@@ -87,13 +88,6 @@ function wave(chunks: Uint8Array[], size: number) {
   return bytes.buffer;
 }
 
-function spokenWords(text: string) {
-  // Ignore typographic punctuation and Markdown, retaining signs, decimal
-  // points and percentages in quantities so a changed value can't pass.
-  return text.normalize("NFKC").toLowerCase().replace(/−/g, "-")
-    .match(/[+-]?\d+(?:[.:/-]\d+)*%?|[\p{L}\p{M}]+/gu)?.join("") ?? "";
-}
-
 export async function speakOpenAI(key: string, { text, voice }: SpeechRequest, signal: AbortSignal, relay?: ReturnType<typeof openAIRelay>) {
   signal.throwIfAborted();
   let stream: ReadableStream<Uint8Array>;
@@ -126,7 +120,7 @@ export async function speakOpenAI(key: string, { text, voice }: SpeechRequest, s
     if (typeof payload !== "string") throw badResponse();
     if (event === "done") {
       if (!size || size % 2) throw badResponse();
-      if (!payload.trim() || spokenWords(payload) !== spokenWords(text)) {
+      if (!matchesSpokenScript(text, payload)) {
         throw new ProviderError("VOICE_SCRIPT_MISMATCH", "朗读与回复原文不一致，请重试。", true);
       }
       return wave(chunks, size);

@@ -1,7 +1,7 @@
 import type { Voice } from "@kuroneko/protocol/voice";
 import { speechByteLimit } from "@kuroneko/protocol/voice";
 
-export type VoiceReceipt = { id: string; conversationId: string; digest: string; voice: Voice };
+export type VoiceReceipt = { id: string; conversationId: string; digest: string; voice: Voice; truncated?: boolean };
 const changed = new EventTarget();
 let opening: Promise<IDBDatabase> | undefined;
 
@@ -69,7 +69,9 @@ export async function recordedAudio(receipt: Omit<VoiceReceipt, "voice"> & { voi
     result(tx.objectStore("receipts").get(receipt.id)), result(tx.objectStore("audio").get(receipt.id)),
   ]);
   if (stored?.digest === receipt.digest && (!receipt.voice || stored.voice === receipt.voice) &&
-      stored.conversationId === receipt.conversationId && audio?.size && audio.size <= speechByteLimit(audio.type)) return audio;
+      stored.conversationId === receipt.conversationId && audio?.size && audio.size <= speechByteLimit(audio.type)) {
+    return { audio, truncated: Boolean(stored.truncated) };
+  }
 }
 
 export function saveVoice(receipt: VoiceReceipt, blob: Blob, signal: AbortSignal) {
@@ -81,8 +83,18 @@ export function saveVoice(receipt: VoiceReceipt, blob: Blob, signal: AbortSignal
   });
 }
 
-export function forgetVoiceReply(id: string) {
-  return write((receipts, audio) => { receipts.delete(id); audio.delete(id); });
+export function forgetVoiceReply(id: string, expected?: VoiceReceipt) {
+  return write((receipts, audio) => {
+    const remove = () => { receipts.delete(id); audio.delete(id); };
+    if (!expected) return remove();
+    // An asynchronous retry may already have replaced the recording for this message.
+    const request = receipts.get(id);
+    request.onsuccess = () => {
+      const current = request.result as VoiceReceipt | undefined;
+      if (current?.conversationId === expected.conversationId && current.digest === expected.digest &&
+          current.voice === expected.voice) remove();
+    };
+  });
 }
 
 export function clearVoices(conversationId?: string) {

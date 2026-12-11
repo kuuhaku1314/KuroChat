@@ -1170,13 +1170,58 @@ test("web image reading follows model vision independently of search and catalog
   const enabled = await models(env);
   assert.equal(enabled.find((model) => model.key === "openai").webImageReading, true);
   assert.equal(enabled.find((model) => model.key === "openai").imageSearch, undefined);
-  assert.equal(enabled.find((model) => model.key.startsWith("gemini-")).webImageReading, undefined);
+  assert.equal(enabled.find((model) => model.key.startsWith("gemini-")).webImageReading, true);
   assert.equal((await models({ ...env, OPENAI_VISION: "false" }))[0].webImageReading, undefined);
   for (const capabilities of [{ webImageReading: false }, { vision: false, webImageReading: true }]) {
     const limited = await models({ ...env, MODEL_CATALOG: { models: [
       { provider: "openai", key: "openai", id: "gpt-6-luna", label: "Luna", capabilities },
+      { provider: "gemini", key: "gemini-4-hydrogen", id: "gemini-4-hydrogen", label: "Hydrogen", capabilities },
     ] } });
     assert.equal(limited[0].webImageReading, undefined);
+    assert.equal(limited[1].webImageReading, undefined);
+  }
+});
+
+test("Gemini budgets selected gallery pixels together with files already opened this turn", async ({ mock }) => {
+  const { token, deviceId } = await pair("Gemini 图片与文件", ["gemini"]);
+  const bindings = { GEMINI_ENABLED: "true", GEMINI_API_KEY: "fixture", GEMINI_CODE_EXECUTION_ENABLED: "true",
+    GEMINI_MODEL: "gemini-4-hydrogen", WEB_SEARCH_PROVIDER: "off", ARTIFACTS: platform.env.ARTIFACTS };
+  const conversationId = crypto.randomUUID();
+  const images = [1, 2].map(n => ({ imageUrl: `https://media.example.org/${n}.jpg`, sourceUrl: `https://example.org/${n}` }));
+  let reads = 0;
+  mock.method(globalThis, "fetch", async (_url, init) => {
+    const { contents } = JSON.parse(init.body);
+    const previous = contents.at(-1).parts[0].functionResponse?.name;
+    let part;
+    if (previous === "inspect_web_images") {
+      reads++;
+      assert.ok(!init.body.includes(images[0].imageUrl) && init.body.includes(images[1].imageUrl));
+      part = { text: "第二张图与说明相符。" };
+    } else {
+      assert.ok(!init.body.includes(images[0].imageUrl) && !init.body.includes(images[1].imageUrl));
+      part = { functionCall: previous === "read_previous_files"
+        ? { name: "inspect_web_images", args: { image_numbers: [2] } }
+        : { name: "read_previous_files", args: { file_numbers: [1] } } };
+    }
+    const chunk = { candidates: [{ content: { parts: [part] }, finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 11, totalTokenCount: 14 } };
+    return new Response("data: " + JSON.stringify(chunk) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+  });
+  for (const size of [50, 21_000]) {
+    const id = crypto.randomUUID();
+    await bindings.ARTIFACTS.put(deviceId + "/" + id, "a".repeat(size), {
+      customMetadata: { conversationId, name: "说明.md", mimeType: "text/markdown", expiresAt: String(Date.now() + 60_000) },
+    });
+    const body = { ...question("根据文件检查第二张图"), modelKey: "gemini-4-hydrogen", conversationId,
+      webImageReferences: images, artifactReferences: [id], fileOutput: true };
+    const response = await call("/v1/chat/stream", { token, body, bindings, globalUnits: 10_000_000 });
+    assert.equal(response.status, 200);
+    const last = (await readChat(response)).at(-1);
+    if (size === 50) {
+      assert.equal(last.event, "done", last.data.code);
+      assert.equal(last.data.usage.inputTokens, 33);
+    } else assert.equal(last.data.code, "WEB_IMAGE_CONTEXT_LIMIT");
+    assert.equal(reads, 1);
   }
 });
 
@@ -1446,6 +1491,106 @@ test("only OpenAI test devices can use Responses and D1 settles the reported tok
   const usage = await (await call("/v1/usage", { token: testDevice.token })).json();
   assert.equal(usage.usedUnits, 53);
   assert.equal(usage.pendingUnits, 0);
+});
+
+test("GPT and Gemini read the selected user page via Google and settle both models without creating a search turn", async ({ mock }) => {
+  const { token } = await pair("网页阅读", ["openai", "gemini"]);
+  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "chat", GEMINI_ENABLED: "true",
+    GEMINI_API_KEY: "reader", GEMINI_MODEL: "gemini-4-hydrogen", PAGE_READER_PROVIDER: "gemini",
+    WEB_SEARCH_PROVIDER: "shared-gemini", IMAGE_SEARCH_PROVIDER: "off" };
+  const page = "https://example.org/second?lang=zh";
+  const msg = (role, text) => ({ role, parts: [{ type: "text", text }] });
+  const messages = [msg("user", "链接 https://example.org/first 和 " + page + "#sources"),
+    msg("assistant", "收到 https://example.org/unrelated"), msg("user", "只看第二个链接，它推荐什么？")];
+  const args = { page_numbers: [2], question: "推荐什么？" };
+  const text = "推荐薄荷茶。";
+  const stream = (...records) => new Response(records.map(r => "data: " + JSON.stringify(r) + "\n\n").join(""),
+    { headers: { "Content-Type": "text/event-stream" } });
+  let reads = 0;
+  mock.method(globalThis, "fetch", async (url, init) => {
+    const data = JSON.parse(init.body);
+    if (url.endsWith(":generateContent")) {
+      reads++;
+      assert.match(url, /gemini-3\.1-flash-lite:generateContent$/);
+      assert.deepEqual(data.tools, [{ urlContext: {} }]);
+      assert.deepEqual(JSON.parse(data.contents[0].parts[0].text), { urls: [page], question: args.question });
+      return Response.json({ candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP",
+        urlContextMetadata: { urlMetadata: [{ retrievedUrl: page, urlRetrievalStatus: "URL_RETRIEVAL_STATUS_SUCCESS" }] } }],
+        usageMetadata: { promptTokenCount: 12, toolUsePromptTokenCount: 100, totalTokenCount: 121 } });
+    }
+    if (url.includes("openai.com")) {
+      const done = output => ({ type: "response.completed", response: { output, usage: { input_tokens: 5, output_tokens: 2 } } });
+      if (data.input.at(-1).type !== "function_call_output") {
+        assert.ok(data.tools.some(t => t.name === "read_web_pages"));
+        return stream(done([{ type: "function_call", name: "read_web_pages", arguments: JSON.stringify(args), call_id: "read" }]));
+      }
+      assert.equal(data.tool_choice, "none");
+      assert.equal(JSON.parse(data.input.at(-1).output).notes, text);
+      return stream({ type: "response.output_text.delta", delta: text }, done([]));
+    }
+    const reply = data.contents.at(-1).parts[0].functionResponse;
+    const gemini = part => stream({ candidates: [{ content: { parts: [part] }, finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 5, totalTokenCount: 7 } });
+    if (!reply) {
+      assert.ok(data.tools[0].functionDeclarations.some(t => t.name === "read_web_pages"));
+      return gemini({ thoughtSignature: "signature", functionCall: { id: "read", name: "read_web_pages", args } });
+    }
+    assert.equal(data.tools, undefined);
+    assert.equal(data.contents.at(-2).parts[0].thoughtSignature, "signature");
+    assert.equal(reply.id, "read");
+    assert.equal(reply.response.notes, text);
+    return gemini({ text });
+  });
+  for (const modelKey of ["openai-terra", "gemini-4-hydrogen"]) {
+    const response = await call("/v1/chat/stream?grounding=1&replaceText=1", { token, bindings,
+      body: { ...question(), messages, modelKey, searchMode: "auto" } });
+    const events = await readChat(response);
+    assert.ok(!events.some(e => e.data.phase === "searching"));
+    assert.equal(events.find(e => e.event === "delta")?.data.text, text);
+    const done = events.at(-1);
+    assert.equal(done.event, "done");
+    assert.equal(done.data.searchSuggestionsHtml, undefined);
+    assert.deepEqual(done.data.citations.map(c => c.url), [page]);
+    assert.equal(done.data.usage.inputTokens, 122);
+    assert.equal(done.data.usage.outputTokens, 13);
+  }
+  assert.equal(reads, 2);
+  const usage = await (await call("/v1/usage", { token })).json();
+  assert.equal(usage.usedUnits, 270);
+  assert.equal(usage.pendingUnits, 0);
+});
+
+test("page selection enforces the tool grant and daily budget before visiting a link", async ({ mock }) => {
+  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "chat", GEMINI_API_KEY: "reader",
+    PAGE_READER_PROVIDER: "gemini", WEB_SEARCH_PROVIDER: "off", IMAGE_SEARCH_PROVIDER: "off" };
+  const { token, deviceId } = await pair("网页工具", ["openai", "gemini"]);
+  const ask = () => call("/v1/chat/stream", { token, bindings,
+    body: { ...question("总结 https://example.org/article"), modelKey: "openai", searchMode: "auto" } });
+  let chats = 0;
+  let revoke = false;
+  mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    chats++;
+    assert.ok(JSON.parse(init.body).tools.some(t => t.name === "read_web_pages"));
+    const db = platform.env.DB;
+    if (revoke) await db.prepare("UPDATE devices SET models_json = ? WHERE id = ?").bind('["openai"]', deviceId).run();
+    else {
+      const reserved = await db.prepare("SELECT reserved_units FROM requests WHERE device_id = ? AND status = 'running'")
+        .bind(deviceId).first("reserved_units");
+      await db.prepare("UPDATE devices SET daily_units = ? WHERE id = ?").bind(reserved + 1, deviceId).run();
+    }
+    const output = [{ type: "function_call", name: "read_web_pages", call_id: "page",
+      arguments: JSON.stringify({ page_numbers: [1], question: "概括" }) }];
+    return new Response("data: " + JSON.stringify({ type: "response.completed", response: { output,
+      usage: { input_tokens: 5, output_tokens: 2 } } }) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+  });
+  assert.equal((await readChat(await ask())).at(-1).data.code, "DAILY_QUOTA");
+  await platform.env.DB.prepare("UPDATE devices SET daily_units = 10000000 WHERE id = ?").bind(deviceId).run();
+  revoke = true;
+  assert.equal((await readChat(await ask())).at(-1).data.code, "SEARCH_FORBIDDEN");
+  assert.equal((await ask()).status, 400);
+  assert.equal(chats, 2);
+  assert.equal((await (await call("/v1/usage", { token })).json()).usedUnits, 14);
 });
 
 test("cross-provider search checks both grants at admission and again before sending the query", async ({ mock }) => {

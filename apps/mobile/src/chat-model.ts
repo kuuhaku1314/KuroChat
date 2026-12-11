@@ -63,6 +63,14 @@ export const defaultPreferences: Preferences = {
   voice: defaultVoice, voiceAutoplay: "off", customInstructions: "",
 };
 
+// The switch means "allow search when needed", even if a saved preference
+// came from a model that also offered forced search.
+export function effectiveSearchMode(model: Model | undefined, preferred: Preferences["searchMode"]) {
+  const modes = model?.searchModes ?? [];
+  if (preferred === "off") return modes.includes("off") ? "off" : modes[0] ?? "off";
+  return modes.includes("auto") ? "auto" : modes.find(mode => mode !== "off") ?? "off";
+}
+
 export const initialTitle = (text: string) => Array.from(text.trim().replace(/\s+/g, " ")).slice(0, 28).join("");
 export const liveSearchHistoryNotice = "Gemini 联网回复和来源仅在本次打开的对话中显示。";
 
@@ -74,7 +82,8 @@ export function replySnapshot(reply: Message): Message {
   if (!reply.googleSearch && !reply.searchSuggestionsHtml) return { ...reply };
   const { googleSearch: _live, searchSuggestionsHtml: _suggestions, citations: _sources, webImages: _images,
     artifacts: _files, ...saved } = reply;
-  return { ...saved, text: "", ...(reply.status === "completed" ? { status: "interrupted", error: liveSearchHistoryNotice } : {}) };
+  return { ...saved, text: "", details: { ...saved.details, googleSearch: true },
+    ...(reply.status === "completed" ? { status: "interrupted", error: liveSearchHistoryNotice } : {}) };
 }
 
 export function retainedReply(previous: Message, attempt: Message, reason: string): Message {
@@ -109,6 +118,19 @@ export function recentArtifactReferences(previous: Message[], modelKey: string, 
   return [...new Set(ids)].slice(-maxArtifactReferences);
 }
 
+// A completed continuation depends on its partial prefix, which may itself be
+// a continuation. An abandoned retry must not pull that prefix into an unrelated turn.
+function continuedReplies(history: Message[], continuing = false) {
+  const indices = new Set<number>();
+  for (let index = history.length - 1; index > 0; index -= 2) {
+    const reply = history[index];
+    const included = wasCompletedReply(reply) || (continuing && !reply.resumeRequestId);
+    if (included && continuing) indices.add(index);
+    continuing = included && reply.details?.continued === true;
+  }
+  return indices;
+}
+
 export function buildContext(
   previous: Message[], prompt: string, model: Model,
   { image, document, customInstructions, continueIncomplete, retryImage, searchMode }: {
@@ -123,6 +145,7 @@ export function buildContext(
   let omittedImages = false;
   let omittedDocuments = false;
   let webImageReferences: WebImage[] | undefined;
+  let editReference: ChatImage | undefined;
   const canReferenceWebImages = ((model.vision && model.webImageReading) || model.webImageEditRetry) && !retryImage;
   const messages: ChatRequest["messages"] = [];
   const googleSearchHistory: GoogleSearchHistoryEntry[] = [];
@@ -152,14 +175,14 @@ export function buildContext(
       attachmentUnits += item.document.inputTokens ?? 0;
     }
   }
+  const continued = continuedReplies(previous, continueIncomplete);
   for (let index = 0; index + 1 < previous.length; index += 2) {
     const user = previous[index];
     const assistant = previous[index + 1];
     if (user.role !== "user" || assistant.role !== "assistant") continue;
-    const continuing = continueIncomplete && index + 2 === previous.length && !assistant.resumeRequestId;
     const completed = wasCompletedReply(assistant);
-    if (!completed && !continuing) continue;
-    const grounded = assistant.googleSearch || assistant.searchSuggestionsHtml || assistant.error === liveSearchHistoryNotice;
+    if (!completed && !continued.has(index + 1)) continue;
+    const grounded = assistant.googleSearch || assistant.details?.googleSearch || assistant.searchSuggestionsHtml || assistant.error === liveSearchHistoryNotice;
     const turn = messages.length / 2 + 1;
     const images = !grounded && assistant.webImages?.length ? readWebImages(assistant.webImages) : undefined;
     const reply = grounded ? googleSearchTurnNote(turn) : assistant.text.trim() ||
@@ -167,6 +190,7 @@ export function buildContext(
         images?.length ? `已找到 ${images.length} 张网页图片。` : completed ? "（这次回复没有可显示的文字。）" : "");
     if (!reply) continue;
     attach(user, user.id);
+    editReference = (completed && assistant.image) || user.image || editReference;
     append("user", user.text, user.reasoningEffort);
     append("assistant", reply);
     if (model.liveSearch && searchMode && searchMode !== "off" && !retryImage &&
@@ -188,7 +212,7 @@ export function buildContext(
     throw new ContextLimitError("附件和聊天上下文合计超出上限，请拆小文件或新建对话。");
   }
   return { messages, inputUnits, textLimit: textContextLimit(model.maxInputBytes, attachmentUnits),
-    attachments, omittedImages, omittedDocuments, webImageReferences,
+    attachments, omittedImages, omittedDocuments, webImageReferences, editReference: image ?? editReference,
     googleSearchHistory: googleSearchHistory.length ? googleSearchHistory : undefined };
 }
 

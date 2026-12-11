@@ -11,7 +11,14 @@ const inputChunkLength = 32_768;
 const encoder = new TextEncoder();
 const heartbeat = encoder.encode(": keep-alive\n\n");
 const zeroUsage = { inputTokens: 0, outputTokens: 0 };
-type State = { phase: "queued" | "running" | "finished"; requestId: string; deviceId?: string; expiresAt: number; imageOnly?: boolean };
+type State = {
+  phase: "queued" | "running" | "finished";
+  requestId: string;
+  requestDigest?: string;
+  deviceId?: string;
+  expiresAt: number;
+  imageOnly?: boolean;
+};
 
 function chunkKey(prefix: string, index: number) {
   return prefix + String(index).padStart(8, "0");
@@ -29,11 +36,13 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
       await this.ctx.blockConcurrencyWhile(() => this.stop(requestId));
       return new Response(null, { status: 204 });
     }
+    const digest = request.headers.get("X-Request-Digest");
     if (request.method === "POST") {
+      if (!digest) return new Response(null, { status: 400 });
       const existing = this.ctx.storage.kv.get<State>("state");
       if (!existing) {
         const input = await request.json<ReplyInput>();
-        const rejected = await this.ctx.blockConcurrencyWhile(() => this.accept(input));
+        const rejected = await this.ctx.blockConcurrencyWhile(() => this.accept(input, digest));
         if (rejected) return rejected;
       }
     }
@@ -41,15 +50,18 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     if (!state || state.expiresAt <= Date.now()) {
       return Response.json(gatewayError(requestId, "REPLY_UNAVAILABLE", "服务端的暂存回复已过期或不存在。"), { status: 404 });
     }
+    if (request.method === "POST" && state.requestDigest && state.requestDigest !== digest) {
+      return Response.json(gatewayError(requestId, "REQUEST_ID_CONFLICT", "请求编号已用于其他消息，请重新发送。"), { status: 409 });
+    }
     return this.follow(state.phase === "finished");
   }
 
-  private async accept(input: ReplyInput) {
+  private async accept(input: ReplyInput, requestDigest: string) {
     if (this.ctx.storage.kv.get("state")) return;
     const rejected = await reserveReply(this.env, input);
     if (rejected) return rejected;
     const state: State = {
-      phase: "queued", requestId: input.request.requestId, deviceId: input.deviceId, expiresAt: Date.now() + replyLifetime,
+      phase: "queued", requestId: input.request.requestId, requestDigest, deviceId: input.deviceId, expiresAt: Date.now() + replyLifetime,
       ...(input.request.webImageEditRetry ? { imageOnly: true } : {}),
     };
     try {

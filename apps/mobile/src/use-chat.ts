@@ -6,7 +6,8 @@ import { deviceTokenSchema, protocolVersion, titleExcerptLength } from "@kuronek
 import { textContextLimit } from "@kuroneko/protocol/context-budget";
 import { imageContextUnits } from "@kuroneko/protocol/images";
 import { ApiError, ChatConnectionError, cancelChat, deleteUploadedDocument, ensureDocument, fetchConfig, fetchTitle, pairDevice, resumeChat, streamChat, updateDeviceName } from "./api";
-import { attachmentPrompt, buildContext, ContextLimitError, createId, defaultPreferences, initialTitle, recentArtifactReferences, replySnapshot, retainedReply, wasCompletedReply } from "./chat-model";
+import { attachmentPrompt, buildContext, ContextLimitError, createId, defaultPreferences, effectiveSearchMode,
+  initialTitle, recentArtifactReferences, replySnapshot, retainedReply, wasCompletedReply } from "./chat-model";
 import type { Conversation, Message, Preferences } from "./chat-model";
 import { documentFiles } from "./documents";
 import type { ChatDocument, PreparedDocument } from "./documents";
@@ -190,9 +191,7 @@ export function useChat() {
     ?? config?.models.find(({ key }) => key === config.defaultModelKey) ?? config?.models[0];
   const model = selectedConversation ? config?.models.find(({ key }) => key === selectedConversation.modelKey)
     : config?.models.find(({ key }) => key === draftModelKey) ?? defaultModel;
-  const searchMode = preferences.searchMode === "off"
-    ? (model?.searchModes.includes("off") ? "off" : model?.searchModes[0] ?? "off")
-    : (model?.searchModes.includes("auto") ? "auto" : model?.searchModes.find((mode) => mode !== "off") ?? "off");
+  const searchMode = effectiveSearchMode(model, preferences.searchMode);
   const savedEffort = selectedConversation
     ? selectedConversation.reasoningEffort ?? messages[messages.length - 2]?.reasoningEffort
     : preferences.reasoningEffort;
@@ -252,7 +251,13 @@ export function useChat() {
       loadingSelection.current = false;
       setLoadingHistory(false);
     } catch (error) {
-      if (load === selection.current) throw error;
+      if (load !== selection.current) return;
+      // Never submit a new question under an existing ID with an empty history.
+      selected.current = null;
+      setActiveId(null);
+      loadingSelection.current = false;
+      setLoadingHistory(false);
+      throw error;
     }
   }
 
@@ -367,7 +372,7 @@ export function useChat() {
         reply.artifacts = artifacts.length ? artifacts : undefined;
         reply.status = "completed";
         reply.finishReason = finishReason;
-        reply.details = replyDiagnostics(saved.resumeRequestId, usage);
+        reply.details = replyDiagnostics(saved.resumeRequestId, usage, undefined, saved.details?.continued);
         reply.cancelRequested = undefined;
         reply.resumeRequestId = undefined;
         accepted = true;
@@ -378,7 +383,7 @@ export function useChat() {
           requestTitle(conversation, question.text, reply.text, token);
         }
       } catch (error) {
-        reply.details = replyDiagnostics(saved.resumeRequestId, undefined, error);
+        reply.details = replyDiagnostics(saved.resumeRequestId, undefined, error, saved.details?.continued);
         failRun(run, error);
         if (legacyEdit && !reply.resumeRequestId) {
           run.reply = { ...retainedReply(legacyEdit, reply, reply.error ?? "已停止重新生成。"), status: "completed",
@@ -472,6 +477,7 @@ export function useChat() {
     const lastReply = regenerate ? messages[messages.length - 1] : undefined;
     const lastUser = regenerate ? messages[messages.length - 2] : undefined;
     if (regenerate && (lastReply?.role !== "assistant" || lastUser?.role !== "user")) return false;
+    const continuing = continueIncomplete || lastReply?.details?.continued === true;
     const webImageEditRetry = edited ? undefined : lastReply?.webImageEdit ?? undefined;
     const retryImage = !edited && (lastReply?.imageGeneration === true || Boolean(webImageEditRetry));
     if (contextFull && !regenerate) return false;
@@ -504,7 +510,7 @@ export function useChat() {
     let context: ReturnType<typeof buildContext>;
     try {
       context = webImageEditRetry ? buildContext([], "重新执行上次的图片编辑。", model) :
-        buildContext(prior, text, model, { image, document, customInstructions, continueIncomplete, retryImage, searchMode: requestSearchMode });
+        buildContext(prior, text, model, { image, document, customInstructions, continueIncomplete: continuing, retryImage, searchMode: requestSearchMode });
     } catch (error) {
       setNotice(errorText(error));
       setContextLimited(error instanceof ContextLimitError);
@@ -533,7 +539,7 @@ export function useChat() {
       createdAt: lastReply?.createdAt ?? now, imageGeneration: retryImage, webImageEdit: webImageEditRetry,
       replacing: lastReply && lastUser ? { user: lastUser, reply: lastReply } : undefined,
       resumeRequestId: resumable ? requestId : undefined,
-      details: replyDiagnostics(requestId),
+      details: replyDiagnostics(requestId, undefined, undefined, continuing),
     };
     const run: Run = {
       reply, conversationId: conversation.id, controller: new AbortController(), writes: Promise.resolve(), userStopped: false,
@@ -592,7 +598,7 @@ export function useChat() {
       }
       let editSource: ChatRequest["editSource"];
       if (!webImageEditRetry && model.imageEditing && model.chatImageGeneration) {
-        const reference = image ?? [...prior].reverse().find(({ image, status }) => image && status === "completed")?.image;
+        const reference = context.editReference;
         if (reference) {
           const existing = context.attachments.find((item) => "image" in item && item.image.id === reference.id);
           if (existing) editSource = existing.index;
@@ -619,12 +625,21 @@ export function useChat() {
         const updated = previous ? { ...conversation, title: previous.title } : conversation;
         return [updated, ...items.filter(({ id }) => id !== conversation.id)];
       });
-      if (onScreen === selection.current) {
+      const reopened = onScreen !== selection.current && selected.current === conversation.id;
+      if (onScreen === selection.current || reopened) {
+        // A selection started during the upload may still be reading the thread
+        // as it looked before this turn was committed.
+        if (reopened && loadingSelection.current) {
+          ++selection.current;
+          loadingSelection.current = false;
+          setLoadingHistory(false);
+        }
         selected.current = conversation.id;
         setActiveId(conversation.id);
         const history = prior.map((message) => {
           const updated = updatedDocuments.get(message.id);
-          return updated ? { ...message, document: updated } : message;
+          if (updated) return { ...message, document: updated };
+          return reopened && message.role === "assistant" ? replySnapshot(message) : message;
         });
         setMessages([...history, user, { ...reply }]);
       }
@@ -677,12 +692,12 @@ export function useChat() {
         run.reply.citations ??= lastReply?.citations;
       }
       run.reply.status = "completed";
-      run.reply.details = replyDiagnostics(requestId, usage);
+      run.reply.details = replyDiagnostics(requestId, usage, undefined, continuing);
       run.reply.finishReason = finishReason;
       run.reply.resumeRequestId = undefined;
       accepted = true;
     } catch (error) {
-      run.reply.details = replyDiagnostics(requestId, undefined, error);
+      run.reply.details = replyDiagnostics(requestId, undefined, error, continuing);
       if (error instanceof ContextLimitError || (error instanceof ApiError && ["CONTEXT_LIMIT", "FILE_CONTEXT_LIMIT"].includes(error.code ?? ""))) {
         setContextLimited(true);
         setNotice(errorText(error));
@@ -839,7 +854,7 @@ export function useChat() {
   return {
     ready, startupError, initialize, token, config, connectionError,
     reconnect: () => { if (token) void connect(token); }, pair, disconnect, renameDevice,
-    preferences, savePreferences, model, defaultModel, chooseModel, reasoningEffort, chooseReasoning, conversations, activeId, messages, loadingHistory,
+    preferences, savePreferences, model, defaultModel, chooseModel, reasoningEffort, chooseReasoning, searchMode, conversations, activeId, messages, loadingHistory,
     busyId, phase, notice, contextLimited, contextFull, select, send,
     editLastQuestion: (text: string) => send(text, true, undefined, false, undefined, true), stop, rename, remove, clear, restoreBackup,
   };

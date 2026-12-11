@@ -74,6 +74,27 @@ test("the streaming reply renders Markdown as its syntax arrives", () => {
   assert.doesNotMatch(preview("<script>alert(1)</script>\n\n![remote](https://example.com/a.png)"), /<script>|<img /);
 });
 
+test("only persistent voice replies show the synthesis action", () => {
+  const html = options => render(ChatContent, {
+    conversationId: "thread", receipts: new Map(), canSynthesizeVoice: true,
+    messages: [{ id: "a", role: "assistant", status: "completed", voiceReply: true, text: "正文", ...options }],
+  });
+  assert.match(html({ citations: [{ url: "https://example.org", title: "article" }] }), />朗读</);
+  for (const flags of [{ voiceReply: false }, { imageGeneration: true }, { googleSearch: true },
+    { details: { googleSearch: true } }, { searchSuggestionsHtml: "<div>search</div>" }]) {
+    assert.doesNotMatch(html(flags), />朗读</);
+  }
+});
+
+test("the settings switch follows the effective mode when the saved search mode is unavailable", () => {
+  const model = { key: "gemini-4-neon", label: "Gemini", reasoningEfforts: ["low"], searchModes: ["off", "auto"] };
+  const renderSettings = searchMode => render(SettingsPanel, {
+    preferences: { ...defaultPreferences, searchMode }, model, models: [model], voicePreview: { playback: null },
+  });
+  assert.match(renderSettings("on"), /aria-checked="true" aria-label="联网搜索"/);
+  assert.match(renderSettings("off"), /aria-checked="false" aria-label="联网搜索"/);
+});
+
 test("only the latest reply and the selected message show contextual actions, including past image search replies", () => {
   const messages = ["user", "assistant", "user", "assistant"].map((role, index) => ({
     id: String(index), role, status: "completed", text: "消息" + index, createdAt: new Date(2025, 2, 1, index, 5).getTime(),

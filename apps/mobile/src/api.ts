@@ -46,14 +46,25 @@ async function request(path: string, init: RequestInit) {
   throw new ApiError(typeof body?.safeMessage === "string" ? body.safeMessage : fallback, response.status, body?.code, body?.requestId);
 }
 
-async function timedRequest<T>(path: string, init: RequestInit, timeoutMs: number, read: (response: Response) => Promise<T>) {
+async function timedRequest<T>(
+  path: string, init: RequestInit, timeoutMs: number, read: (response: Response) => Promise<T>, timeoutMessage?: string,
+) {
+  const signal = init.signal;
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
   const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", cancel, { once: true });
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await request(path, { ...init, signal: controller.signal });
     return await read(response);
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error;
+    if (controller.signal.aborted && timeoutMessage) throw new Error(timeoutMessage);
+    throw error;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", cancel);
   }
 }
 
@@ -112,21 +123,8 @@ export async function fetchTitle(body: TitleRequest, token: string) {
   return titleResponseSchema.parse(result).title;
 }
 
-async function voiceRequest<T>(path: string, init: RequestInit, signal: AbortSignal, read: (response: Response) => Promise<T>) {
-  const controller = new AbortController();
-  const cancel = () => controller.abort();
-  const timeout = setTimeout(cancel, 65_000);
-  signal.addEventListener("abort", cancel, { once: true });
-  if (signal.aborted) cancel();
-  try {
-    return await read(await request(path, { ...init, method: "POST", signal: controller.signal }));
-  } catch (error) {
-    if (controller.signal.aborted && !signal.aborted) throw new Error("等待语音超时，请重试。");
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-    signal.removeEventListener("abort", cancel);
-  }
+function voiceRequest<T>(path: string, init: RequestInit, signal: AbortSignal, read: (response: Response) => Promise<T>) {
+  return timedRequest(path, { ...init, method: "POST", signal }, 65_000, read, "等待语音超时，请重试。");
 }
 
 export function transcribe(id: string, recording: Blob, token: string, signal: AbortSignal, modelKey: string) {
@@ -182,18 +180,19 @@ async function documentTokens(response: Response, id: string): Promise<number> {
 export async function ensureDocument(file: ChatDocument, modelKey: string, token: string, signal: AbortSignal, blob: () => Promise<Blob>) {
   // The original attachment route defaults to Luna.
   const model = modelKey === "openai" ? "" : `modelKey=${encodeURIComponent(modelKey)}`;
+  const read = (response: Response) => documentTokens(response, file.id);
   try {
-    const existing = await request(`/v1/attachments/${file.id}${model ? `?${model}` : ""}`, { headers: authorize(token), signal });
-    return await documentTokens(existing, file.id);
+    return await timedRequest(`/v1/attachments/${file.id}${model ? `?${model}` : ""}`, { headers: authorize(token), signal },
+      12_000, read, "检查附件超时，请重试。");
   } catch (error) {
     if (!(error instanceof ApiError) || error.code !== "ATTACHMENT_UNAVAILABLE") throw error;
   }
   const original = await blob();
   if (original.size !== file.size) throw new Error("文件内容已改变，请重新选择。");
-  const uploaded = await request(`/v1/attachments?id=${file.id}${model ? `&${model}` : ""}`, {
+  // Allow for transport and the gateway's 90-second document processing deadline.
+  return timedRequest(`/v1/attachments?id=${file.id}${model ? `&${model}` : ""}`, {
     method: "POST", headers: { ...authorize(token), "Content-Type": file.mimeType }, body: original, signal,
-  });
-  return documentTokens(uploaded, file.id);
+  }, 105_000, read, "上传附件超时，请重试。");
 }
 
 export async function deleteUploadedDocument(id: string, token: string) {

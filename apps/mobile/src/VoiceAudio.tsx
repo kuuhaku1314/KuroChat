@@ -46,10 +46,10 @@ export function ActiveVoiceAction({ playback, visible, stop }: { playback: Playb
     void player.current?.play().catch(() => setPaused(true));
   }
   return <>
-    <audio hidden ref={player} src={playback.url} onPlaying={() => setPaused(false)}
+    <audio hidden ref={player} src={playback.url} onPlaying={() => setPaused(false)} onError={stop}
       onPause={() => setPaused(true)} onEnded={() => setPaused(true)} />
     {visible && <button type="button" className="action-chip" aria-label={label} onClick={activate}>
-      <Icon className={loading ? "spin" : undefined} size={15} strokeWidth={1.9} /><span>{label}</span>
+      <Icon className={loading ? "spin" : undefined} size={15} strokeWidth={1.9} /><span>{label}{playback.truncated && "（仅前段）"}</span>
     </button>}
   </>;
 }

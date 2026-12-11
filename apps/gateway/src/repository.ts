@@ -181,20 +181,28 @@ export async function claimChatImage(db: D1Database, deviceId: string, requestId
   return result.meta.changes > 0;
 }
 
+// Both updates only affect a running request, even if D1 committed before the connection failed.
+async function finalizeReservation(statement: D1PreparedStatement) {
+  try { await statement.run(); }
+  catch { await statement.run(); }
+}
+
 export async function settle(db: D1Database, deviceId: string, requestId: string, usage?: Usage) {
   const units = usage ? usage.inputTokens + usage.outputTokens : null;
-  await db.prepare(`
+  const statement = db.prepare(`
     UPDATE requests SET status = ?, actual_units = ?, input_tokens = ?, output_tokens = ?, settled_at = ?
     WHERE device_id = ? AND request_id = ? AND status = 'running'
   `).bind(usage ? "completed" : "unknown", units, usage?.inputTokens ?? null, usage?.outputTokens ?? null,
-    Date.now(), deviceId, requestId).run();
+    Date.now(), deviceId, requestId);
+  await finalizeReservation(statement);
 }
 
 export async function settleMedia(db: D1Database, deviceId: string, requestId: string, completed: boolean) {
-  await db.prepare(`
+  const statement = db.prepare(`
     UPDATE requests SET status = ?, actual_units = 0, settled_at = ?
     WHERE device_id = ? AND request_id = ? AND status = 'running' AND (kind = 'image' OR is_voice = 1)
-  `).bind(completed ? "completed" : "unknown", Date.now(), deviceId, requestId).run();
+  `).bind(completed ? "completed" : "unknown", Date.now(), deviceId, requestId);
+  await finalizeReservation(statement);
 }
 
 export async function dailyUsage(db: D1Database, deviceId: string, now: number) {

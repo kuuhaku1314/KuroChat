@@ -45,7 +45,7 @@ Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
 
 ### 断线续传
 
-网关配置中 `resumableChat` 为真时，App 用 `POST /v1/chat/stream?resume=1` 启动可补收的任务。关闭 App 或连接中断后，任务仍可继续。重新打开时用同一设备凭证和原请求编号请求 `GET /v1/chat/stream/:id`，读取已有事件。主动停止使用 `DELETE /v1/chat/stream/:id`。回复完成后可补收 7 天。Gemini 启用原生联网的请求使用实时连接，其搜索来源和建议随本次回复展示。[回复任务实现](../apps/gateway/src/reply-job.ts)
+网关配置中 `resumableChat` 为真时，App 用 `POST /v1/chat/stream?resume=1` 启动可补收的任务。关闭 App 或连接中断后，任务仍可继续。重新打开时用同一设备凭证和原请求编号请求 `GET /v1/chat/stream/:id`，读取已有事件。主动停止使用 `DELETE /v1/chat/stream/:id`。回复完成后可补收 7 天。使用 Google 原生或共享搜索的联网请求使用实时连接，不支持断线补收。[回复任务实现](../apps/gateway/src/reply-job.ts)
 
 ### 配额
 
@@ -59,14 +59,17 @@ Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
 | --- | --- | --- |
 | 文字和文档问答 | `OPENAI_ENABLED=true` 和 `OPENAI_API_KEY` | `GEMINI_ENABLED=true` 和 `GEMINI_API_KEY` |
 | 上传图片问答 | `OPENAI_VISION=true` | 默认开启，可设 `GEMINI_VISION=false` |
-| 对话中按序号解读刚搜到的网页图片 | 支持，可通过模型清单中的 `webImageReading` 关闭 | 尚未接入 |
+| 按序号解读刚搜到的网页图片 | 需开启视觉能力 | Gemini 3 和 4 系列需开启视觉能力 |
 | 查找可展示的网页图片 | `IMAGE_SEARCH_PROVIDER=openai` | Gemini 会话可以调用同一个 OpenAI 搜图服务 |
 | 网页文字搜索 | `WEB_SEARCH_PROVIDER=shared-openai` | `WEB_SEARCH_PROVIDER=shared-gemini` |
+| 按链接阅读网页 | `PAGE_READER_PROVIDER=openai` | `PAGE_READER_PROVIDER=gemini` |
 | 会话自动标题 | `TITLE_PROVIDER=openai` | `TITLE_PROVIDER=gemini` |
 | 图片生成和编辑 | `IMAGE_PROVIDER=openai`，可指定 `OPENAI_IMAGE_MODEL` | `IMAGE_PROVIDER=gemini`，可指定 `GEMINI_IMAGE_MODEL` |
 | 代码执行和文件导出 | `OPENAI_FILE_OUTPUT_ENABLED=true` 并绑定 `ARTIFACTS` | `GEMINI_CODE_EXECUTION_ENABLED=true`、绑定 `ARTIFACTS` 并选用支持的模型 |
 | 语音输入 | `TRANSCRIPTION_PROVIDER=openai` | `TRANSCRIPTION_PROVIDER=gemini` |
 | 回复朗读 | `SPEECH_PROVIDER=openai` | `SPEECH_PROVIDER=gemini` |
+
+在模型清单中设置 `capabilities.webImageReading: false` 可关闭该模型的网页读图功能。搜图和读图可以使用不同的供应商。
 
 选择 Gemini 生成或编辑图片时，默认使用 Nano Banana 3（`gemini-nano-banana-3`），输出 1K 方形 JPEG。可用 `GEMINI_IMAGE_MODEL=gemini-nano-banana-2.1` 指定上一代模型。透明 PNG、分层和 8K 输出需要单独的应用支持。[Google 图片生成文档](https://aistudio.google.com/docs/image-generation)
 
@@ -113,13 +116,35 @@ npm run dev:mobile
 | `native` | 两类会话各自使用原生搜索 |
 | `shared-gemini` | 任一获准的会话都可以提交独立查询给 Google；Gemini 返回最终答案、引用和 Google 搜索建议 |
 | `shared-openai` | 任一获准的会话都可以使用 OpenAI 搜索并显示带引用的答案 |
-| `off` | 全部关闭 |
+| `off` | 关闭网页文字搜索，独立搜图和网页阅读仍按各自配置启用 |
 
 省略这个变量时，OpenAI 默认提供搜索，Gemini 由 `GEMINI_SEARCH_ENABLED` 控制。可在模型目录中用 `capabilities.search: false` 关闭单个模型的搜索。联调时可以问一个需要当前资料的问题，点开回复中的引用核对来源。搜图、解读和编辑的调用方式见[提示词与工具](prompt-and-tools.md)。
 
 `IMAGE_SEARCH_PROVIDER=openai` 让已获授权的聊天模型使用独立搜图服务。`native`（默认）沿用原生搜图，`off` 关闭搜图。用 `OPENAI_SEARCH_MODEL` 或 `GEMINI_SEARCH_MODEL` 指定执行模型，默认分别为 GPT-6.1 Terra 和 Gemini 3.1 Flash-Lite。
 
 首次搜索发送模型整理的查询。Google 联网结果与搜索建议直接展示给提问者。聊天模型收到用户原话和搜索轮次标记。追问某轮结果时，Google 可以收到该轮先前显示的回答以及新的查询。App 在本次打开中最多提供最近四条可引用的回答，合计 12 KiB。重新打开会话或原文超出此范围时，仍可根据用户原话重新检索。[Google 搜索 Grounding 条款](https://aistudio.google.com/docs/terms#grounding-with-google-search)
+
+## 选择网页阅读供应商
+
+在网关配置中设置 `PAGE_READER_PROVIDER`，所有获授权的聊天模型都可按需调用同一家阅读服务。App 沿用「联网搜索」开关。关闭开关后，本轮不会提供网页阅读工具。
+
+| 值 | 默认阅读模型 | 如何确认已读 |
+| --- | --- | --- |
+| `gemini` | `gemini-3.1-flash-lite` | [URL Context](https://aistudio.google.com/docs/url-context) 逐个返回指定地址的读取成功记录 |
+| `openai` | `gpt-6.1-terra` | [Web Search](https://developers.openai.com/api/docs/guides/tools-web-search#output-and-citations) 返回打开页面的记录、各页非空结果及对应引用 |
+| `off` 或未配置 | 无 | 关闭独立网页阅读工具 |
+
+例如，以下配置让 GPT 和 Gemini 都用 Google 阅读链接，同时用 OpenAI 查找图片。
+
+```dotenv
+PAGE_READER_PROVIDER=gemini
+WEB_SEARCH_PROVIDER=shared-gemini
+IMAGE_SEARCH_PROVIDER=openai
+```
+
+用 `PAGE_READER_MODEL` 可指定该服务的阅读模型。设备需同时获得聊天和阅读供应商的授权，网关需配置对应密钥。权限不足或读取失败时不会自动改用另一家。模型清单中的 `capabilities.pageReading` 可单独开关网页阅读，省略时沿用该模型的 `capabilities.search`。
+
+网关只在模型选择链接后追加预留用量，按聊天和阅读服务报告的用量合计结算。阅读长网页会消耗额外输入 token。阅读供应商接收选中的公开网址和模型提炼的问题。请勿在聊天中粘贴含密钥、登录凭证或私人分享令牌的链接。
 
 ## Vercel OpenAI 转发
 
@@ -169,5 +194,7 @@ SPEECH_PROVIDER=openai
 `POST /v1/audio/transcribe?id=<uuid>` 接收最长 45 秒、16 kHz 单声道 PCM WAV。选择 Gemini 时，网关将整段录音提交给 `gemini-3.5-transcribe`，使用逐字模式并自动识别语言。选择 OpenAI 时使用 `gpt-transcribe`。转写结果进入输入框，用户可编辑并发送给当前聊天模型。[Gemini 音频转写](https://aistudio.google.com/docs/transcribe)
 
 `POST /v1/audio/speech` 朗读回复开头最多 1,200 个字符。选择 OpenAI 时，服务端通过 Realtime WebSocket 调用 `gpt-realtime-2.1-mini`，以 1.15 倍速朗读。选择 Gemini 时使用 `gemini-3.8-flash-lite-tts`。两个服务都向 App 返回 WAV。使用 Vercel 中转时，更新中转函数后再更新网关，Realtime 连接由中转函数向 OpenAI 发起。[OpenAI 朗读迁移说明](https://developers.openai.com/api/docs/guides/text-to-speech)
+
+App 会保留 Markdown 链接的可见文字，跳过隐藏网址和引用标签。OpenAI 朗读会比对随音频返回的转录文字，允许常见的数字读法、缩写和短语气词。校验未通过时返回 `VOICE_SCRIPT_MISMATCH`，不保存录音，也不另行调用语音识别。Google 搜索的临时回答不参与朗读。
 
 转写与朗读共用设备的每日语音额度。自动朗读默认关闭，开启后只在语音提问后触发。用户选择温暖、沉稳、亲切或活泼，切换服务时沿用已选风格。试听使用随 APK 附带的样本，重播已保存的回复语音直接读取本机录音。[语音设置与限额](../packages/protocol/src/voice.ts)

@@ -6,7 +6,9 @@ import { after, before, test } from "node:test";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { readEvents } from "@kuroneko/protocol/sse";
-import { issuePairCode } from "../apps/gateway/src/repository.ts";
+import { issuePairCode, reserve } from "../apps/gateway/src/repository.ts";
+import { runReply } from "../apps/gateway/src/chat.ts";
+import { mockProvider } from "../apps/gateway/src/provider.ts";
 
 let worker, db, imageUpstream;
 before(async () => {
@@ -78,6 +80,14 @@ test("closing the stream leaves the reply running, replays the same output, and 
   assert.equal(resumed.at(-1).event, "done");
   assert.ok(resumed.filter(({ event }) => event === "delta").map(({ data }) => data.text).join("").startsWith(text));
   assert.deepEqual(await events(await call("/v1/chat/stream?resume=1", token, "POST", input)), resumed);
+  for (const changed of [{ conversationId: crypto.randomUUID() }, { messages: [
+    { role: "user", parts: [{ type: "text", text: "不同的问题" }] },
+  ] }]) {
+    const conflict = await call("/v1/chat/stream?resume=1", token, "POST", { ...input, ...changed });
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, "REQUEST_ID_CONFLICT");
+  }
+  assert.deepEqual(await events(await call(route, token)), resumed);
   const row = await db.prepare("SELECT COUNT(*) AS count, SUM(actual_units) AS tokens FROM requests WHERE device_id=? AND request_id=?")
     .bind(deviceId, input.requestId).first();
   assert.equal(row.count, 1);
@@ -97,6 +107,63 @@ test("a manual stop cancels the job and its replay reports the same stop", { tim
   const stopped = await events(await call(route, token));
   assert.equal(stopped.at(-1).data.code, "GENERATION_STOPPED");
   assert.deepEqual(await events(await call("/v1/chat/stream?resume=1", token, "POST", input)), stopped);
+});
+
+test("retrying an ambiguous D1 settlement preserves the complete reply and charges only once", async ({ mock }) => {
+  const { deviceId } = await pair("结算重试设备");
+  const request = question();
+  const usage = { inputTokens: 7, outputTokens: 6 };
+  const generate = mock.method(mockProvider, "generate", async function* () {
+    yield { event: "done", data: { finishReason: "stop", usage } };
+  });
+  const reservation = { deviceId, requestId: request.requestId, modelKey: "mock", units: 500, globalUnits: 10_000_000, now: Date.now() };
+  assert.equal(await reserve(db, reservation), "reserved");
+  let writes = 0;
+  const flakyDb = {
+    prepare(sql) {
+      if (!sql.includes("UPDATE requests SET status")) return db.prepare(sql);
+      return { bind: (...args) => ({ run: async () => {
+        const result = await db.prepare(sql).bind(...args).run();
+        if (++writes === 1) throw new Error("Connection closed after D1 committed");
+        assert.equal(result.meta.changes, 0);
+        return result;
+      } }) };
+    },
+  };
+  const received = [];
+  await runReply({ DB: flakyDb }, { deviceId, request, units: 500, documents: [], inputBytes: 18 },
+    new AbortController(), event => received.push(event));
+  assert.equal(writes, 2);
+  assert.equal(generate.mock.callCount(), 1);
+  assert.deepEqual(received.map(({ event }) => event), ["start", "done"]);
+  assert.deepEqual(received.at(-1).data.usage, usage);
+  assert.deepEqual(await db.prepare("SELECT status, actual_units FROM requests WHERE device_id=? AND request_id=?")
+    .bind(deviceId, request.requestId).first(), { status: "completed", actual_units: 13 });
+});
+
+test("stopping before dispatch releases the token hold, while an unconfirmed call keeps its reservation", async ({ mock }) => {
+  const { deviceId } = await pair("停止结算设备");
+  const controller = new AbortController();
+  const generate = mock.method(mockProvider, "generate", async function* () {
+    controller.abort();
+    yield { event: "status", data: { phase: "generating" } };
+  });
+  for (const beforeDispatch of [true, false]) {
+    const request = question();
+    const cancellation = beforeDispatch ? new AbortController() : controller;
+    const reservation = { deviceId, requestId: request.requestId, modelKey: "mock", units: 500, globalUnits: 10_000_000, now: Date.now() };
+    assert.equal(await reserve(db, reservation), "reserved");
+    const received = [];
+    await runReply({ DB: db }, { deviceId, request, units: 500, documents: [], inputBytes: 18 }, cancellation, event => {
+      received.push(event);
+      if (beforeDispatch && event.event === "start") cancellation.abort();
+    });
+    assert.equal(received.at(-1).data.code, "GENERATION_STOPPED");
+    const row = await db.prepare("SELECT status, COALESCE(actual_units, reserved_units) AS units FROM requests WHERE device_id=? AND request_id=?")
+      .bind(deviceId, request.requestId).first();
+    assert.deepEqual(row, beforeDispatch ? { status: "completed", units: 0 } : { status: "unknown", units: 500 });
+  }
+  assert.equal(generate.mock.callCount(), 1);
 });
 
 test("an edit survives disconnect and the saved recipe retries the same original exactly once", { timeout: 15_000 }, async (t) => {

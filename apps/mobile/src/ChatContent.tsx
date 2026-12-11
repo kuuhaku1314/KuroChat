@@ -13,7 +13,7 @@ import { WebImageResults } from "./WebImageResults";
 import { liveSearchHistoryNotice } from "./chat-model";
 import type { Message } from "./chat-model";
 import { citationSources, sourceSiteLabel } from "./citations";
-import { formatClockTime, modelCapabilities, phaseMeta, timeGreeting } from "./copy";
+import { canReadReply, formatClockTime, modelCapabilities, phaseMeta, timeGreeting } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
 import { MessageImage } from "./ImagePreview";
 import type { ChatImage } from "./images";
@@ -365,8 +365,7 @@ export function ChatContent({
               const voiceReply = playback?.id === message.id ? playback : undefined;
               const cached = receipts.get(message.id);
               const receipt = cached?.conversationId === conversationId ? cached : undefined;
-              const readable = showActions && !voiceReply && message.status === "completed" &&
-                !message.imageGeneration && Boolean(message.text.trim());
+              const readable = showActions && !voiceReply && canReadReply(message);
               const showPhase = streaming && !message.cancelRequested && (!message.text || ["searching", "image", "reading_web_images", "checking_time", "calculating", "processing_file"].includes(phase));
 
               return (

@@ -3,6 +3,9 @@ import type { GatewayEnv } from "./context.ts";
 import { modelGrant } from "./model-access.ts";
 import { createOpenAISearch, type SearchService } from "./search-service.ts";
 import { createGeminiSearch } from "./gemini-search-service.ts";
+import { createGeminiPageReader } from "./gemini-page-reader.ts";
+import { createOpenAIPageReader } from "./openai-page-reader.ts";
+import type { PageReader } from "./page-reader.ts";
 import { createGeminiProvider } from "./gemini.ts";
 import { imageBackend } from "./image-backend.ts";
 import { builtInCatalog, readModelCatalog } from "./model-catalog.ts";
@@ -31,7 +34,8 @@ function applySettings(provider: ChatProvider, settings: ModelSettings) {
   }
   if (capabilities?.imageSearch === false || (capabilities?.search === false && capabilities.imageSearch !== true)) delete model.imageSearch;
   if (capabilities?.vision === false) model.vision = false;
-  if (settings.provider === "openai" && model.vision && capabilities?.webImageReading !== false) model.webImageReading = true;
+  const supportsImageTools = settings.provider === "openai" || /^gemini-[34][.-]/.test(settings.id);
+  if (supportsImageTools && model.vision && capabilities?.webImageReading !== false) model.webImageReading = true;
   if (capabilities?.voice === false) model.voice = false;
   provider.voiceCapabilities = capabilities;
   if (capabilities?.files === false) model.files = false;
@@ -74,6 +78,14 @@ export function availableProviders(env: GatewayEnv["Bindings"], grants?: string[
   const googleSearchService = sharedGoogle && checked(sharedGoogle, "gemini");
   const webSearchService = searchProvider === "shared-openai" ? openAISearchService : googleSearchService;
   const imageSearchService = imageSearchProvider === "openai" ? openAISearchService : undefined;
+  const pageGrant = env.PAGE_READER_PROVIDER?.trim();
+  const pageModel = env.PAGE_READER_MODEL?.trim();
+  let reader: PageReader | undefined;
+  if (pageGrant === "gemini" && geminiKey && (!grants || grants.includes(pageGrant))) {
+    reader = createGeminiPageReader(geminiKey, pageModel || "gemini-3.1-flash-lite", fetch);
+  } else if (pageGrant === "openai" && openAIKey && (!grants || grants.includes(pageGrant))) {
+    reader = createOpenAIPageReader(openAIKey, pageModel || "gpt-6.1-terra", openAIFetch(env));
+  }
   const models = readModelCatalog(env.MODEL_CATALOG)?.models ?? builtInCatalog(env.GEMINI_MODEL?.trim() || "gemini-3.1-flash-lite");
   const openAIEnabled = env.OPENAI_ENABLED === "true" && openAIKey && models.some(({ provider }) => provider === "openai");
   const openAITransport = openAIEnabled ? openAIFetch(env) : fetch;
@@ -114,6 +126,15 @@ export function availableProviders(env: GatewayEnv["Bindings"], grants?: string[
     provider.model.chatImageGeneration = Boolean(image);
     if (image) provider.model.imageEditing = true;
     const configured = applySettings(provider, settings);
+    if (configured && reader && pageGrant && (settings.capabilities?.pageReading ?? allowWeb)) {
+      configured.model.pageReading = true;
+      if (!configured.model.searchModes.includes("auto")) configured.model.searchModes = ["off", "auto"];
+      configured.pageReader = async (urls, question, signal) => {
+        await authorizeSearch?.(pageGrant, signal);
+        signal.throwIfAborted();
+        return reader(urls, question, signal);
+      };
+    }
     if (configured?.model.liveSearch && geminiKey && (!grants || grants.includes("gemini"))) {
       const google = sharedGoogle ?? createGeminiSearch(geminiKey, settings.id, fetch);
       configured.refineGoogleSearch = async (query, previousAnswer, signal) => {

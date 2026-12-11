@@ -173,6 +173,7 @@ export type Model = {
   liveSearch?: boolean;
   imageSearch?: boolean;
   webImageReading?: boolean;
+  pageReading?: boolean;
   webImageEditRetry?: boolean;
 };
 export type GatewayConfig = {

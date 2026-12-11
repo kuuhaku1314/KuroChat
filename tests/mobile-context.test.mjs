@@ -88,6 +88,43 @@ test("暂存到期的半条回复不进入正常上下文，主动续写会带�
   assert.deepEqual(buildContext([...complete, ...partial], "下一问", model, { continueIncomplete: true }).messages, baseline.messages);
 });
 
+test("多次接着写及其重试保留已采用的原问题、半段回复和附件位置", () => {
+  const model = { maxInputBytes: defaultTextContextUnits, vision: true };
+  const original = turn("图上说了哪三点？", "第一点", "interrupted");
+  original[0].image = { id: "source" };
+  const first = turn("接着写", "第二点", "stopped");
+  first[1].details = { continued: true };
+  const second = turn("接着写", "第三点");
+  second[1].details = { continued: true };
+  const retry = buildContext([...original, ...first], "接着写", model, { continueIncomplete: true });
+  const next = buildContext([...original, ...first, ...second], "上面哪一点最重要？", model);
+  assert.deepEqual(next.messages.slice(0, -2), retry.messages);
+  assert.deepEqual(next.messages.map(m => m.parts[0].text), [
+    "图上说了哪三点？", "第一点", "接着写", "第二点", "接着写", "第三点", "上面哪一点最重要？",
+  ]);
+  assert.deepEqual(next.attachments, [{ image: original[0].image, index: 0, messageId: original[0].id }]);
+  assert.deepEqual(buildContext([...original, ...first], "换个话题", model).messages,
+    buildContext([], "换个话题", model).messages);
+  assert.throws(() => buildContext([...original, ...first, ...second], "下一问", { ...model, maxInputBytes: 110 }), ContextLimitError);
+});
+
+test("编辑只使用实际纳入历史的图片，跳过生成失败或仍待补收的图片轮次", () => {
+  const model = { maxInputBytes: defaultTextContextUnits, vision: true };
+  const successful = turn("生成图片", "完成");
+  successful[1].image = { id: "generated" };
+  successful[1].imageGeneration = true;
+  const failed = turn("换个颜色", "部分回复", "failed");
+  failed[0].image = { id: "excluded" };
+  const history = [...successful, ...failed];
+  assert.equal(buildContext(failed, "编辑上图", model).editReference, undefined);
+  assert.equal(buildContext(history, "编辑上图", model).editReference.id, "generated");
+  const current = { id: "current" };
+  assert.equal(buildContext(history, "编辑这张", model, { image: current }).editReference, current);
+  assert.equal(buildContext(history, "接着写", model, { continueIncomplete: true }).editReference.id, "excluded");
+  failed[1].resumeRequestId = createId();
+  assert.equal(buildContext(history, "接着写", model, { continueIncomplete: true }).editReference.id, "generated");
+});
+
 test("生图对话保留文字上下文，并把图片留在本机历史", () => {
   const generated = turn("画一只戴黄帽的黑猫", "");
   Object.assign(generated[1], { status: "completed", imageGeneration: true, image: { id: "generated" } });

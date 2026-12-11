@@ -10,6 +10,7 @@
     "GLOBAL_DAILY_UNITS": "10000000",
     "MOCK_ENABLED": "false",
     "WEB_SEARCH_PROVIDER": "openai",
+    "PAGE_READER_PROVIDER": "openai",
     "IMAGE_SEARCH_PROVIDER": "native",
     "IMAGE_PROVIDER": "native",
     "TITLE_PROVIDER": "native",

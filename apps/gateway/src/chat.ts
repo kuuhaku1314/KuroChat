@@ -18,6 +18,7 @@ import { createSandbox, deleteSandbox, retrieveOutputFile, stageArtifact } from 
 import { createOpenAIFiles } from "./openai-files.ts";
 import { openAIFetch } from "./openai-relay.ts";
 import { webImageCatalog } from "./web-image-catalog.ts";
+import { createPageTool } from "./page-reader.ts";
 import { ProviderError } from "./provider.ts";
 import type { ChatProvider, ProviderEvent, ProviderImageSource, ResolvedDocument } from "./provider.ts";
 import { availableProviders } from "./providers.ts";
@@ -35,6 +36,7 @@ export type ReplyInput = {
   documents: [string, ResolvedDocument][];
   artifacts?: Artifact[];
   artifactTextBudget?: number;
+  pageTextBudget?: number;
   webImageReadLimit?: number;
   webImageEditing?: boolean;
   replaceGroundingText?: boolean;
@@ -46,15 +48,24 @@ export const generationLimitMs = 150_000;
 const sandboxLimitMs = 120_000;
 
 export async function runReply(
-  env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, artifactTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, replaceGroundingText, units }: ReplyInput,
+  env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, artifactTextBudget, pageTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, replaceGroundingText, units }: ReplyInput,
   controller: AbortController, emit: (event: ChatEvent) => void | Promise<unknown>, googleHistory?: ChatRequest["googleSearchHistory"],
 ) {
   const messageId = crypto.randomUUID();
   const requestId = request.requestId;
   const { DB: db } = env;
   const retry = request.webImageEditRetry;
-  let usage: Usage | undefined = retry ? { inputTokens: 0, outputTokens: 0 } : undefined;
+  let usage: Usage | undefined = { inputTokens: 0, outputTokens: 0 };
   let settled = false;
+  async function settleUsage() {
+    try {
+      await settle(db, deviceId, requestId, usage);
+      settled = true;
+    } catch {
+      // The reservation still covers this request. Keep an already-generated reply available to the device.
+      console.error(JSON.stringify({ requestId, code: "SETTLEMENT_FAILED" }));
+    }
+  }
   const staged: string[] = [];
   let sandboxId: string | undefined;
   let sandboxTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -63,6 +74,7 @@ export async function runReply(
   const { signal } = controller;
   try {
     await emit({ event: "start", data: { requestId, messageId, modelKey: request.modelKey } });
+    signal.throwIfAborted();
     const grantRow = await db.prepare("SELECT models_json FROM devices WHERE id = ? AND status = 'active'")
       .bind(deviceId).first<{ models_json: string }>();
     const grants: string[] = grantRow ? JSON.parse(grantRow.models_json) : [];
@@ -79,7 +91,21 @@ export async function runReply(
     const key = bucket && modelGrant(request.modelKey) === "openai" ? env.OPENAI_API_KEY?.trim() : undefined;
     const fetcher = key ? openAIFetch(env) : fetch;
     const readLimit = provider.model.webImageReading ? webImageReadLimit ?? 0 : 0;
+    const priorFiles = new Map(artifacts?.map((artifact) => [artifact.id, artifact]));
+    let contextRoom = artifactTextBudget ?? pageTextBudget ?? attachmentContextUnits;
     const job = { request, messageId, inputBytes, documents: new Map(documents),
+      pageTool: createPageTool(request, pageTextBudget === undefined ? undefined : provider.pageReader, async count => {
+        // Reader input varies with page size. Reserve only after selection and settle both models' actual usage.
+        const limit = Math.min(12_288, contextRoom);
+        if (limit < 512) throw new ProviderError("PAGE_CONTEXT_LIMIT", "本轮剩余上下文不足以阅读网页，请新建对话。");
+        const output = provider.outputBudget?.(request.reasoningEffort) ?? provider.model.maxOutputTokens;
+        const extra = count * 32_768 + attachmentContextUnits + limit + 2 * output;
+        if (!await extendChatReservation(db, deviceId, requestId, request.modelKey, units,
+          extra, Number(env.GLOBAL_DAILY_UNITS), Date.now())) {
+          throw new ProviderError("DAILY_QUOTA", "本次网页阅读所需额度不足，请稍后再试。");
+        }
+        return limit;
+      }),
       refineGoogleSearch: provider.refineGoogleSearch && request.searchMode !== "off" && !retry
         ? googleRefinement(request.messages, googleHistory, provider.refineGoogleSearch) : undefined,
       webImageReadLimit: readLimit, replaceGroundingText,
@@ -87,12 +113,19 @@ export async function runReply(
       reserveWebImageRead: readLimit && webImageRoundUnits !== undefined ? async (count: number) => {
         signal.throwIfAborted();
         if (!Number.isSafeInteger(count) || count < 1 || count > readLimit) return false;
+        if (count * imageContextUnits > contextRoom) {
+          throw new ProviderError("WEB_IMAGE_CONTEXT_LIMIT", "这次读取的文件和图片超出上下文上限，请减少图片数量或新建对话。");
+        }
         return extendChatReservation(db, deviceId, requestId, request.modelKey, units,
           webImageRoundUnits + count * imageContextUnits, Number(env.GLOBAL_DAILY_UNITS), Date.now());
       } : undefined,
-      artifacts: new Map(artifacts?.map((artifact) => [artifact.id, artifact])),
-      readArtifactTexts: bucket && artifactTextBudget !== undefined ? (ids: string[], signal: AbortSignal) =>
-        readArtifactTexts(bucket, deviceId, request.conversationId, ids.map((id) => artifacts?.find((file) => file.id === id)), artifactTextBudget, signal) : undefined,
+      artifacts: priorFiles,
+      readArtifactTexts: bucket && artifactTextBudget !== undefined ? async (ids: string[], signal: AbortSignal) => {
+        const selected = ids.map(id => priorFiles.get(id));
+        const files = await readArtifactTexts(bucket, deviceId, request.conversationId, selected, contextRoom, signal);
+        contextRoom -= selected.reduce((sum, file) => sum + (file?.size ?? 0), 0);
+        return files;
+      } : undefined,
       stageArtifact: bucket && key ? async (id: string, signal: AbortSignal) => {
         if (!artifacts?.some((artifact) => artifact.id === id)) throw new ProviderError("ARTIFACT_UNAVAILABLE", "引用的文件不可用。");
         const uploaded = await stageArtifact(key, fetcher, bucket, deviceId, id, signal);
@@ -109,14 +142,17 @@ export async function runReply(
     if (request.fileOutput && !bucket) throw new ProviderError("FILE_OUTPUT_FORBIDDEN", "该模型暂未开放文件导出。");
     if (request.editSource !== undefined && !provider.model.imageEditing) throw new ProviderError("IMAGE_EDIT_FORBIDDEN", "该模型暂未开放图片编辑。");
     if (retry && !provider.model.webImageEditRetry) throw new ProviderError("IMAGE_EDIT_FORBIDDEN", "该模型暂未开放网页图片编辑。");
+    signal.throwIfAborted();
+    // Preparation consumes no chat tokens. Once dispatched, hold the reservation until usage is known.
+    if (!retry) usage = undefined;
     // A saved edit already has the exact brief and source chosen on the first turn.
     const events: Iterable<ProviderEvent> | AsyncIterable<ProviderEvent> = retry
       ? [{ event: "done", data: { finishReason: "stop", usage }, imagePrompt: retry.prompt }]
       : provider.generate(job, signal);
     for await (const event of events) {
+      if (event.event === "done") usage = event.data.usage;
       signal.throwIfAborted();
       if (event.event === "done") {
-        usage = event.data.usage;
         if (event.imagePrompt) {
           if (!request.imageMode || !provider.generateImage) throw new ProviderError("IMAGE_FORBIDDEN", "这台设备未开通生图。");
           let source: ProviderImageSource | undefined;
@@ -175,8 +211,7 @@ export async function runReply(
           const siteName = citation.siteName ?? knownCitationSite(source ?? new URL(citation.url).hostname) ?? source;
           if (siteName) citation.siteName = siteName;
         }
-        await settle(db, deviceId, requestId, usage);
-        settled = true;
+        await settleUsage();
         await emit({ event: "done", data: event.data });
         return;
       }
@@ -192,14 +227,7 @@ export async function runReply(
         : cause instanceof ProviderError
           ? gatewayError(requestId, cause.code, cause.message, cause.retryable)
           : gatewayError(requestId, "GENERATION_FAILED", "生成未完成，请重试。", true);
-    if (!settled) {
-      try {
-        await settle(db, deviceId, requestId, usage);
-        settled = true;
-      } catch {
-        console.error(JSON.stringify({ requestId, code: "SETTLEMENT_FAILED" }));
-      }
-    }
+    if (!settled) await settleUsage();
     await emit({ event: "error", data: error });
   } finally {
     clearTimeout(timeout);
@@ -286,7 +314,7 @@ function canEditWebImages(provider: ChatProvider, request: ChatRequest) {
 
 function budgetWebImages(request: ChatRequest, provider: ChatProvider, imageSlots: number, textRoom: number, contextRoom: number) {
   const images = request.webImageReferences;
-  if (images?.length && (modelGrant(request.modelKey) === "openai" || canEditWebImages(provider, request)) && request.imageMode !== "retry") {
+  if (images?.length && (provider.model.webImageReading || canEditWebImages(provider, request)) && request.imageMode !== "retry") {
     const editing = canEditWebImages(provider, request);
     const limit = provider.model.webImageReading ? Math.min(images.length, imageSlots, Math.floor(contextRoom / imageContextUnits)) : 0;
     for (let count = limit; count >= 0; count--) {
@@ -381,16 +409,18 @@ export async function chat(c: GatewayContext) {
   const artifacts = bucket && request.artifactReferences?.length ? (await Promise.all([...new Set(request.artifactReferences)]
     .map((id) => artifactMetadata(bucket, device.id, id, request.conversationId)))).filter((item) => item !== undefined) : undefined;
   const remainingContext = attachmentContextUnits - textUnits - attachmentUnits;
-  const artifactTextBudget = request.artifactReferences?.length && modelGrant(request.modelKey) === "gemini"
-    ? Math.min(remainingContext, artifacts?.filter((file) => isTextArtifact(file) && file.size <= remainingContext)
-      .reduce((sum, file) => sum + file.size, 0) ?? 0) : undefined;
   const webImages = budgetWebImages(request, provider, maxContextImages - contextImages,
     textContextLimit(model.maxInputBytes, attachmentUnits) - textUnits, remainingContext);
-  const initialUnits = textUnits + webImages.catalogUnits + attachmentUnits + (artifactTextBudget ?? 0) + (request.searchMode === "off" ? 0 : searchReservationUnits)
+  const fileRoom = remainingContext - webImages.catalogUnits;
+  const artifactTextBudget = request.artifactReferences?.length && modelGrant(request.modelKey) === "gemini" ? fileRoom : undefined;
+  const artifactUnits = artifactTextBudget === undefined ? 0 : Math.min(fileRoom,
+    artifacts?.filter(file => isTextArtifact(file) && file.size <= fileRoom).reduce((sum, file) => sum + file.size, 0) ?? 0);
+  const initialUnits = textUnits + webImages.catalogUnits + attachmentUnits + artifactUnits + (request.searchMode === "off" ? 0 : searchReservationUnits)
     + (request.imageMode ? imageToolReservationUnits : 0) + (provider.outputBudget?.(request.reasoningEffort) ?? model.maxOutputTokens);
   const otherRounds = provider.additionalReservation?.(request, initialUnits, 0) ?? 0;
   const input: ReplyInput = {
     deviceId: device.id, request, inputBytes, documents: [...documents], artifactTextBudget,
+    ...(provider.pageReader && request.searchMode !== "off" ? { pageTextBudget: fileRoom } : {}),
     ...(liveSearch && c.req.query("replaceText") === "1" ? { replaceGroundingText: true } : {}),
     ...(webImages.editing ? { webImageEditing: true } : {}),
     ...(webImages.count ? { webImageReadLimit: webImages.count,
@@ -403,7 +433,13 @@ export async function chat(c: GatewayContext) {
   const stub = !liveSearch && c.req.query("resume") === "1" && c.env.RESUMABLE_CHAT !== "false"
     ? replyStub(c, request.requestId) : undefined;
   if (stub) {
-    return stub.fetch("https://reply.internal/" + request.requestId, { method: "POST", body: JSON.stringify(input) });
+    // Bind retries to the validated client request, before model defaults and attachment budgets are applied.
+    const original = JSON.stringify({ ...parsed.data, googleSearchHistory: undefined });
+    const digest = await crypto.subtle.digest("SHA-256", encoder.encode(original));
+    return stub.fetch("https://reply.internal/" + request.requestId, {
+      method: "POST", headers: { "X-Request-Digest": btoa(String.fromCharCode(...new Uint8Array(digest))) },
+      body: JSON.stringify(input),
+    });
   }
   const rejection = await reserveReply(c.env, input);
   return rejection ?? legacyStream(c, input, liveSearch ? googleSearchHistory : undefined);

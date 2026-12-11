@@ -107,6 +107,8 @@ function initialize(root, names, args, databaseId, preview = false) {
   for (const r2 of config.r2_buckets) r2.bucket_name = { ARTIFACTS: names.artifacts, APP_RELEASES: names.releases }[r2.binding];
   Object.assign(config.vars, {
     OPENAI_ENABLED: String(openai), GEMINI_ENABLED: String(gemini), WEB_SEARCH_PROVIDER: openai ? "openai" : "gemini",
+    VOICE_PROVIDER: openai ? "openai" : "gemini",
+    PAGE_READER_PROVIDER: gemini ? "gemini" : "openai",
   });
   const keys = [openai && "OPENAI_API_KEY=", gemini && "GEMINI_API_KEY="].filter(Boolean).join("\n");
   const targets = [join(directory, privateConfig), join(directory, privateSecrets),

@@ -10,7 +10,7 @@ import { deviceNameSchema, maxDeviceNameLength } from "@kuroneko/protocol";
 import { maxCustomInstructionsLength } from "@kuroneko/protocol/context-budget";
 import { openAIVoices, preferredVoice, speechProvider, transcriptionProvider, type Voice } from "@kuroneko/protocol/voice";
 import { BrandMark } from "./BrandMark";
-import type { Conversation, Preferences } from "./chat-model";
+import { effectiveSearchMode, type Conversation, type Preferences } from "./chat-model";
 import {
   effortMeta, formatTimeShort, formatUsageNumber, instructionPresets,
   modelCapabilities, modelDescription, voiceStyles,
@@ -297,9 +297,7 @@ export function SettingsPanel({
   renameDevice(): void;
   voicePreview: { play(voice: Voice): void; stop(): void; playback: Playback | null; error: string };
 }) {
-  const activeSearch = model?.searchModes.includes(preferences.searchMode)
-    ? preferences.searchMode
-    : model?.searchModes[0] ?? "off";
+  const activeSearch = effectiveSearchMode(model, preferences.searchMode);
   const speech = model ? speechProvider(model) : models.map(speechProvider).find(provider => provider !== undefined);
   const hasVoice = models.some(item => transcriptionProvider(item) || speechProvider(item));
   const canAutoRead = model ? Boolean(transcriptionProvider(model) && speech)
@@ -459,9 +457,7 @@ export function SettingsPanel({
                     aria-label="联网搜索"
                     className={activeSearch !== "off" ? "switch on" : "switch"}
                     onClick={() => {
-                      const next = activeSearch === "off"
-                        ? (model.searchModes.includes("auto") ? "auto" : model.searchModes.find((m) => m !== "off") ?? "off")
-                        : "off";
+                      const next = activeSearch === "off" ? "auto" : "off";
                       save({ ...preferences, searchMode: next });
                     }}
                   >

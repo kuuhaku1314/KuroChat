@@ -1,30 +1,14 @@
 import type { Usage } from "@kuroneko/protocol";
-import { maxWebImages, type WebImage } from "@kuroneko/protocol/web-images";
+import type { WebImage } from "@kuroneko/protocol/web-images";
 import { isImageReadError, type UpstreamError } from "./openai-error.ts";
 import { ProviderError } from "./provider.ts";
+import { selectImages, type SelectedImage } from "./web-image-catalog.ts";
 
-export const inspectWebImagesTool = {
-  type: "function" as const, name: "inspect_web_images", strict: true,
-  description: "View the pixels of the most recent web image results before answering questions about their visual details. Select only requested images, using the displayed numbers. Ask which image the user means if ambiguous. Answer unrelated questions directly.",
-  parameters: {
-    type: "object", properties: { image_numbers: { type: "array", items: { type: "integer" } } },
-    required: ["image_numbers"], additionalProperties: false,
-  },
-};
-
-type SelectedImage = { number: number; image: WebImage };
 export function selectWebImages(args: string | undefined, images: WebImage[], limit: number, usage?: Usage): SelectedImage[] {
   let parsed;
   try { if (args && args.length <= 256) parsed = JSON.parse(args); }
   catch { /* Report the invalid selection below. */ }
-  const numbers: unknown = parsed?.image_numbers;
-  if (!Array.isArray(numbers) || !numbers.length || numbers.length > maxWebImages || Object.keys(parsed).length !== 1 ||
-      !numbers.every((n) => Number.isSafeInteger(n) && n >= 1 && n <= images.length)) {
-    throw new ProviderError("WEB_IMAGE_SELECTION_INVALID", "请指定要查看的网页图片编号，例如「第二张」。", true, usage);
-  }
-  const unique = [...new Set<number>(numbers)];
-  if (unique.length > limit) throw new ProviderError("WEB_IMAGE_CONTEXT_LIMIT", "本轮能查看的图片数量不足，请减少选择或新建对话。", false, usage);
-  return unique.map((number) => ({ number, image: images[number - 1] }));
+  return selectImages(parsed, images, limit, usage);
 }
 
 type ImagePart = { type: "input_image"; image_url: string; detail: "high" | "low" };

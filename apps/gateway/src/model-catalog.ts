@@ -10,7 +10,7 @@ const fields = {
   defaultReasoningEffort: reasoningEffort.optional(),
   capabilities: z.strictObject({
     vision: z.boolean().optional(), files: z.boolean().optional(), search: z.boolean().optional(), imageSearch: z.boolean().optional(),
-    webImageReading: z.boolean().optional(), imageGeneration: z.boolean().optional(), voice: z.boolean().optional(),
+    pageReading: z.boolean().optional(), webImageReading: z.boolean().optional(), imageGeneration: z.boolean().optional(), voice: z.boolean().optional(),
     transcription: z.boolean().optional(), speech: z.boolean().optional(),
     imageEditing: z.boolean().optional(), fileOutput: z.boolean().optional(),
   }).optional(),

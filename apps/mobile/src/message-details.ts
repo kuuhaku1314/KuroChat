@@ -1,7 +1,13 @@
 import type { Usage } from "@kuroneko/protocol";
 
 type RequestDetails = { requestId?: string; code?: string; usage?: Usage };
-export type ReplyDetails = RequestDetails & { failedAttempt?: RequestDetails };
+export type ReplyDetails = RequestDetails & {
+  failedAttempt?: RequestDetails;
+  /** This turn explicitly continued the preceding partial answer. */
+  continued?: true;
+  /** A hidden search result can be referenced by its question, never by its partial text. */
+  googleSearch?: true;
+};
 
 const validId = (value: unknown): value is string => typeof value === "string" &&
   /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
@@ -16,12 +22,13 @@ export function readReplyUsage(raw: unknown): Usage | undefined {
     ...(count(u.cacheWriteInputTokens) ? { cacheWriteInputTokens: u.cacheWriteInputTokens } : {}) };
 }
 
-export function replyDiagnostics(requestId: unknown, rawUsage?: unknown, error?: unknown): ReplyDetails {
+export function replyDiagnostics(requestId: unknown, rawUsage?: unknown, error?: unknown, continued = false): ReplyDetails {
   const meta = error && typeof error === "object" ? error as Record<string, unknown> : {};
   const id = validId(meta.requestId) ? meta.requestId : requestId;
   const code = typeof meta.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(meta.code) ? meta.code : undefined;
   const usage = readReplyUsage(rawUsage);
-  return { ...(validId(id) ? { requestId: id } : {}), ...(code ? { code } : {}), ...(usage ? { usage } : {}) };
+  return { ...(validId(id) ? { requestId: id } : {}), ...(code ? { code } : {}), ...(usage ? { usage } : {}),
+    ...(continued ? { continued: true } : {}) };
 }
 
 export function readReplyDetails(raw: unknown): ReplyDetails | undefined {
@@ -30,7 +37,8 @@ export function readReplyDetails(raw: unknown): ReplyDetails | undefined {
   }
   if (!raw || typeof raw !== "object") return;
   const data = raw as Record<string, unknown>;
-  const details = replyDiagnostics(data.requestId, data.usage, data);
+  const details = replyDiagnostics(data.requestId, data.usage, data, data.continued === true);
+  if (data.googleSearch === true) details.googleSearch = true;
   if (data.failedAttempt && typeof data.failedAttempt === "object") {
     const failed = data.failedAttempt as Record<string, unknown>;
     const attempt = replyDiagnostics(failed.requestId, failed.usage, failed);

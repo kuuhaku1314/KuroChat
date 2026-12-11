@@ -18,7 +18,7 @@ import { draftKey, type Draft, type SubmittedDraft } from "./drafts";
 import { ChatContent } from "./ChatContent";
 import { ReplyDetailsPanel, SourcesPanel } from "./ReplyDetails";
 import type { ReplyDetails } from "./message-details";
-import { effortMeta, formatDuration } from "./copy";
+import { canReadReply, effortMeta, formatDuration } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
 import { documentMime, prepareDocument } from "./documents";
 import type { PreparedDocument } from "./documents";
@@ -410,21 +410,22 @@ export default function App() {
     voice.stopSpeech();
     const sent = await chat.send(text, regenerate, attachment, continueIncomplete, submission);
     const provider = speechProvider(chat.model);
-    if (!fromVoice || !sent || !sent.reply?.voiceReply || !sent.reply.text.trim() || sent.reply.imageGeneration || !provider || document.hidden ||
+    if (!fromVoice || !sent || !sent.reply?.voiceReply || !canReadReply(sent.reply) || !provider || document.hidden ||
         overlayRef.current) return sent;
     if (voicePreferences.current.voiceAutoplay === "voice") {
-      void voice.play(sent.conversationId, sent.reply.id, sent.reply.text, preferredVoice(provider, voicePreferences.current.voice), true);
+      void voice.play(sent.conversationId, sent.reply.id, sent.reply.text, preferredVoice(provider, voicePreferences.current.voice),
+        true, { citations: sent.reply.citations });
     }
     return sent;
   }
 
   function readVoice(message: Message) {
-    if (!chat.activeId || !message.voiceReply || message.role !== "assistant" || message.status !== "completed" ||
-        message.imageGeneration || !message.text.trim()) return;
+    if (!chat.activeId || !message.voiceReply || !canReadReply(message)) return;
     const saved = voice.receipts.get(message.id);
     const provider = speechProvider(chat.model);
     if (saved?.conversationId === chat.activeId) void voice.replay(saved, message.text);
-    else if (provider) void voice.play(chat.activeId, message.id, message.text, preferredVoice(provider, voicePreferences.current.voice), Boolean(chat.token));
+    else if (provider) void voice.play(chat.activeId, message.id, message.text, preferredVoice(provider, voicePreferences.current.voice),
+      Boolean(chat.token), { citations: message.citations });
   }
 
   function submit() {
@@ -472,8 +473,7 @@ export default function App() {
     chat.model?.files ? "application/pdf,text/plain,text/csv,application/csv,text/markdown,.pdf,.txt,.csv,.md,.markdown" : "",
   ].filter(Boolean).join(",");
   const searchOptions = chat.model?.searchModes ?? ["off"];
-  const search = searchOptions.includes(chat.preferences.searchMode) ? chat.preferences.searchMode : searchOptions[0];
-  const searchEnabled = search !== "off";
+  const searchEnabled = chat.searchMode !== "off";
   const hasReasoningChoices = Boolean(chat.model && chat.model.reasoningEfforts.length > 1);
   const close = () => {
     if (voice.playback?.id === voicePreviewId) voice.stopSpeech();
@@ -785,9 +785,7 @@ export default function App() {
                   aria-label={searchEnabled ? "关闭联网搜索" : "开启联网搜索"}
                   disabled={Boolean(chat.busyId) || chat.contextFull}
                   onClick={() => {
-                    const next = searchEnabled
-                      ? "off"
-                      : (searchOptions.includes("auto") ? "auto" : searchOptions.find((mode) => mode !== "off") ?? "off");
+                    const next = searchEnabled ? "off" : "auto";
                     void chat.savePreferences({ ...chat.preferences, searchMode: next }).catch((error) => setActionError(errorText(error)));
                   }}
                 >

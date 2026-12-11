@@ -18,6 +18,8 @@ npx wrangler whoami
 
 以下示例启用 Gemini。要启用 OpenAI，将 `--provider gemini` 换为 `--provider openai`。两家都启用时使用 `--provider both`。省略 `--apply` 可以先预览。
 
+只启用一家时，网页阅读、语音转写和朗读默认使用该供应商。两家都启用时，脚本使用 Google 阅读网页，使用 OpenAI 转写和朗读。可在网关中分别调整[网页阅读](gateway-local.md#选择网页阅读供应商)和[语音设置](gateway-local.md#语音输入与朗读)。
+
 ```sh
 npm run selfhost -- setup --name my-kurochat --domain chat.example.org --provider gemini --apply
 ```

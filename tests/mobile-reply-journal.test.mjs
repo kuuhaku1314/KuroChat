@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { retainedReply } from "../apps/mobile/src/chat-model.ts";
+import { buildContext, replySnapshot, retainedReply } from "../apps/mobile/src/chat-model.ts";
+import { googleSearchTurnNote } from "@kuroneko/protocol";
+import { replyDiagnostics } from "../apps/mobile/src/message-details.ts";
 import { onVoiceCacheClearing } from "../apps/mobile/src/voice-cache.ts";
 
 // Run the storage API against SQLite, with the two methods exposed by the Android bridge.
@@ -94,6 +96,30 @@ test("a restarted replacement keeps the original question, citations, files and 
   assert.equal(final[1].finishReason, "stop");
   assert.equal(final[1].voiceReply, false);
   assert.deepEqual(await storage.pendingReplies(), []);
+});
+
+test("replayed continuations survive SQLite reload without persisting partial Google results", async () => {
+  const conversation = { id: "chain", modelKey: "openai", title: "资料", customInstructions: "", createdAt: 1, updatedAt: 2 };
+  const question = { id: "source-q", role: "user", text: "昨天公布的名单", status: "completed", createdAt: 1, error: null };
+  const partial = { ...question, id: "source-a", role: "assistant", status: "interrupted", text: "不可持久化的搜索正文",
+    googleSearch: true, details: replyDiagnostics(crypto.randomUUID()) };
+  await storage.begin(conversation, question, replySnapshot(partial), false, new Map());
+  const next = { ...question, id: "continue-q", text: "请继续" };
+  const id = crypto.randomUUID();
+  const attempt = { ...next, id: "continue-a", role: "assistant", status: "streaming", text: "", resumeRequestId: id,
+    details: replyDiagnostics(id, undefined, undefined, true) };
+  await storage.begin(conversation, next, attempt, false, new Map());
+  await storage.open();
+  const pending = (await storage.messages(conversation.id)).at(-1);
+  assert.equal(pending.details.continued, true);
+  await storage.checkpoint({ ...pending, text: "整理完毕", status: "completed", resumeRequestId: undefined,
+    details: replyDiagnostics(id, { inputTokens: 60, outputTokens: 8 }, undefined, pending.details.continued) });
+  await storage.open();
+  const restored = await storage.messages(conversation.id);
+  assert.equal(JSON.stringify(restored).includes(partial.text), false);
+  const context = buildContext(restored, "第一句是什么？", { maxInputBytes: 500, liveSearch: true }, { searchMode: "auto" });
+  assert.deepEqual(context.messages.map(m => m.parts[0].text), [question.text, googleSearchTurnNote(1), next.text, "整理完毕", "第一句是什么？"]);
+  assert.equal(context.googleSearchHistory, undefined);
 });
 
 test("chat deletion retains drafts on database failure and reports voice-cache cleanup separately", async () => {

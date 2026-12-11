@@ -6,18 +6,18 @@ import type { WebImage } from "@kuroneko/protocol/web-images";
 import { ExternalLink } from "./ExternalLink.tsx";
 
 export function WebImageCard({ image, expanded, position }: { image: WebImage; expanded: boolean; position?: number }) {
-  const [failed, setFailed] = useState(false);
+  const [preview, setPreview] = useState<string | null>(image.thumbnailUrl ?? image.imageUrl);
   const [ratio, setRatio] = useState<number>();
   const source = new URL(image.sourceUrl).hostname;
   const label = [position && `图 ${position}`, image.caption].filter(Boolean).join(" · ");
   return <li className="web-image-card" style={ratio ? { "--web-image-ratio": ratio } as CSSProperties : undefined}>
     {expanded && <ExternalLink href={image.imageUrl} className="web-image-preview" title="打开原图">
-      {failed
+      {!preview
         ? <span className="web-image-unavailable">预览未能载入，打开原图 ↗</span>
-        : <img src={image.thumbnailUrl ?? image.imageUrl} alt={image.caption || "搜索结果图片"}
+        : <img src={preview} alt={image.caption || "搜索结果图片"}
           loading="lazy" decoding="async" referrerPolicy="no-referrer"
           onLoad={({ currentTarget: img }) => { if (img.naturalHeight) setRatio(img.naturalWidth / img.naturalHeight); }}
-          onError={() => setFailed(true)} />}
+          onError={() => setPreview(preview === image.imageUrl ? null : image.imageUrl)} />}
     </ExternalLink>}
     <ExternalLink href={image.sourceUrl} className="web-image-source" title="打开来源网页">
       {label && <strong>{label}</strong>}

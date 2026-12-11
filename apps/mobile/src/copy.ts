@@ -1,6 +1,13 @@
 import type { Model, ReasoningEffort } from "@kuroneko/protocol";
 import type { VoiceStyle } from "@kuroneko/protocol/voice";
 import { speechProvider, transcriptionProvider } from "@kuroneko/protocol/voice";
+import type { Message } from "./chat-model";
+
+// Live search answers stay in the open conversation, including on voice turns.
+export function canReadReply(reply: Message) {
+  return reply.role === "assistant" && reply.status === "completed" && !reply.imageGeneration &&
+    !reply.googleSearch && !reply.details?.googleSearch && !reply.searchSuggestionsHtml && Boolean(reply.text.trim());
+}
 
 export type EffortMeta = {
   label: string;

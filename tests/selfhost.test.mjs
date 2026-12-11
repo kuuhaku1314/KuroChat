@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { selfhost } from "../apps/gateway/scripts/selfhost.mjs";
+import { modelsForDevice } from "../apps/gateway/src/providers.ts";
 
 const dbId = "61586eab-2e30-4797-af97-3c3b6c0fa321";
 const init = ["init", "--name", "family-chat", "--domain", "api.example.org", "--provider", "gemini", "--database-id", dbId];
@@ -47,6 +48,10 @@ test("local initialization selects provider, database and HTTPS origin without o
   assert.equal(config.vars.GEMINI_ENABLED, "true");
   assert.equal(config.vars.OPENAI_ENABLED, "false");
   assert.equal(config.vars.WEB_SEARCH_PROVIDER, "gemini");
+  assert.equal(config.vars.PAGE_READER_PROVIDER, "gemini");
+  assert.equal(config.vars.VOICE_PROVIDER, "gemini");
+  const models = modelsForDevice({ ...config.vars, GEMINI_API_KEY: "fixture" }, ["gemini"]);
+  assert.ok(models.length && models.every(model => model.transcriptionProvider === "gemini" && model.speechProvider === "gemini"));
   assert.equal(config.d1_databases[0].database_id, dbId);
   assert.deepEqual(config.r2_buckets.map((item) => item.bucket_name), ["family-chat-artifacts", "family-chat-releases"]);
   assert.equal(readFileSync(mobile, "utf8"), "KUROCHAT_GATEWAY_URL=https://api.example.org\n");

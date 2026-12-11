@@ -3,6 +3,7 @@ import { maxArtifactBytes } from "@kuroneko/protocol/artifacts";
 import { geminiCharts } from "../apps/gateway/src/gemini-artifacts.ts";
 import test from "node:test";
 import { createGeminiProvider } from "../apps/gateway/src/gemini.ts";
+import { ProviderError } from "../apps/gateway/src/provider.ts";
 
 const input = {
   inputBytes: 22,
@@ -19,6 +20,89 @@ const fixtureKey = "synthetic-gemini-key";
 const modelId = "gemini-test";
 const stream = (...items) => new Response(items.map((item) => `data: ${JSON.stringify(item)}\r\n\r\n`).join(""), {
   headers: { "Content-Type": "text/event-stream" },
+});
+
+const webImages = [1, 2].map(number => ({
+  imageUrl: `https://images.example.org/${number}.png`, thumbnailUrl: `https://thumb.example.org/${number}.jpg`,
+  sourceUrl: "https://example.org/gallery", caption: "图片 " + number,
+}));
+const webImageRequest = { ...input.request, searchMode: "off", webImageReferences: webImages };
+const inspect = (numbers) => ({ thoughtSignature: "keep-the-signature",
+  functionCall: { id: "inspect-2", name: "inspect_web_images", args: { image_numbers: numbers } } });
+const turn = part => stream({ candidates: [{ content: { parts: [part] }, finishReason: "STOP" }],
+  usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 3 } });
+
+test("Gemini inspects only the selected web image, preserves signatures and retries one failed URL with its thumbnail", async () => {
+  const requests = [];
+  const selected = inspect([2, 2]);
+  const provider = createGeminiProvider(fixtureKey, "gemini-4-hydrogen", async (_url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    assert.ok(!init.body.includes(webImages[0].imageUrl) && !init.body.includes(webImages[0].thumbnailUrl));
+    if (requests.length === 1) {
+      assert.ok(body.tools[0].functionDeclarations.some(tool => tool.name === "inspect_web_images"));
+      assert.ok(!init.body.includes(webImages[1].imageUrl) && !init.body.includes(webImages[1].thumbnailUrl));
+      return turn(selected);
+    }
+    assert.equal(body.tools, undefined);
+    assert.deepEqual(body.contents.at(-2), { role: "model", parts: [selected] });
+    const { functionResponse } = body.contents.at(-1).parts[0];
+    assert.equal(functionResponse.id, selected.functionCall.id);
+    const thumbnail = requests.length === 3;
+    assert.deepEqual(functionResponse.response.images, [{ number: 2, thumbnail, image: { $ref: "web-image-2" } }]);
+    assert.deepEqual(functionResponse.parts, [{ fileData: { fileUri: thumbnail ? webImages[1].thumbnailUrl : webImages[1].imageUrl, displayName: "web-image-2" } }]);
+    if (!thumbnail) return Response.json({ error: { message: "Cannot fetch content from the provided URL." } }, { status: 400 });
+    return turn({ text: "缩略图中是一座大桥。" });
+  }, { vision: true });
+  const reserved = [];
+  const events = await Array.fromAsync(provider.generate({ ...input, request: webImageRequest, webImageReadLimit: 2,
+    reserveWebImageRead: async count => { reserved.push(count); return true; } }, AbortSignal.timeout(2000)));
+  assert.deepEqual(reserved, [1]);
+  assert.equal(requests.length, 3);
+  assert.ok(events.some(e => e.data.phase === "reading_web_images"));
+  assert.equal(events.find(e => e.event === "delta").data.text, "缩略图中是一座大桥。");
+  assert.deepEqual(events.at(-1).data.usage, { inputTokens: 18, outputTokens: 6 });
+  const baseline = provider.additionalReservation(webImageRequest, 512, 0);
+  assert.ok(provider.additionalReservation(webImageRequest, 512, 1) > baseline);
+  assert.equal(provider.additionalReservation(webImageRequest, 512, 1), provider.additionalReservation(webImageRequest, 512, 2));
+});
+
+test("Gemini does not read images during unrelated turns or after invalid selections and denied reservations", async () => {
+  let requests = 0;
+  let next;
+  const provider = createGeminiProvider(fixtureKey, "gemini-4-neon", async (_url, init) => {
+    requests++;
+    assert.ok(!init.body.includes("images.example.org") && !init.body.includes("thumb.example.org"));
+    return turn(next);
+  }, { vision: true });
+  const run = (reserveWebImageRead, webImageReadLimit = 1) => Array.fromAsync(provider.generate({
+    ...input, request: webImageRequest, webImageReadLimit, reserveWebImageRead,
+  }, AbortSignal.timeout(2000)));
+  const never = () => assert.fail("unexpected reservation");
+  next = { text: "普通回答" };
+  assert.equal((await run(never)).at(-1).event, "done");
+  next = inspect([3]);
+  await assert.rejects(run(never), { code: "WEB_IMAGE_SELECTION_INVALID" });
+  next = inspect([1, 2]);
+  await assert.rejects(run(never), { code: "WEB_IMAGE_CONTEXT_LIMIT" });
+  next = inspect([1]);
+  await assert.rejects(run(never, 0), { code: "GEMINI_TOOL_INVALID" });
+  await assert.rejects(run(async () => false), { code: "DAILY_QUOTA", usage: { inputTokens: 9, outputTokens: 3 } });
+  await assert.rejects(run(async () => { throw new ProviderError("WEB_IMAGE_CONTEXT_LIMIT", "空间不足"); }),
+    { code: "WEB_IMAGE_CONTEXT_LIMIT", usage: { inputTokens: 9, outputTokens: 3 } });
+  assert.equal(requests, 6);
+});
+
+test("Gemini fails clearly when neither the original image nor its thumbnail is available", async () => {
+  let requests = 0;
+  const provider = createGeminiProvider(fixtureKey, "gemini-4-hydrogen", async () => {
+    if (++requests === 1) return turn(inspect([1]));
+    return Response.json({ error: { message: "Cannot fetch content from the provided URL." } }, { status: 400 });
+  }, { vision: true });
+  await assert.rejects(Array.fromAsync(provider.generate({ ...input, request: webImageRequest, webImageReadLimit: 2,
+    reserveWebImageRead: async () => true }, AbortSignal.timeout(2000))),
+  { code: "WEB_IMAGE_UNAVAILABLE", usage: { inputTokens: 9, outputTokens: 3 } });
+  assert.equal(requests, 3);
 });
 
 test("Gemini maps native parts and token counts into app SSE events", async () => {

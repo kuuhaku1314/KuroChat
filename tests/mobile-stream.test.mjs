@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchAndroidRelease, fetchArtifact, resumeChat, streamChat } from "../apps/mobile/src/api.ts";
+import { ensureDocument, fetchAndroidRelease, fetchArtifact, resumeChat, streamChat, transcribe } from "../apps/mobile/src/api.ts";
 
 globalThis.__GATEWAY__ = "";
 const body = { requestId: "same-request-id" };
@@ -172,4 +172,59 @@ test("artifact download times out when headers arrive but the file body stalls",
   await new Promise((resolve) => setImmediate(resolve));
   mock.timers.tick(30_000);
   await assert.rejects(download, { name: "AbortError" });
+});
+
+test("a stalled document check or upload cannot block the composer after response headers arrive", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const file = { id: crypto.randomUUID(), mimeType: "text/plain", size: 3 };
+  let stage = "check";
+  const methods = [];
+  const outer = new AbortController();
+  const stalled = signal => new Response(new ReadableStream({
+    start(controller) {
+      signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+    },
+  }));
+  const ensure = () => ensureDocument(file, "openai-terra", "token", outer.signal, async () => new Blob(["abc"]));
+  mock.method(globalThis, "fetch", async (_url, init) => {
+    methods.push(init.method ?? "GET");
+    if (stage === "retry") return Response.json({ attachmentId: file.id, inputTokens: 8 });
+    if (stage === "upload" && !init.method) return Response.json({ code: "ATTACHMENT_UNAVAILABLE" }, { status: 404 });
+    return stalled(init.signal);
+  });
+  const checked = ensure();
+  await new Promise(resolve => setImmediate(resolve));
+  mock.timers.tick(12_000);
+  await assert.rejects(checked, /检查附件超时/);
+  stage = "upload";
+  const uploaded = ensure();
+  await new Promise(resolve => setImmediate(resolve));
+  mock.timers.tick(105_000);
+  await assert.rejects(uploaded, /上传附件超时/);
+  assert.equal(outer.signal.aborted, false);
+  stage = "retry";
+  assert.equal(await ensure(), 8);
+  assert.deepEqual(methods, ["GET", "GET", "POST", "GET"]);
+});
+
+test("attachment and voice requests respect user cancellation before and during transmission", async ({ mock }) => {
+  const file = { id: crypto.randomUUID(), mimeType: "text/plain", size: 3 };
+  const audio = new Blob(["wav"]);
+  const reason = new DOMException("Stopped", "AbortError");
+  const fetcher = mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.startsWith("/v1/attachments/")) return Response.json({ code: "ATTACHMENT_UNAVAILABLE" }, { status: 404 });
+    return new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+  });
+  for (const start of [
+    signal => ensureDocument(file, "openai", "token", signal, async () => new Blob(["abc"])),
+    signal => transcribe(crypto.randomUUID(), audio, "token", signal, "openai"),
+  ]) {
+    const source = new AbortController();
+    const sending = start(source.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    source.abort(reason);
+    await assert.rejects(sending, error => error === reason);
+    await assert.rejects(start(source.signal), error => error === reason);
+  }
+  assert.equal(fetcher.mock.callCount(), 3);
 });

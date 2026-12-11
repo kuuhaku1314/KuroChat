@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { voiceBelongsTo, voiceMaxSeconds, voiceMaxText } from "@kuroneko/protocol/voice";
+import { voiceBelongsTo, voiceMaxSeconds } from "@kuroneko/protocol/voice";
+import type { Citation } from "@kuroneko/protocol/citations";
 import type { Voice } from "@kuroneko/protocol/voice";
 import { synthesize, transcribe } from "./api";
 import { createId } from "./chat-model";
 import { errorText } from "./use-chat";
 import { startRecording } from "./voice-recording";
-import { conversationVoices, onVoiceCacheClearing, recordedAudio, saveVoice, subscribeVoiceCache, voiceDigest } from "./voice-cache";
+import { conversationVoices, forgetVoiceReply, onVoiceCacheClearing, recordedAudio, saveVoice, subscribeVoiceCache, voiceDigest } from "./voice-cache";
 import type { VoiceReceipt } from "./voice-cache";
+import { voiceScript } from "./voice-script";
 
 type Recording = { controller: AbortController; timer?: ReturnType<typeof setTimeout>; finish?: () => Promise<Blob> };
 export type Playback = { id: string; truncated: boolean; url?: string; replaying?: boolean; previewVoice?: Voice };
@@ -108,40 +110,44 @@ export function useVoice(token: string | null, conversationId: string | null, mo
     }
   }
 
-  async function play(threadId: string, id: string, script: string, voice: Voice, allowSynthesis: boolean, saved?: VoiceReceipt) {
+  async function play(threadId: string, id: string, script: string, voice: Voice, allowSynthesis: boolean,
+    { saved, citations }: { saved?: VoiceReceipt; citations?: Citation[] } = {}) {
     if (recording.current || document.hidden) return;
-    const text = script.trim();
-    if (!text) return;
+    if (!script.trim()) return;
     if (speech.current?.id === id) return;
     stopSpeech();
     onError("");
     const abort = new AbortController();
     const run: NonNullable<typeof speech.current> = { id, conversationId: threadId, abort };
-    const truncated = text.length > voiceMaxText;
     speech.current = run;
-    setPlayback({ id, truncated, replaying: Boolean(saved) });
+    setPlayback({ id, truncated: false, replaying: Boolean(saved) });
     try {
-      const limit = text.slice(0, voiceMaxText).replace(/[\uD800-\uDBFF]$/, "");
       const receipt = { id, conversationId: threadId, voice, digest: await voiceDigest(script) };
-      if (saved && (receipt.digest !== saved.digest || threadId !== saved.conversationId)) {
-        throw new Error("这条回复已更新。");
-      }
       // Playback reuses the recorded voice even if the user picked another voice for future replies.
-      let audio = await recordedAudio({ ...receipt, voice: saved?.voice }).catch(() => {
+      const cached = await recordedAudio({ ...receipt, voice: saved?.voice }).catch(() => {
         throw new Error("无法读取本机朗读，请检查设备存储后重试。");
       });
       if (speech.current !== run) return;
+      let audio = cached?.audio;
+      let truncated = cached?.truncated ?? false;
       if (!audio) {
-        if (saved || !allowSynthesis || !token || !modelKey || !navigator.onLine) throw new Error("本机还没有这段朗读，可在联网后使用支持语音的助手生成。");
-        audio = await synthesize({ requestId: createId(), text: limit, voice }, token, abort.signal, modelKey);
+        if (saved) {
+          await forgetVoiceReply(id, saved);
+          throw new Error("本机录音已失效。可再次点朗读生成。");
+        }
+        if (!allowSynthesis || !token || !modelKey || !navigator.onLine) throw new Error("本机还没有这段朗读，可在联网后使用支持语音的助手生成。");
+        const spoken = voiceScript(script, citations);
+        if (!spoken.text) throw new Error("这条回复没有可朗读的文字。");
+        truncated = spoken.truncated;
+        audio = await synthesize({ requestId: createId(), text: spoken.text, voice }, token, abort.signal, modelKey);
         if (speech.current !== run) return;
-        await saveVoice(receipt, audio, abort.signal).catch(() => {
+        await saveVoice({ ...receipt, truncated }, audio, abort.signal).catch(() => {
           if (speech.current === run) onError("朗读已生成，但未能保存在本机。");
         });
       }
       if (speech.current !== run) return;
       run.url = URL.createObjectURL(audio);
-      setPlayback({ id, truncated, url: run.url, replaying: Boolean(saved) });
+      setPlayback({ id, truncated, url: run.url, replaying: Boolean(cached) });
     } catch (error) {
       if (speech.current !== run) return;
       stopSpeech();
@@ -150,7 +156,7 @@ export function useVoice(token: string | null, conversationId: string | null, mo
   }
 
   function replay(receipt: VoiceReceipt, text: string) {
-    return play(receipt.conversationId, receipt.id, text, receipt.voice, false, receipt);
+    return play(receipt.conversationId, receipt.id, text, receipt.voice, false, { saved: receipt });
   }
 
   function preview(voice: Voice) {

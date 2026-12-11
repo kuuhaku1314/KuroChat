@@ -12,6 +12,8 @@ export type GatewayEnv = {
     GLOBAL_DAILY_UNITS: string;
     MOCK_ENABLED?: string;
     WEB_SEARCH_PROVIDER?: string;
+    PAGE_READER_PROVIDER?: string;
+    PAGE_READER_MODEL?: string;
     IMAGE_SEARCH_PROVIDER?: string;
     OPENAI_SEARCH_MODEL?: string;
     GEMINI_SEARCH_MODEL?: string;
