@@ -43,6 +43,17 @@ Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
 
 正常文本回复以 `start` 开始，`delta` 携带增量文字，`done` 携带最终用量和可选的引用、搜图结果或下载文件。状态显示用 `status`，图片分片用 `image`，已经开始的流以 `error` 报告失败。[共享协议](../packages/protocol/src/index.ts)
 
+带上查询参数 `parts=1` 可启用有序图文和多步工具调用。先更新网关，再更新客户端。图片回复的事件顺序如下，各段文字与预览都可以省略。
+
+| 事件 | 客户端处理 |
+| --- | --- |
+| `delta`，`partIndex=0` | 展示图前文字或普通正文 |
+| `image_preview` | 按 `preview` 分帧，按 `index` 拼接，收到 `last=true` 时临时展示，不保存 |
+| `image` 和 `image_ready` | 组装完整 JPEG，核对 `imageBytes` 后在第 1 号位置显示并保存成品 |
+| `status`，`phase=reviewing_image` | 当前聊天模型正在查看成品 |
+| `delta`，`partIndex=2` | 在图后继续显示文字 |
+| `done` | 记录用量、来源等信息。`followupIncomplete=true` 表示成品已交付，后续文字未完成 |
+
 ### 断线续传
 
 网关配置中 `resumableChat` 为真时，App 用 `POST /v1/chat/stream?resume=1` 启动可补收的任务。关闭 App 或连接中断后，任务仍可继续。重新打开时用同一设备凭证和原请求编号请求 `GET /v1/chat/stream/:id`，读取已有事件。主动停止使用 `DELETE /v1/chat/stream/:id`。回复完成后可补收 7 天。使用 Google 原生或共享搜索的联网请求使用实时连接，不支持断线补收。[回复任务实现](../apps/gateway/src/reply-job.ts)
@@ -71,7 +82,7 @@ Invoke-RestMethod -Uri "$gateway/v1/usage" -Headers $headers
 
 在模型清单中设置 `capabilities.webImageReading: false` 可关闭该模型的网页读图功能。搜图和读图可以使用不同的供应商。
 
-选择 Gemini 生成或编辑图片时，默认使用 Nano Banana 3（`gemini-nano-banana-3`），输出 1K 方形 JPEG。可用 `GEMINI_IMAGE_MODEL=gemini-nano-banana-2.1` 指定上一代模型。透明 PNG、分层和 8K 输出需要单独的应用支持。[Google 图片生成文档](https://aistudio.google.com/docs/image-generation)
+选择 Gemini 生成或编辑图片时，默认使用 Nano Banana 3（`gemini-nano-banana-3`），按所选画幅输出 1K JPEG，直接展示成品。可用 `GEMINI_IMAGE_MODEL=gemini-nano-banana-2.1` 指定上一代模型。透明 PNG、分层和 8K 输出需要单独的应用支持。[Google 图片生成文档](https://aistudio.google.com/docs/image-generation)
 
 `IMAGE_PROVIDER=native`（默认）沿用聊天供应商的生图开关；选定一家时，其他聊天模型也可以调用它生成或编辑图片。`off` 会关闭图片工具。`TITLE_PROVIDER=openai` 使用 GPT-6 Luna 拟定首轮标题，`gemini` 使用 Gemini Flash-Lite，`native`（默认）沿用原有策略，`off` 保留本地标题。跨供应商调用需要设备同时获准使用聊天和工具供应商。标题服务只收到首轮的文字片段。
 
@@ -122,7 +133,7 @@ npm run dev:mobile
 
 `IMAGE_SEARCH_PROVIDER=openai` 让已获授权的聊天模型使用独立搜图服务。`native`（默认）沿用原生搜图，`off` 关闭搜图。用 `OPENAI_SEARCH_MODEL` 或 `GEMINI_SEARCH_MODEL` 指定执行模型，默认分别为 GPT-6.1 Terra 和 Gemini 3.1 Flash-Lite。
 
-首次搜索发送模型整理的查询。Google 联网结果与搜索建议直接展示给提问者。聊天模型收到用户原话和搜索轮次标记。追问某轮结果时，Google 可以收到该轮先前显示的回答以及新的查询。App 在本次打开中最多提供最近四条可引用的回答，合计 12 KiB。重新打开会话或原文超出此范围时，仍可根据用户原话重新检索。[Google 搜索 Grounding 条款](https://aistudio.google.com/docs/terms#grounding-with-google-search)
+首次搜索发送模型整理的查询。Google 联网结果与搜索建议直接展示给提问者。聊天模型收到用户原话和搜索轮次标记。追问某轮结果时，Google 可以收到该轮先前显示的回答以及新的查询。App 在本次打开中最多提供最近四条可引用的回答，合计 48 KiB。重新打开会话或原文超出此范围时，仍可根据用户原话重新检索。[Google 搜索 Grounding 条款](https://aistudio.google.com/docs/terms#grounding-with-google-search)
 
 ## 选择网页阅读供应商
 
@@ -162,9 +173,16 @@ IMAGE_SEARCH_PROVIDER=openai
 
 每个上传文件最多 4 MiB，支持 PDF、TXT、CSV 和 Markdown，文本采用 UTF-8。App 保存本地原件，网关用供应商接口上传文件并记录归属、引用、输入 token 数和过期时间。同一设备在同一模型下可以复用有效引用，过期后可从本地原件重传。[文档限制](../packages/protocol/src/documents.ts)
 
-- 每个文档最多 12,000 个输入 token。每次请求最多携带 3 张图片和 12 份文档。每张图片预留 4,096 个上下文单位。有效远程文件的设备上限为 12 份，全局上限为 64 份。
-- 普通文字预算为 12,288 单位。文字按 UTF-8 字节保守估算，另计消息结构和自定义指令。文字与附件合计最多 24,000 单位。到达上限后 App 提示新建会话。[上下文预算](../packages/protocol/src/context-budget.ts)
+- 每个文档最多 32,768 个输入 token。每次请求最多携带 3 张图片和 12 份文档。每张图片预留 4,096 个上下文单位。有效远程文件的设备上限为 12 份，全局上限为 64 份。
+- 文字预算为 65,536 单位。文字按 UTF-8 字节保守估算，另计每条消息的 16 个单位和自定义指令。文字与附件合计最多 98,304 单位，文档按供应商报告的输入 token 数计算。到达上限后 App 提示新建会话，保留完整历史。这些预算用于发送前检查，实际用量以供应商报告为准。[上下文预算](../packages/protocol/src/context-budget.ts)
+- 普通聊天每次模型生成的输出上限按思考档位分配，均衡档为 8,192 token，最高档为 16,384 token。推理也会消耗输出预算。模型自动决定实际长度，用到工具时一轮对话可能需要多次生成。标题、网页摘要和图片复核有单独的上限。[输出预算](../apps/gateway/src/provider.ts)
 - 测试时可在 CSV 中放入一个独有的记录编号，请模型查出对应数值，再追问上一轮的记录。上传走 `POST /v1/attachments?id=<uuid>&modelKey=<key>`，请求体为文件原始字节，Content-Type 填对应 MIME 类型，Content-Length 填文件字节数。[附件接口](../apps/gateway/src/attachments.ts)
+
+### 长对话摘要
+
+模型配置中的 `summary: true` 表示支持摘要续聊。`POST /v1/chat/summary` 使用原设备凭证、原会话编号和新的请求编号。客户端提交原模型、会话设置和按顺序排列的文字问答。网关单独校验摘要材料，最多 192 KiB 的 UTF-8 问答文本，允许包含使原会话达到上限的最后一条回复。
+
+摘要请求最多生成 4,096 token，成文最多 3,000 个 UTF-16 代码单元，超时为 60 秒。设备授权、并发和每日额度沿用聊天规则。请求直接返回摘要与可用的用量数据，不进入断线补收任务，D1 不存放摘要正文。测试时可在原会话中修订一项数据，生成摘要后询问新会话，检查是否采用了修订值。[请求和响应定义](../packages/protocol/src/index.ts) · [摘要续聊](design.md#摘要续聊)
 
 ### 运行 Python、处理文件和下载
 
@@ -174,7 +192,7 @@ OpenAI 在使用代码执行时建立 1 GB 容器，网关取回输出文件后�
 
 ## OpenAI 图片生成
 
-开启 `OPENAI_IMAGE_ENABLED` 后，App 可直接发送「画一只在键盘上睡觉的黑猫」。网关调用配置的图像模型，以分片返回一张 1024 × 1024 的 JPEG。单独联调文生图也可使用 `POST /v1/images/generate`。图像接口开始调用后，失败或取消也占用一次图片额度。[图像生成实现](../apps/gateway/src/openai-image.ts)
+开启 `OPENAI_IMAGE_ENABLED` 后，App 可直接发送「画一只在键盘上睡觉的黑猫」。默认使用 GPT Image 2.6 Flare。聊天模型根据需求选择方形、竖版、横版、手机壁纸或宽屏，以及低、中、高三档质量。支持流式生成时最多请求两帧预览，模型也可能直接返回成品。预览和较高质量可能增加供应商费用。每次生图或编辑占一次图片额度，调用后取消也会计数。独立联调接口 `POST /v1/images/generate` 仍使用默认方图。[图像生成实现](../apps/gateway/src/openai-image.ts) · [OpenAI 流式生图文档](https://developers.openai.com/api/docs/guides/image-generation#streaming)
 
 编辑搜索结果可说「把刚才搜到的第二张改成水彩画」。对保留编辑来源的回复，点「重新生成」会沿用原图链接和编辑指令，直接再调用一次图像编辑。「继续编辑」以上次的成品作为输入。原图失效时，App 保留已有成品并提示重新上传。[图像工具与示例](prompt-and-tools.md#搜索与图像)
 

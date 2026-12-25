@@ -1,20 +1,22 @@
 import { Capacitor, registerPlugin } from "@capacitor/core";
-import { reasoningEffort } from "@kuroneko/protocol";
+import { answerDetail, modelKeySchema, reasoningEffort } from "@kuroneko/protocol";
 import type { ReasoningEffort } from "@kuroneko/protocol";
 import { decodeWebReferences, encodeWebReferences } from "./web-references";
 import { readArtifacts } from "@kuroneko/protocol/artifacts";
 import { readWebImageEdit } from "@kuroneko/protocol/web-images";
 import { maxCustomInstructionsLength } from "@kuroneko/protocol/context-budget";
 import type { Conversation, Message, Preferences } from "./chat-model";
-import { defaultPreferences, liveSearchHistoryNotice, retainedReply } from "./chat-model";
+import { defaultPreferences, liveSearchHistoryNotice, replySnapshot, retainedReply } from "./chat-model";
+import { hasDeliveredImage } from "./reply-parts";
 import { readReplyDetails } from "./message-details";
-import { DraftBook, draftKey, emptyDraft, type SubmittedDraft } from "./drafts";
+import { DraftBook, draftKey, emptyDraft, remainingDraft, type Draft, type SubmittedDraft } from "./drafts";
+import { readHandoff } from "./handoff";
 import { documentFiles, readDocument } from "./documents";
 import type { ChatDocument } from "./documents";
 import { imageFiles, readImageMetadata } from "./images";
 import { messageHitLimit, searchBrowserMessages, searchMessagesSql } from "./history-search";
 import type { MessageHit } from "./history-search";
-import { clearVoices } from "./voice-cache";
+import { clearVoices, forgetVoiceReply } from "./voice-cache";
 
 type Value = string | number | null;
 type Statement = { sql: string; params?: Value[] };
@@ -43,12 +45,18 @@ const Native = registerPlugin<NativeStorage>("KuronekoStorage");
 const browserKey = "kuroneko-chat-local-v1";
 const tokenKey = "kuroneko-chat-preview-token";
 type Attempt = { user: Message; reply: Message };
-type Snapshot = { conversations: Conversation[]; messages: Record<string, Message[]>; preferences: Preferences; attempts?: Record<string, Attempt> };
+type Snapshot = { conversations: Conversation[]; messages: Record<string, Message[]>; preferences: Preferences; attempts?: Record<string, Attempt>; imageOffsets?: true };
 const lostAttempt = "重新发送时应用已关闭，已保留原来的问答。";
 
 function attemptForStorage(user: Message, reply: Message): Attempt {
   const { replacing: _previous, ...candidate } = reply;
   return { user, reply: candidate };
+}
+
+// Match SQLite's edit update. The original user message owns its immutable
+// metadata, including the summary carried into the first question.
+function editedQuestion(original: Message, edited: Message): Message {
+  return { ...original, text: edited.text, reasoningEffort: edited.reasoningEffort, document: edited.document };
 }
 
 function showAttempts(messages: Message[], attempts: Record<string, Attempt>) {
@@ -58,7 +66,7 @@ function showAttempts(messages: Message[], attempts: Record<string, Attempt>) {
     const user = history[i - 1];
     const pending = attempts[reply.id];
     if (pending?.user.id !== user.id || pending.reply.id !== reply.id) continue;
-    history[i - 1] = pending.user;
+    history[i - 1] = editedQuestion(user, pending.user);
     history[i] = { ...pending.reply, status: "interrupted", replacing: { user, reply } };
   }
   return history;
@@ -69,6 +77,34 @@ function saveAttempt(attempt: Attempt): Statement {
     sql: "INSERT OR REPLACE INTO reply_attempts (reply_id,request_id,data) VALUES (?,?,?)",
     params: [attempt.reply.id, attempt.reply.resumeRequestId ?? null, JSON.stringify(attempt)],
   };
+}
+
+export function forgetReplacedMedia(previous: Message, reply: Message) {
+  void forgetVoiceReply(reply.id).catch(() => undefined);
+  if (previous.image && previous.image.id !== reply.image?.id) {
+    void imageFiles.remove(previous.image.id).catch(() => undefined);
+  }
+}
+
+type ReplyWriter = { reply: Message; attemptUser?: Message; writes: Promise<void> };
+
+// Image delivery, the final event and background checkpoints can race. Commit the
+// replacement in the same transaction as its edited question before retiring any
+// media. A failed write keeps the live attempt intact for the next checkpoint.
+export function queueReplyCheckpoint(run: ReplyWriter, onReplaced: () => void) {
+  const { reply, attemptUser } = run;
+  const snapshot = replySnapshot(reply);
+  const previous = reply.status === "completed" || hasDeliveredImage(reply) ? reply.replacing : undefined;
+  if (previous) delete snapshot.replacing;
+  run.writes = run.writes.catch(() => undefined).then(async () => {
+    await storage.checkpoint(snapshot, attemptUser);
+    // A second snapshot may already be queued for the very same replacement.
+    if (!previous || reply.replacing !== previous) return;
+    delete reply.replacing;
+    forgetReplacedMedia(previous.reply, reply);
+    onReplaced();
+  });
+  return run.writes;
 }
 
 function readBrowser(): Snapshot {
@@ -93,23 +129,58 @@ async function query<T>(sql: string, params: Value[] = []) {
 
 const transaction = (...statements: Statement[]) => Native.transaction({ statements });
 
+async function upgradeImagePositions() {
+  const marker = "image-offsets-v1";
+  if ((await query("SELECT 1 FROM settings WHERE key=?", [marker])).length) return;
+  // Prior releases always rendered the image first. Leave pending jobs to replay
+  // their original stream. Do not require sqlite's optional JSON extension.
+  const rows = await query<{ id: string; details: string | null }>(
+    "SELECT id,details_json AS details FROM messages WHERE role='assistant' AND image_generation=1 AND image_json IS NOT NULL AND resume_request_id IS NULL");
+  const statements: Statement[] = [];
+  for (const row of rows) {
+    try {
+      const details = row.details ? JSON.parse(row.details) : {};
+      if (!details || typeof details !== "object" || Array.isArray(details) || details.imageAt !== undefined) continue;
+      statements.push({ sql: "UPDATE messages SET details_json=? WHERE id=?", params: [JSON.stringify({ ...details, imageAt: 0 }), row.id] });
+    } catch { /* Keep malformed metadata intact, including the original text and file. */ }
+  }
+  await transaction(...statements, { sql: "INSERT OR REPLACE INTO settings(key,value) VALUES (?, '1')", params: [marker] });
+}
+
+// Use a stable property order for both saving and the conditional SQLite
+// cleanup. Spreading a shared draft or loading one can reorder its fields.
+function draftJson({ text, fromVoice, shareId, handoff, handoffModelKey }: Draft) {
+  return JSON.stringify({ text, fromVoice, shareId, handoff: handoff && { title: handoff.title, summary: handoff.summary },
+    handoffModelKey: handoff && handoffModelKey });
+}
+
 export const drafts = new DraftBook({
   async read(key) {
     const raw = native ? (await query<{ value: string }>("SELECT value FROM settings WHERE key=?", [key]))[0]?.value
       : localStorage.getItem(key);
     if (!raw) return emptyDraft;
     const draft = JSON.parse(raw);
+    const handoff = key === draftKey(null) ? readHandoff(draft?.handoff) : undefined;
     return typeof draft?.text === "string" ? { text: draft.text, fromVoice: draft.fromVoice === true,
-      ...(typeof draft.shareId === "string" ? { shareId: draft.shareId } : {}) } : emptyDraft;
+      ...(typeof draft.shareId === "string" ? { shareId: draft.shareId } : {}),
+      ...(handoff ? { handoff, handoffModelKey: modelKeySchema.safeParse(draft.handoffModelKey).data } : {}) } : emptyDraft;
   },
   async write(key, draft) {
-    if (native) return transaction(draft.text
-      ? { sql: "INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", params: [key, JSON.stringify(draft)] }
+    const keep = draft.text || draft.handoff;
+    if (native) return transaction(keep
+      ? { sql: "INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", params: [key, draftJson(draft)] }
       : { sql: "DELETE FROM settings WHERE key=?", params: [key] });
-    if (draft.text) localStorage.setItem(key, JSON.stringify(draft));
+    if (keep) localStorage.setItem(key, draftJson(draft));
     else localStorage.removeItem(key);
   },
 });
+
+function submittedDraftChange({ key, value }: SubmittedDraft) {
+  const current = drafts.get(key).draft;
+  const remaining = remainingDraft(current, value);
+  if (remaining === current) return { key, expected: draftJson(value) };
+  return { key, expected: draftJson(current), replacement: remaining.text ? draftJson(remaining) : undefined };
+}
 
 function storedArtifacts(json: string | null) {
   if (!json) return;
@@ -181,6 +252,8 @@ export const storage = {
         { sql: "UPDATE messages SET status='interrupted' WHERE status='streaming'" },
         { sql: "UPDATE conversations SET custom_instructions=? WHERE custom_instructions IS NULL", params: [customInstructions] },
       );
+      // A failed migration rolls back independently and can retry on the next launch.
+      await upgradeImagePositions().catch(() => undefined);
       const { images, documents } = await attachments();
       await Promise.all([imageFiles.prune(new Set(images)), documentFiles.prune(new Set(documents.map(({ id }) => id)))]);
     } else {
@@ -195,19 +268,28 @@ export const storage = {
               Object.assign(message, retainedReply(message, attempt.reply, lostAttempt));
               delete data.attempts![message.id];
             }
+            if (!data.imageOffsets && message.role === "assistant" && message.imageGeneration &&
+                message.image && !message.resumeRequestId && message.details?.imageAt === undefined) {
+              message.details = { ...message.details, imageAt: 0 };
+            }
           }
         }
+        data.imageOffsets = true;
       });
     }
   },
   async conversations() {
     const list = native ? (await query<Conversation & { effort: string | null }>(`
-      SELECT id,title,model_key AS modelKey,created_at AS createdAt,updated_at AS updatedAt,
-             custom_instructions AS customInstructions,reasoning_effort AS effort
+      SELECT id,title,model_key AS modelKey,created_at AS createdAt,updated_at AS updatedAt,pinned_at AS pinnedAt,
+             custom_instructions AS customInstructions,reasoning_effort AS effort,answer_detail AS answerDetail
       FROM conversations ORDER BY updated_at DESC
     `)).map(({ effort, ...conversation }) => ({ ...conversation, reasoningEffort: reasoningEffort.safeParse(effort).data }))
       : readBrowser().conversations;
-    return [...list].sort((left, right) => right.updatedAt - left.updatedAt);
+    return list.map(item => ({
+      ...item,
+      answerDetail: answerDetail.safeParse(item.answerDetail).data,
+      pinnedAt: item.pinnedAt && Number.isSafeInteger(item.pinnedAt) && item.pinnedAt > 0 ? item.pinnedAt : undefined,
+    })).sort((left, right) => right.updatedAt - left.updatedAt);
   },
   async searchMessages(text: string): Promise<MessageHit[]> {
     const term = text.trim();
@@ -269,6 +351,7 @@ export const storage = {
       ...defaultPreferences, ...saved,
       voiceAutoplay: voiceAutoplay === "voice" || voiceAutoplay === "off" ? voiceAutoplay : defaultPreferences.voiceAutoplay,
       customInstructions: readCustomInstructions(saved?.customInstructions),
+      answerDetail: answerDetail.safeParse(saved?.answerDetail).data,
     };
   },
   async savePreferences(preferences: Preferences) {
@@ -281,7 +364,8 @@ export const storage = {
     conversation: Conversation, user: Message, reply: Message, regenerate: boolean,
     updatedDocuments: ReadonlyMap<string, ChatDocument>, submission?: SubmittedDraft,
   ) {
-    if (submission) await drafts.writesFor(submission.key);
+    while (submission && drafts.writesFor(submission.key)) await drafts.writesFor(submission.key);
+    const change = submission && submittedDraftChange(submission);
     if (native) {
       const addMessage = (message: Message): Statement => ({
         sql: "INSERT INTO messages (id,conversation_id,role,text,status,error,created_at,image_json,document_json,image_generation,reasoning_effort,resume_request_id,citations_json,details_json,voice_reply) "
@@ -295,16 +379,18 @@ export const storage = {
       return transaction(
         {
           sql: "INSERT OR IGNORE INTO conversations "
-            + "(id,title,model_key,created_at,updated_at,reasoning_effort,custom_instructions) VALUES (?,?,?,?,?,?,?)",
+            + "(id,title,model_key,created_at,updated_at,reasoning_effort,custom_instructions,answer_detail,pinned_at) VALUES (?,?,?,?,?,?,?,?,?)",
           params: [conversation.id, conversation.title, conversation.modelKey, conversation.createdAt, conversation.updatedAt,
-            conversation.reasoningEffort ?? null, conversation.customInstructions],
+            conversation.reasoningEffort ?? null, conversation.customInstructions, conversation.answerDetail ?? null, conversation.pinnedAt ?? null],
         },
         {
           sql: "UPDATE conversations SET updated_at=? WHERE id=?",
           params: [conversation.updatedAt, conversation.id],
         },
         ...(regenerate ? [saveAttempt(attemptForStorage(user, reply))] : [addMessage(user), addMessage(reply)]),
-        ...(submission ? [{ sql: "DELETE FROM settings WHERE key=? AND value=?", params: [submission.key, JSON.stringify(submission.value)] }] : []),
+        ...(change ? [change.replacement
+          ? { sql: "UPDATE settings SET value=? WHERE key=? AND value=?", params: [change.replacement, change.key, change.expected] }
+          : { sql: "DELETE FROM settings WHERE key=? AND value=?", params: [change.key, change.expected] }] : []),
         ...Array.from(updatedDocuments, ([id, document]) => ({
           sql: "UPDATE messages SET document_json=? WHERE id=? AND conversation_id=?",
           params: [JSON.stringify(document), id, conversation.id],
@@ -324,6 +410,12 @@ export const storage = {
         (data.attempts ??= {})[reply.id] = attemptForStorage(user, reply);
       } else messages.push(user, reply);
     });
+    try {
+      if (change && localStorage.getItem(change.key) === change.expected) {
+        if (change.replacement) localStorage.setItem(change.key, change.replacement);
+        else localStorage.removeItem(change.key);
+      }
+    } catch { /* History is committed. DraftBook.accepted retries the separate localStorage write. */ }
   },
   async checkpoint(reply: Message, attemptUser?: Message) {
     if (reply.replacing && attemptUser && (reply.status === "streaming" || reply.resumeRequestId)) {
@@ -348,7 +440,7 @@ export const storage = {
         const index = messages.findIndex(({ id }) => id === reply.id);
         if (index !== -1) {
           if (attemptUser) {
-            messages[index - 1] = attemptUser;
+            messages[index - 1] = editedQuestion(messages[index - 1], attemptUser);
             if (data.attempts) delete data.attempts[reply.id];
           }
           messages[index] = reply;
@@ -376,6 +468,18 @@ export const storage = {
       }
     });
     return saved;
+  },
+  async setPinned(id: string, pinned: boolean) {
+    const pinnedAt = pinned ? Date.now() : undefined;
+    if (native) {
+      await transaction({ sql: "UPDATE conversations SET pinned_at=? WHERE id=?", params: [pinnedAt ?? null, id] });
+    } else {
+      writeBrowser(data => {
+        const conversation = data.conversations.find(item => item.id === id);
+        if (conversation) conversation.pinnedAt = pinnedAt;
+      });
+    }
+    return pinnedAt;
   },
   async setReasoning(id: string, effort: ReasoningEffort) {
     if (native) return transaction({ sql: "UPDATE conversations SET reasoning_effort=? WHERE id=?", params: [effort, id] });

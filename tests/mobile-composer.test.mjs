@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildContext, attachmentPrompt, composerBudget, composerCapacity } from "../apps/mobile/src/chat-model.ts";
-import { DraftBook, draftKey, emptyDraft } from "../apps/mobile/src/drafts.ts";
+import { DraftBook, draftKey, emptyDraft, handoffConflict, modelForDraft } from "../apps/mobile/src/drafts.ts";
 import { diagnosticText, readReplyDetails, replyDiagnostics } from "../apps/mobile/src/message-details.ts";
 
 const model = { maxInputBytes: 12288, files: true, vision: true };
+
+test("preflight and save protect unrelated drafts for handwritten and generated summaries", () => {
+  const pending = { title: "读书会", summary: "周末见。" };
+  for (const incoming of [undefined, pending]) {
+    assert.match(handoffConflict({ ...emptyDraft, text: "不相关的草稿" }, "接着聊", incoming), /其他草稿/);
+    assert.match(handoffConflict({ ...emptyDraft, handoff: { ...pending, summary: "另一场活动" } }, "", incoming), /另一份摘要/);
+    assert.equal(handoffConflict(emptyDraft, "接着聊", incoming), undefined);
+  }
+  assert.equal(handoffConflict({ ...emptyDraft, handoff: pending }, "", pending), undefined);
+});
 test("composer and request builder agree at UTF-8 limits with history, instructions and files", () => {
   const history = [
     { role: "user", text: "上周的问题", status: "completed" },
@@ -120,6 +130,92 @@ test("failed share imports remain retryable and a replay after saving cannot app
   await restarted.load(key);
   await restarted.addSharedText(key, id, "分享的文字");
   assert.equal(disk.get(key).text, "原文\n分享的文字");
+});
+
+test("staging a handoff respects other drafts, allows retries and rolls back a failed save", async () => {
+  const key = draftKey(null), source = draftKey("source");
+  const handoff = { title: "上次旅行", summary: "约好周一出发。" };
+  const unsent = { text: "还有哪里没逛？", fromVoice: true };
+  const disk = new Map([[source, unsent], [key, { text: "别的问题", fromVoice: false }]]);
+  let full = false;
+  const book = new DraftBook({ read: async key => disk.get(key) ?? emptyDraft, write: async (key, draft) => {
+    if (full) throw Error("disk full");
+    disk.set(key, draft);
+  } });
+  const keyForModel = "gemini-4-hydrogen";
+  await assert.rejects(book.stageHandoff(handoff, keyForModel, unsent), /其他草稿/);
+  await assert.rejects(book.stageHandoff(handoff, keyForModel), /其他草稿/);
+  assert.equal(book.get(key).draft.text, "别的问题");
+  await book.set(key, unsent);
+  full = true;
+  await assert.rejects(book.stageHandoff(handoff, keyForModel, unsent), /摘要保存失败/);
+  assert.equal(book.get(key).draft, unsent);
+  assert.equal(book.get(key).problem, false);
+  full = false;
+  await book.stageHandoff(handoff, keyForModel, unsent);
+  await book.stageHandoff({ ...handoff }, keyForModel, unsent);
+  await assert.rejects(book.stageHandoff({ ...handoff, summary: "另一份" }, keyForModel, unsent), /另一份摘要/);
+  assert.deepEqual(disk.get(key), { ...unsent, handoff, handoffModelKey: keyForModel });
+  assert.deepEqual(disk.get(source), unsent);
+  full = true;
+  await assert.rejects(book.selectHandoffModel("openai-astra"), /无法保存/);
+  assert.equal(book.get(key).draft.handoffModelKey, keyForModel);
+});
+
+test("a handoff keeps the source voice and model and never silently switches to a different provider", async () => {
+  const key = draftKey(null);
+  const summary = { title: "旅行", summary: "杭州三天行程" };
+  const gpt = { key: "openai-astra" }, gemini = { key: "gemini-4-hydrogen" };
+  const models = [gpt, gemini];
+  const voice = { text: "第一天去哪儿？", fromVoice: true };
+  const disk = new Map();
+  const load = async () => {
+    const book = new DraftBook({ read: async k => disk.get(k) ?? emptyDraft, write: async (k,draft) => { disk.set(k, draft); } });
+    await book.load(key);
+    return book;
+  };
+  const initial = await load();
+  await initial.stageHandoff(summary, gemini.key, voice);
+  const reopened = await load();
+  const draft = reopened.get(key).draft;
+  assert.equal(draft.fromVoice, true);
+  assert.equal(modelForDraft(draft, models, gpt.key, gpt), gemini);
+  assert.equal(modelForDraft(draft, [gpt], "", gpt), undefined);
+  assert.equal(modelForDraft({ ...voice, handoff: summary }, models, "", gpt), undefined);
+  await reopened.selectHandoffModel(gpt.key);
+  const changed = (await load()).get(key).draft;
+  assert.equal(modelForDraft(changed, models, "", gemini), gpt);
+  assert.equal(changed.fromVoice, true);
+  assert.deepEqual(changed.handoff, summary);
+  assert.equal(modelForDraft(voice, models, "", gpt), gpt);
+  assert.equal(modelForDraft(voice, models, gemini.key, gpt), gemini);
+});
+
+test("only the sent handoff is consumed when switching, transferring or editing the next draft", async () => {
+  const key = draftKey(null), chat = draftKey("new-chat");
+  const handoff = { title: "上次旅行", summary: "约好周一出发。" };
+  const sent = { text: "推荐下路线", fromVoice: false, handoff, handoffModelKey: "openai-astra" };
+  const next = { text: "下一句", fromVoice: false };
+  const disk = new Map();
+  const book = new DraftBook({ read: async key => disk.get(key) ?? emptyDraft, write: async (key, draft) => {
+    if (draft.text || draft.handoff) disk.set(key, draft);
+    else disk.delete(key);
+  } });
+  await book.set(key, { ...next, handoff: { ...handoff }, handoffModelKey: sent.handoffModelKey });
+  await book.accepted(key, sent, chat);
+  assert.deepEqual(disk.get(chat), next);
+  assert.equal(disk.has(key), false);
+  await book.set(key, { ...next, handoff });
+  await book.accepted(key, sent, key);
+  assert.deepEqual(disk.get(key), next);
+  const different = { ...next, handoff: { ...handoff, summary: "改成周三。" } };
+  await book.set(key, different);
+  await book.accepted(key, sent, chat);
+  assert.deepEqual(disk.get(key), different);
+  assert.deepEqual(disk.get(chat), next);
+  await book.set(key, { ...emptyDraft, handoff });
+  await book.accepted(key, sent, chat);
+  assert.equal(disk.has(key), false);
 });
 
 test("reply details retain reported zero usage and copy only allowed diagnostic fields", () => {

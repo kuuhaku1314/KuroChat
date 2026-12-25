@@ -1,14 +1,17 @@
-import { googleSearchTurnNote, maxGoogleSearchHistoryBytes, maxGoogleSearchHistoryEntries, type ChatRequest, type GoogleSearchHistoryEntry, type Model, type ReasoningEffort } from "@kuroneko/protocol";
+import { googleSearchTurnNote, maxGoogleSearchHistoryBytes, maxGoogleSearchHistoryEntries, type AnswerDetail, type ChatRequest, type GoogleSearchHistoryEntry, type Model, type ReasoningEffort } from "@kuroneko/protocol";
 import { defaultVoice } from "@kuroneko/protocol/voice";
 import type { VoiceStyle } from "@kuroneko/protocol/voice";
 import type { Citation } from "@kuroneko/protocol/citations";
 import { readWebImages, type WebImage, type WebImageEditRecipe } from "@kuroneko/protocol/web-images";
 import { maxArtifactReferences, type Artifact } from "@kuroneko/protocol/artifacts";
-import { customInstructionsContextUnits, maxTextPartLength, messageContextUnits, textContextLimit } from "@kuroneko/protocol/context-budget";
+import { customInstructionsContextUnits, maxTextPartLength, messageContextUnits, modelText, textContextLimit } from "@kuroneko/protocol/context-budget";
 import { maxDocumentsPerDevice } from "@kuroneko/protocol/documents";
 import { imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
 import type { ChatImage } from "./images";
 import type { ChatDocument } from "./documents";
+import type { Handoff } from "./handoff";
+import { failedToolResult, retainedToolResult } from "./tool-outcome.ts";
+import { hasDeliveredImage, replyContextText } from "./reply-parts.ts";
 
 export type Status = "completed" | "streaming" | "interrupted" | "stopped" | "failed";
 export const voiceAutoplayModes = ["voice", "off"] as const;
@@ -18,7 +21,9 @@ export type Conversation = {
   modelKey: string;
   createdAt: number;
   updatedAt: number;
+  pinnedAt?: number;
   customInstructions: string;
+  answerDetail?: AnswerDetail;
   reasoningEffort?: ReasoningEffort;
 };
 export type Message = {
@@ -30,6 +35,8 @@ export type Message = {
   error: string | null;
   createdAt: number;
   image?: ChatImage;
+  /** Ephemeral preview only. Never used as an attachment, edit source or checkpoint. */
+  imagePreview?: Blob;
   imageGeneration?: boolean;
   voiceReply?: boolean;
   // Null identifies a non-web image operation. Older replies have no record of the source.
@@ -57,6 +64,7 @@ export type Preferences = {
   voice: VoiceStyle;
   voiceAutoplay: typeof voiceAutoplayModes[number];
   customInstructions: string;
+  answerDetail?: AnswerDetail;
 };
 export const defaultPreferences: Preferences = {
   theme: "system", font: "normal", defaultModelKey: "", searchMode: "auto",
@@ -79,9 +87,17 @@ export function wasCompletedReply(reply: Message) {
 }
 
 export function replySnapshot(reply: Message): Message {
-  if (!reply.googleSearch && !reply.searchSuggestionsHtml) return { ...reply };
+  const { imagePreview: _preview, ...snapshot } = reply;
+  if (!reply.googleSearch && !reply.searchSuggestionsHtml) {
+    // Live streams cannot be replayed. Once an image is durable, a process exit
+    // during optional commentary must leave a usable, completed image turn.
+    if (hasDeliveredImage(reply) && reply.status === "streaming" && !reply.resumeRequestId) {
+      return { ...snapshot, status: "completed", details: { ...snapshot.details, followupIncomplete: true } };
+    }
+    return snapshot;
+  }
   const { googleSearch: _live, searchSuggestionsHtml: _suggestions, citations: _sources, webImages: _images,
-    artifacts: _files, ...saved } = reply;
+    artifacts: _files, ...saved } = snapshot;
   return { ...saved, text: "", details: { ...saved.details, googleSearch: true },
     ...(reply.status === "completed" ? { status: "interrupted", error: liveSearchHistoryNotice } : {}) };
 }
@@ -120,22 +136,61 @@ export function recentArtifactReferences(previous: Message[], modelKey: string, 
 
 // A completed continuation depends on its partial prefix, which may itself be
 // a continuation. An abandoned retry must not pull that prefix into an unrelated turn.
-function continuedReplies(history: Message[], continuing = false) {
-  const indices = new Set<number>();
-  for (let index = history.length - 1; index > 0; index -= 2) {
+function includedReplies(history: Message[], continuing = false) {
+  const indices: { index: number; failure?: string }[] = [];
+  // Ignore a trailing unpaired question in both directions of the scan.
+  for (let index = Math.floor(history.length / 2) * 2 - 1; index > 0; index -= 2) {
+    const user = history[index - 1];
     const reply = history[index];
-    const included = wasCompletedReply(reply) || (continuing && !reply.resumeRequestId);
-    if (included && continuing) indices.add(index);
-    continuing = included && reply.details?.continued === true;
+    // A restored Google answer is marked interrupted to hide its body, but
+    // remains a completed turn even if a later replacement failed.
+    const completed = wasCompletedReply(reply);
+    const failure = completed ? undefined : failedToolResult(reply);
+    const included = user.role === "user" && user.status === "completed" && Boolean(user.text.trim() || user.image || user.document) &&
+      reply.role === "assistant" && reply.status !== "streaming" && !reply.resumeRequestId && !reply.cancelRequested &&
+      !reply.replacing && (completed || continuing || Boolean(failure));
+    if (included) indices.push({ index, failure });
+    continuing = included && !failure && reply.details?.continued === true;
   }
-  return indices;
+  return indices.reverse();
+}
+
+// A handoff belongs to the conversation's first user message, even when that
+// attempt failed. Attach it once, to the first question the model actually sees.
+function firstHandoff(history: Message[], draft?: Handoff) {
+  if (!history.length) return draft?.summary;
+  return history[0].role === "user" ? history[0].details?.handoff?.summary : undefined;
+}
+
+// Keep normal chat and summarization on the same ordered text prefix, including
+// accepted continuations and the numbered placeholders for live search replies.
+export function* contextTurns(previous: Message[], continueIncomplete = false) {
+  let turn = 0;
+  for (const { index, failure } of includedReplies(previous, continueIncomplete)) {
+    const user = previous[index - 1];
+    const assistant = previous[index];
+    const completed = wasCompletedReply(assistant);
+    const grounded = !failure && Boolean(assistant.googleSearch || assistant.details?.googleSearch || assistant.searchSuggestionsHtml ||
+      assistant.error === liveSearchHistoryNotice);
+    const images = !failure && !grounded && assistant.webImages?.length ? readWebImages(assistant.webImages) : undefined;
+    const body = failure ? "" : grounded ? googleSearchTurnNote(turn + 1) : replyContextText(assistant) ||
+      (assistant.artifacts?.length ? "已生成文件。" :
+        images?.length ? `已找到 ${images.length} 张网页图片。` : completed ? "（这次回复没有可显示的文字。）" : "");
+    const note = failure ?? (!grounded && retainedToolResult(assistant));
+    const answer = [body, note && `（工具状态：${note}）`].filter(Boolean).join("\n\n");
+    if (!answer) continue;
+    const handoff = turn ? undefined : firstHandoff(previous);
+    const question = user.text.trim() || (failure ? "处理附件" : "");
+    turn++;
+    yield { user, assistant, completed, grounded, images, turn, question, handoff, answer, failedTool: Boolean(failure) };
+  }
 }
 
 export function buildContext(
   previous: Message[], prompt: string, model: Model,
-  { image, document, customInstructions, continueIncomplete, retryImage, searchMode }: {
+  { image, document, customInstructions, continueIncomplete, retryImage, searchMode, handoff }: {
     image?: ChatImage; document?: ChatDocument; customInstructions?: string; continueIncomplete?: boolean; retryImage?: boolean;
-    searchMode?: ChatRequest["searchMode"];
+    searchMode?: ChatRequest["searchMode"]; handoff?: Handoff;
   } = {},
 ) {
   let inputUnits = customInstructionsContextUnits(customInstructions);
@@ -151,13 +206,14 @@ export function buildContext(
   const googleSearchHistory: GoogleSearchHistoryEntry[] = [];
   let searchBytes = 0;
   const attachments: ContextAttachment[] = [];
-  function append(role: Message["role"], value: string, effort?: ReasoningEffort) {
-    const text = value.trim();
+  function append(role: Message["role"], value: string, effort?: ReasoningEffort, summary?: string) {
+    const part = { type: "text" as const, text: value.trim(), ...(summary ? { handoff: summary } : {}) };
+    const text = modelText(part);
     if (text.length > maxTextPartLength) throw new ContextLimitError();
     inputUnits += encoder.encode(text).byteLength + messageContextUnits;
     // The total can only grow as more messages are appended.
     if (inputUnits > model.maxInputBytes) throw new ContextLimitError();
-    messages.push({ role, parts: [{ type: "text", text }],
+    messages.push({ role, parts: [part],
       ...(effort && effort !== "default" ? { reasoningEffort: effort } : {}),
     });
   }
@@ -175,24 +231,13 @@ export function buildContext(
       attachmentUnits += item.document.inputTokens ?? 0;
     }
   }
-  const continued = continuedReplies(previous, continueIncomplete);
-  for (let index = 0; index + 1 < previous.length; index += 2) {
-    const user = previous[index];
-    const assistant = previous[index + 1];
-    if (user.role !== "user" || assistant.role !== "assistant") continue;
-    const completed = wasCompletedReply(assistant);
-    if (!completed && !continued.has(index + 1)) continue;
-    const grounded = assistant.googleSearch || assistant.details?.googleSearch || assistant.searchSuggestionsHtml || assistant.error === liveSearchHistoryNotice;
-    const turn = messages.length / 2 + 1;
-    const images = !grounded && assistant.webImages?.length ? readWebImages(assistant.webImages) : undefined;
-    const reply = grounded ? googleSearchTurnNote(turn) : assistant.text.trim() ||
-      (assistant.image && assistant.imageGeneration ? "已生成图片。" : assistant.artifacts?.length ? "已生成文件。" :
-        images?.length ? `已找到 ${images.length} 张网页图片。` : completed ? "（这次回复没有可显示的文字。）" : "");
-    if (!reply) continue;
-    attach(user, user.id);
-    editReference = (completed && assistant.image) || user.image || editReference;
-    append("user", user.text, user.reasoningEffort);
-    append("assistant", reply);
+  for (const { user, assistant, completed, turn, images, question, handoff: summary, answer, failedTool } of contextTurns(previous, continueIncomplete)) {
+    if (!failedTool) {
+      attach(user, user.id);
+      editReference = (completed && assistant.image) || user.image || editReference;
+    }
+    append("user", question, user.reasoningEffort, summary);
+    append("assistant", answer);
     if (model.liveSearch && searchMode && searchMode !== "off" && !retryImage &&
         assistant.status === "completed" && assistant.searchSuggestionsHtml && assistant.text.trim()) {
       const bytes = encoder.encode(assistant.text).length;
@@ -207,7 +252,7 @@ export function buildContext(
     if (canReferenceWebImages && assistant.status === "completed" && images?.length) webImageReferences = images;
   }
   attach({ image, document });
-  append("user", prompt);
+  append("user", prompt, undefined, messages.length ? undefined : firstHandoff(previous, handoff));
   if (inputUnits > textContextLimit(model.maxInputBytes, attachmentUnits)) {
     throw new ContextLimitError("附件和聊天上下文合计超出上限，请拆小文件或新建对话。");
   }
@@ -220,11 +265,13 @@ export function attachmentPrompt(text: string, hasImage: boolean, hasDocument: b
   return text.trim() || (hasDocument ? "请概括这份文件的主要内容。" : hasImage ? "请描述这张图片。" : "");
 }
 
-// The empty final user turn includes its own overhead. Only its UTF-8 text changes while typing.
+// An empty prompt includes any fixed handoff prefix, even before the first send.
 export function composerCapacity(previous: Message[], model: Model, options: Parameters<typeof buildContext>[3]) {
   try {
     const context = buildContext(previous, "", model, options);
+    const prefix = context.messages.at(-1)!.parts[0];
     return { available: context.textLimit - context.inputUnits, limit: context.textLimit,
+      maxLength: maxTextPartLength - (prefix.type === "text" ? modelText(prefix).length : 0),
       unknownFileSize: context.attachments.some(item => "document" in item && item.document.inputTokens == null) };
   } catch (error) {
     if (!(error instanceof ContextLimitError)) throw error;
@@ -236,11 +283,12 @@ export function composerBudget(capacity: ReturnType<typeof composerCapacity>, pr
   if (capacity.available === undefined) return { blocked: true, hint: capacity.error };
   const text = prompt.trim();
   const remaining = capacity.available - encoder.encode(text).byteLength;
-  if (remaining < 0 || text.length > maxTextPartLength) {
+  if (remaining < 0 || text.length > (capacity.maxLength ?? maxTextPartLength)) {
     return { blocked: true, hint: "这条草稿超出当前会话预算，请缩短文字、移除附件或开启新对话。" };
   }
   const hints: string[] = [];
-  if (remaining <= capacity.limit * 0.2) hints.push(`本轮输入预算还可容纳 ${remaining.toLocaleString("zh-CN")} 字节文字。`);
+  const nearLimit = remaining <= capacity.limit * 0.2;
+  if (nearLimit) hints.push(`本轮输入预算还可容纳 ${remaining.toLocaleString("zh-CN")} 字节文字。`);
   if (capacity.unknownFileSize) hints.push("文件用量将在上传后核算。");
-  return { blocked: false, hint: hints.join("") };
+  return { blocked: false, nearLimit, hint: hints.join("") };
 }

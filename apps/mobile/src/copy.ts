@@ -36,6 +36,7 @@ export const phaseMeta: Record<string, { text: string; icon: "think" | "search" 
   searching: { text: "正在联网查找资料…", icon: "search" },
   generating: { text: "正在组织回复…", icon: "reply" },
   image: { text: "正在绘制图片，请稍候…", icon: "image" },
+  reviewing_image: { text: "正在查看成品…", icon: "image" },
   reading_web_images: { text: "正在查看图片…", icon: "image" },
   checking_time: { text: "正在核对当前时间…", icon: "time" },
   calculating: { text: "正在精确计算…", icon: "calc" },
@@ -44,16 +45,16 @@ export const phaseMeta: Record<string, { text: string; icon: "think" | "search" 
 
 export const instructionPresets = [
   {
-    title: "简洁直接",
-    text: "请先给结论，再用简短清晰的要点补充说明，尽量不要绕弯子。",
+    title: "直说重点",
+    text: "请先说重点，有不同意见也直接告诉我。",
   },
   {
     title: "通俗耐心",
     text: "请用通俗易懂、亲切耐心的日常中文回答，避免生僻术语，重要步骤分点写清楚。",
   },
   {
-    title: "详细条理",
-    text: "请尽量全面地分析问题，给出清晰的标题、分点步骤和实际例子。",
+    title: "理性分析",
+    text: "给我建议时，请讲清楚判断的依据和需要权衡的地方。",
   },
   {
     title: "温柔陪伴",

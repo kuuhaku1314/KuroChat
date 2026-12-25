@@ -1,4 +1,5 @@
 import { ImageOff, LoaderCircle } from "lucide-react";
+import type { CSSProperties } from "react";
 import { useEffect, useRef, useState } from "react";
 import { imageFiles } from "./images";
 import type { ChatImage } from "./images";
@@ -123,8 +124,11 @@ export function MessageImage({ image, generated = false, open }: {
   open(): void;
 }) {
   const { download, saving, notice, error } = useImageSave(image, generated);
+  const ratio = image.dimensions && image.dimensions.width / image.dimensions.height;
+  const sized = generated && ratio && Number.isFinite(ratio) && ratio > 0;
   return <>
-    <button className={generated ? "message-image generated-image" : "message-image"} type="button"
+    <button className={sized ? "message-image generated-image sized-image" : generated ? "message-image generated-image" : "message-image"} type="button"
+      style={sized ? { "--image-ratio": ratio } as CSSProperties : undefined}
       aria-label={generated ? "点击放大查看生成的图片" : "查看大图 " + image.name}
       onClick={open}>
       <ImagePreview image={image} onLongPress={download} />
@@ -132,4 +136,17 @@ export function MessageImage({ image, generated = false, open }: {
     {(saving || notice) && <small className="quiet" role="status">{saving ? "正在保存…" : notice}</small>}
     {error && <small className="artifact-error" role="alert">{error}</small>}
   </>;
+}
+
+export function DrawingPreview({ frame }: { frame: Blob }) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    const source = URL.createObjectURL(frame);
+    setUrl(source);
+    return () => URL.revokeObjectURL(source);
+  }, [frame]);
+  return url ? <div className="message-image generated-image drawing-preview">
+    <img src={url} alt="生成中的图片预览" draggable={false} />
+    <span aria-hidden="true">预览</span>
+  </div> : null;
 }

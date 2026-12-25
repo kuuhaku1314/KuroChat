@@ -1,11 +1,11 @@
 import {
-  AlertTriangle, Archive, Check, ChevronRight, Download, Ellipsis, Globe2, Lightbulb,
-  LogOut, MessageSquare, Monitor, Moon, Play, RotateCcw, Search, Settings, SlidersHorizontal,
+  AlertTriangle, Archive, Check, ChevronRight, Download, Ellipsis, FileText, Globe2, Lightbulb,
+  LogOut, MessageSquare, Monitor, Moon, Pin, PinOff, Play, RotateCcw, Search, Settings, SlidersHorizontal,
   Smartphone, Sparkles, Square, SquarePen, Sun, Trash2, Upload, X, Zap,
 } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { DeviceUsage, Model, ReasoningEffort } from "@kuroneko/protocol";
+import type { AnswerDetail, DeviceUsage, Model, ReasoningEffort } from "@kuroneko/protocol";
 import { deviceNameSchema, maxDeviceNameLength } from "@kuroneko/protocol";
 import { maxCustomInstructionsLength } from "@kuroneko/protocol/context-budget";
 import { openAIVoices, preferredVoice, speechProvider, transcriptionProvider, type Voice } from "@kuroneko/protocol/voice";
@@ -125,12 +125,13 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
   }, [query, conversations]);
   const results = bodyResults?.query === query ? bodyResults : null;
   const titles = new Map(conversations.map(({ id, title }) => [id, title]));
+  const ordered = [...conversations].sort((a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0));
   const matches = query
-    ? conversations.filter(({ title }) => title.toLowerCase().includes(query.toLowerCase())).slice(0, messageHitLimit)
-    : conversations;
+    ? ordered.filter(({ title }) => title.toLowerCase().includes(query.toLowerCase())).slice(0, messageHitLimit)
+    : ordered;
 
   for (const item of matches) {
-    const label = groupLabel(item.updatedAt);
+    const label = item.pinnedAt ? "已置顶" : groupLabel(item.updatedAt);
     if (!groups.has(label)) groups.set(label, []);
     groups.get(label)?.push(item);
   }
@@ -201,7 +202,9 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
                       onPointerCancel={cancelPress}
                       onContextMenu={(event) => event.preventDefault()}
                     >
-                      <MessageSquare size={16} strokeWidth={1.9} className="history-icon" aria-hidden="true" />
+                      {item.pinnedAt
+                        ? <Pin size={16} strokeWidth={1.9} className="history-icon" aria-hidden="true" />
+                        : <MessageSquare size={16} strokeWidth={1.9} className="history-icon" aria-hidden="true" />}
                       <span className="history-name">{item.title}</span>
                       <span className="history-time">{formatTimeShort(item.updatedAt)}</span>
                     </button>
@@ -381,12 +384,12 @@ export function SettingsPanel({
                 <span className="setting-icon-badge"><SlidersHorizontal size={16} strokeWidth={2} /></span>
                 <span className="setting-nav-text">
                   <strong>回答偏好</strong>
-                  <small>设定助手的称呼、语气或回复风格</small>
+                  <small>调整回答详略、语气和自定义指令</small>
                 </span>
               </span>
               <span className="setting-nav-right">
-                <span className={preferences.customInstructions ? "pill-badge active" : "pill-badge"}>
-                  {preferences.customInstructions ? "已设置" : "默认"}
+                <span className={preferences.answerDetail || preferences.customInstructions ? "pill-badge active" : "pill-badge"}>
+                  {preferences.answerDetail ? detailLabels[preferences.answerDetail] : preferences.customInstructions ? "自定义" : "自动"}
                 </span>
                 <ChevronRight size={16} strokeWidth={2} />
               </span>
@@ -655,25 +658,42 @@ export function DeviceNamePanel({ value, close, save }: {
   );
 }
 
-export function InstructionsPanel({ value, close, save }: {
+const detailLabels = { auto: "自动", brief: "简洁", detailed: "详细" } as const;
+
+export function InstructionsPanel({ value, detail, close, save }: {
   value: string;
+  detail?: AnswerDetail;
   close(): void;
-  save(text: string): Promise<void>;
+  save(text: string, detail?: AnswerDetail): Promise<void>;
 }) {
   const [text, setText] = useState(value);
+  const [answerDetail, setAnswerDetail] = useState(detail);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const changed = text.trim() !== value;
+  const changed = text.trim() !== value || answerDetail !== detail;
+
+  function toggleStyle(line: string) {
+    const lines = text.split("\n");
+    const next = lines.includes(line)
+      ? lines.filter(item => item !== line).join("\n")
+      : [text, line].filter(Boolean).join("\n");
+    if (next.length > maxCustomInstructionsLength) {
+      setError("加入这条风格后会超过字数上限，请先缩短自定义指令。");
+      return;
+    }
+    setError("");
+    setText(next);
+  }
 
   return (
-    <Panel title="回答偏好" subtitle="仅对新对话生效，在发送首条消息时固定" close={close}>
+    <Panel title="回答偏好" subtitle="仅对新对话生效" close={close}>
       <form className="instructions-form" onSubmit={async (event) => {
         event.preventDefault();
         if (saving || !changed) return;
         setSaving(true);
         setError("");
         try {
-          await save(text.trim());
+          await save(text.trim(), answerDetail);
           close();
         } catch {
           setError("保存失败，请再试一次。");
@@ -681,11 +701,22 @@ export function InstructionsPanel({ value, close, save }: {
         }
       }}>
         <div className="preset-block">
-          <span className="preset-label">快捷风格模板（点一下即可填入）</span>
+          <span className="field-label">回答详略</span>
+          <div className="answer-detail" role="group" aria-label="回答详略">
+            {([undefined, "brief", "detailed"] as const).map((option) => (
+              <button key={option ?? "auto"} type="button" disabled={saving}
+                aria-pressed={answerDetail === option} onClick={() => setAnswerDetail(option)}>
+                {detailLabels[option ?? "auto"]}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="preset-block">
+          <span className="field-label">语气与风格</span>
           <div className="preset-chips">
             {instructionPresets.map((preset) => (
               <button key={preset.title} type="button" className="preset-chip" disabled={saving}
-                onClick={() => setText(preset.text)}>
+                aria-pressed={text.split("\n").includes(preset.text)} onClick={() => toggleStyle(preset.text)}>
                 <Sparkles size={13} strokeWidth={2} aria-hidden="true" />
                 <span>{preset.title}</span>
               </button>
@@ -696,13 +727,14 @@ export function InstructionsPanel({ value, close, save }: {
         <label htmlFor="custom-instructions" className="field-label">你希望助手怎么回答？</label>
         <textarea id="custom-instructions" rows={5} value={text}
           maxLength={maxCustomInstructionsLength} disabled={saving}
-          onChange={(event) => setText(event.target.value)}
-          placeholder="例如：用通俗温和的中文回答，先讲重点结论，再分点说明步骤。" />
+          onChange={(event) => { setText(event.target.value); setError(""); }}
+          placeholder="例如，遇到专业术语时，用生活里的例子解释一下。" />
         <div className="textarea-footer">
           <span className="quiet">{text.trim().length} / {maxCustomInstructionsLength} 字</span>
-          {text.trim() && (
-            <button type="button" className="text-link-button" disabled={saving} onClick={() => setText("")}>
-              <RotateCcw size={13} strokeWidth={2} />清空恢复默认
+          {(text || answerDetail) && (
+            <button type="button" className="text-link-button" disabled={saving}
+              onClick={() => { setText(""); setAnswerDetail(undefined); setError(""); }}>
+              <RotateCcw size={13} strokeWidth={2} />恢复默认
             </button>
           )}
         </div>
@@ -858,12 +890,13 @@ export function ModelPanel({ models, current, defaultKey, choose, close }: {
   );
 }
 
-export function ConversationInfoPanel({ model, reasoningEffort, busy, chooseReasoning, startNewChat, close }: {
+export function ConversationInfoPanel({ model, reasoningEffort, busy, chooseReasoning, startNewChat, summarize, close }: {
   model: Model;
   reasoningEffort: ReasoningEffort;
   busy: boolean;
   chooseReasoning(effort: ReasoningEffort): void;
   startNewChat(): void;
+  summarize?(): void;
   close(): void;
 }) {
   const caps = modelCapabilities(model);
@@ -905,6 +938,9 @@ export function ConversationInfoPanel({ model, reasoningEffort, busy, chooseReas
           <SquarePen size={16} strokeWidth={2} />
           <span>开启新对话并切换助手</span>
         </button>
+          {summarize && <button type="button" className="secondary-button" onClick={summarize}>
+            <FileText size={16} /><span>带摘要开启新对话</span>
+          </button>}
       </div>
     </Panel>
   );
@@ -948,11 +984,12 @@ export function ReasoningPanel({ efforts, current, activeConversation, busy, cho
   );
 }
 
-export function ManagePanel({ item, busy, close, rename, remove }: {
+export function ManagePanel({ item, busy, close, rename, togglePin, remove }: {
   item: Conversation;
   busy: boolean;
   close(): void;
   rename(title: string): void;
+  togglePin(): void;
   remove(): void;
 }) {
   const [title, setTitle] = useState(item.title);
@@ -970,6 +1007,10 @@ export function ManagePanel({ item, busy, close, rename, remove }: {
           保存标题
         </button>
         <div className="setting-divider" />
+        <button className="secondary-button" type="button" disabled={busy} onClick={togglePin}>
+          {item.pinnedAt ? <PinOff size={16} /> : <Pin size={16} />}
+          <span>{item.pinnedAt ? "取消置顶" : "置顶这条对话"}</span>
+        </button>
         <button className="danger-outline-button" type="button" disabled={busy} onClick={(event) => {
           event.currentTarget.focus({ preventScroll: true });
           remove();

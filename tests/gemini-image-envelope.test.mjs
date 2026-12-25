@@ -9,6 +9,34 @@ const outputPart = data => ({ type: "model_output", content: [{ type: "image", m
 const edit = response => createGeminiImage("fixture", defaultGeminiImageModel, async () => response)(
   "给桥塔换颜色", AbortSignal.timeout(5000), { type: "webImage", imageUrl: "https://images.example.org/bridge.jpg" });
 
+test("Interactions policy codes are distinct from image download and parameter errors", async () => {
+  const create = response => createGeminiImage("fixture", defaultGeminiImageModel, async () => response)(
+    "测试", AbortSignal.timeout(2000));
+  for (const code of ["safety", "image_safety", "prohibited_content", "image_prohibited_content", "content_blocked",
+    "blocklist", "image_recitation", "recitation", "jailbreak", "spii"]) {
+    const error = { code, message: "private provider diagnostic" };
+    for (const send of [create, edit]) {
+      await assert.rejects(send(Response.json({ error }, { status: 400 })), cause => {
+        assert.equal(cause.code, "IMAGE_CONTENT_REJECTED");
+        assert.equal(cause.retryable, false);
+        assert.doesNotMatch(cause.message, /private|版权|safety|recitation|blocklist/);
+        return true;
+      });
+    }
+    await assert.rejects(create(Response.json({ status: "failed", errors: [error], steps: [outputPart(jpeg.toString("base64"))] })),
+      { code: "IMAGE_CONTENT_REJECTED" });
+  }
+  for (const code of ["INVALID_ARGUMENT", "image_other", "unknown"]) {
+    const response = Response.json({ error: { code, message: "image_safety" } }, { status: 400 });
+    await assert.rejects(create(response), { code: "IMAGE_PROMPT_REJECTED", message: /未提供具体原因/ });
+  }
+  await assert.rejects(edit(new Response(null, { status: 400 })), { code: "WEB_IMAGE_UNAVAILABLE" });
+  await assert.rejects(edit(Response.json({ error: { code: "parameter_unknown" } }, { status: 400 })), { code: "IMAGE_INVALID_REQUEST" });
+  await assert.rejects(create(Response.json({ error: { code: "invalid_request" } }, { status: 400 })), { code: "IMAGE_INVALID_REQUEST" });
+  await assert.rejects(create(Response.json({ status: "completed", steps: [{ type: "model_output",
+    content: [{ type: "text", text: "safety" }] }] })), { code: "IMAGE_INVALID_RESULT" });
+});
+
 test("Gemini accepts a compact output image in a larger multi-step interaction", async () => {
   const result = { steps: [
     { type: "thought", signature: "x".repeat(maxInlineBase64Length + 65_536) },

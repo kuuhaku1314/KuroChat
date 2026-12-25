@@ -2,6 +2,7 @@ import { App } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { groundingSourceHost, type Citation } from "@kuroneko/protocol/citations";
 import { useState } from "react";
+import { Quote } from "lucide-react";
 import { sourceSiteLabel } from "./citations";
 import { sourceDomain } from "./copy";
 import { ExternalLink } from "./ExternalLink";
@@ -49,10 +50,17 @@ export function SourcesPanel({ sources, close }: { sources: Citation[]; close():
   </Panel>;
 }
 
-export function ReplyDetailsPanel({ details, close }: { details: Details; close(): void }) {
+export function ReplyDetailsPanel({ details, close, quote, noRoom }: {
+  details: Details; close(): void; quote?(): void; noRoom?: boolean;
+}) {
   const { usage, failedAttempt } = details;
   return <Panel title="消息详情" close={close}>
     <div className="reply-details">
+      {(quote || noRoom) && <button type="button" className="reply-quote" onClick={quote} disabled={noRoom}>
+        <Quote size={17} strokeWidth={1.9} aria-hidden="true" />
+        <span>引用追问</span>
+        {noRoom && <small>剩余空间不足，请先缩短草稿</small>}
+      </button>}
       {usage ? <dl className="reply-usage">
         <div><dt>输入 Token</dt><dd>{usage.inputTokens.toLocaleString("zh-CN")}</dd></div>
         <div className="usage-cached"><dt>其中缓存命中</dt><dd>{usage.cachedInputTokens?.toLocaleString("zh-CN") ?? "未提供"}</dd></div>
@@ -64,6 +72,7 @@ export function ReplyDetailsPanel({ details, close }: { details: Details; close(
       </details>}
       {failedAttempt && <details>
         <summary>最近一次重试的诊断信息</summary>
+        {failedAttempt.usage && <p>输入 {failedAttempt.usage.inputTokens.toLocaleString()} · 输出 {failedAttempt.usage.outputTokens.toLocaleString()} token</p>}
         <Diagnostics details={failedAttempt} />
       </details>}
     </div>

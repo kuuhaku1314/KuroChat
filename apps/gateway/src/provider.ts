@@ -2,22 +2,36 @@ import type { ChatEvent, ChatRequest, Model, ReasoningEffort, Usage } from "@kur
 import { defaultTextContextUnits } from "@kuroneko/protocol/context-budget";
 import type { DocumentMime } from "@kuroneko/protocol/documents";
 import type { Artifact } from "@kuroneko/protocol/artifacts";
-import type { InlineImage } from "@kuroneko/protocol/images";
+import type { ImageOptions, InlineImage } from "@kuroneko/protocol/images";
+import type { ImagePlan } from "./image-turn.ts";
 import type { googleRefinement, RefineGoogleSearch } from "./gemini-search-service.ts";
 import type { PageReader, PageTool } from "./page-reader.ts";
 
 // Provider completion events may repeat the full answer and all search or tool metadata.
 export const maxProviderEventChars = 1024 * 1024;
 
+// Per generation, including reasoning. Short auxiliary tasks have their own limits.
+export const responseBudgets: Record<ReasoningEffort, number> = {
+  default: 2048, low: 4096, medium: 8192, high: 12_288, xhigh: 14_336, max: 16_384,
+};
+
 export type ResolvedDocument = { providerId: string; mimeType: DocumentMime; inputTokens: number };
 export type OutputFile = { containerId: string; fileId: string; name: string };
 export type InlineArtifact = { name: string; bytes: Uint8Array };
 export type ProviderImageSource = InlineImage | { type: "webImage"; imageUrl: string };
 export type ProviderEvent = ChatEvent<"status" | "delta"> | (ChatEvent<"done"> & {
+  imagePlan?: ImagePlan;
   imagePrompt?: string; editImage?: boolean; webEditImageNumber?: number; outputFiles?: OutputFile[]; inlineArtifacts?: InlineArtifact[];
 });
 export type ProviderInput = {
   request: ChatRequest;
+  /** Internal, single-pass handoff. Keep tool definitions for cache locality but never dispatch a tool. */
+  summaryOutputTokens?: number;
+  orderedParts?: boolean;
+  reviewingImage?: boolean;
+  reserveSearchStep?(): Promise<boolean>;
+  reserveSearchImageRead?(count: number): Promise<boolean>;
+  reserveGeneratedImageRead?(): Promise<boolean>;
   messageId: string;
   inputBytes: number;
   documents?: ReadonlyMap<string, ResolvedDocument>;
@@ -45,7 +59,8 @@ export type ChatProvider = {
   refineGoogleSearch?: RefineGoogleSearch;
   pageReader?: PageReader;
   imageGrant?: "openai" | "gemini";
-  generateImage?(prompt: string, signal: AbortSignal, source?: ProviderImageSource): Promise<Uint8Array<ArrayBuffer>>;
+  generateImage?(prompt: string, signal: AbortSignal, source?: ProviderImageSource, options?: ImageOptions,
+    preview?: (jpeg: Uint8Array<ArrayBuffer>) => Promise<void>): Promise<Uint8Array<ArrayBuffer>>;
   title?: {
     maxOutputTokens: number;
     generate(input: string, signal: AbortSignal): Promise<{ title?: string; usage?: Usage }>;

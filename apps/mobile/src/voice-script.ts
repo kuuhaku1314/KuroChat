@@ -2,6 +2,17 @@ import type { Citation } from "@kuroneko/protocol/citations";
 import { voiceMaxText } from "@kuroneko/protocol/voice";
 import { copyReplyMarkdown } from "./citations.ts";
 import { parseMarkdown } from "./streaming-markdown.ts";
+import type { Message } from "./chat-model.ts";
+import { replyMarkdown } from "./reply-parts.ts";
+
+// Keep the original digest input for existing offline recordings. When an
+// image separated two text blocks, their citation ranges are local to each.
+export function voiceInput(reply: Message) {
+  const at = reply.details?.imageAt;
+  return at && at < reply.text.length
+    ? { text: replyMarkdown(reply), citations: undefined }
+    : { text: reply.text, citations: reply.citations };
+}
 
 type Markdown = ReturnType<typeof parseMarkdown>;
 const inline = new Set(["paragraph", "heading", "tableCell", "emphasis", "strong", "delete", "link", "linkReference"]);

@@ -25,8 +25,9 @@ const jsxHook = registerHooks({
 });
 const { WebImageResults, WebImageCard } = await import("../apps/mobile/src/WebImageResults.tsx");
 const { ChatContent } = await import("../apps/mobile/src/ChatContent.tsx");
-const { SourcesPanel } = await import("../apps/mobile/src/ReplyDetails.tsx");
-const { SettingsPanel } = await import("../apps/mobile/src/Panels.tsx");
+const { ReplyDetailsPanel, SourcesPanel } = await import("../apps/mobile/src/ReplyDetails.tsx");
+const { HandoffPanel, HandoffChip } = await import("../apps/mobile/src/HandoffPanel.tsx");
+const { SettingsPanel, HistoryPanel, ManagePanel, InstructionsPanel } = await import("../apps/mobile/src/Panels.tsx");
 const { defaultPreferences } = await import("../apps/mobile/src/chat-model.ts");
 jsxHook.deregister();
 
@@ -37,6 +38,63 @@ const result = {
   caption: "山上的猫",
 };
 const render = (Component, props) => renderToStaticMarkup(createElement(Component, props));
+
+test("summary handoff previews stay separate from the first question and can be edited before sending", () => {
+  const draft = { title: "读书会", summary: "预算调整为 1650 元。" };
+  const props = { messages: [], receipts: new Map(), conversationId: null, hasHandoff: true };
+  const welcome = render(ChatContent, props);
+  assert.match(welcome, /摘要会随第一条消息发送/);
+  assert.doesNotMatch(welcome, /suggestions-grid/);
+  assert.match(render(HandoffChip, { value: draft }), /查看或编辑对话摘要[\s\S]*移除对话摘要/);
+  assert.match(render(HandoffPanel, { draft }), /预算调整为 1650 元。[\s\S]*保存修改/);
+  const messages = [
+    { id: "u", role: "user", status: "completed", text: "还剩多少？", details: { handoff: draft } },
+    { id: "a", role: "assistant", status: "completed", text: "还需要知道已支出的金额。" },
+  ];
+  const sent = render(ChatContent, { ...props, messages, hasHandoff: false, conversationId: "thread" });
+  assert.match(sent, /<details class="sent-handoff">.*读书会.*1650.*<\/details>.*class="user-text">还剩多少？</);
+  assert.equal(sent.match(/1650/g)?.length, 1);
+  const start = render(HandoffPanel, { source: { messages, conversation: { title: draft.title }, label: "助手" } });
+  assert.match(start, /生成摘要/);
+  assert.match(start, /自己填写摘要/);
+  assert.doesNotMatch(start, /预算调整|还剩多少/);
+});
+
+test("new chats default to automatic answer length and show the saved preference independently of style", () => {
+  const initial = render(InstructionsPanel, { value: "" });
+  assert.match(initial, /aria-pressed="true">自动/);
+  assert.match(initial, /仅对新对话生效/);
+  for (const [detail, label] of [["detailed", "详细"], ["brief", "简洁"]]) {
+    const panel = render(InstructionsPanel, { value: "用日语回答", detail });
+    assert.ok(panel.includes('aria-pressed="true">' + label));
+    assert.match(panel, /用日语回答/);
+    assert.match(panel, /恢复默认/);
+  }
+});
+
+test("pinned chats form one group in pin order and leave the chronological history untouched", () => {
+  const conversations = ["新对话", "上次置顶", "刚刚置顶", "其他对话"].map((title, i) =>
+    ({ id: String(i), title, updatedAt: Date.now() - i, pinnedAt: [undefined, 10, 20, undefined][i] }));
+  const history = render(HistoryPanel, { conversations });
+  assert.deepEqual(Array.from(history.matchAll(/class="history-name">([^<]+)/g), m => m[1]),
+    ["刚刚置顶", "上次置顶", "新对话", "其他对话"]);
+  assert.equal(history.match(/已置顶/g)?.length, 1);
+  assert.equal(conversations[0].title, "新对话");
+  assert.match(render(ManagePanel, { item: conversations[0] }), /置顶这条对话/);
+  assert.match(render(ManagePanel, { item: conversations[1] }), /取消置顶/);
+});
+
+test("quote follow-ups stay in the details sheet and indicate when the composer is full", () => {
+  const details = { usage: { inputTokens: 21, outputTokens: 9 } };
+  const sheet = options => render(ReplyDetailsPanel, { details, ...options });
+  assert.doesNotMatch(sheet({}), /引用追问/);
+  assert.match(sheet({ quote() {} }), /引用追问[\s\S]+输入 Token/);
+  assert.match(sheet({ noRoom: true }), /disabled=""[\s\S]+引用追问[\s\S]+剩余空间不足/);
+  const html = render(ChatContent, { conversationId: "thread", receipts: new Map(),
+    messages: [{ id: "a", role: "assistant", status: "completed", text: "正文", details }] });
+  assert.match(html, /更多操作/);
+  assert.doesNotMatch(html, /引用追问/);
+});
 
 test("voice settings show the same four styles for each speech service and honor the current model", () => {
   const base = { key: "openai", label: "Assistant", reasoningEfforts: ["low"], searchModes: ["off"] };
@@ -220,4 +278,27 @@ test("expanded cards use lazy no-referrer thumbnails and keep original and sourc
   const collapsed = render(WebImageCard, { image: result, expanded: false });
   assert.doesNotMatch(collapsed, /<img /);
   assert.match(collapsed, /href="https:\/\/example.com\/photo"/);
+});
+
+test("ordered images and text are rendered consistently for current and replaced turns", () => {
+  const intro = "先绘制**星空**。", outro = "图中有流星。";
+  const image = { id: "photo", name: "图", dimensions: { width: 864, height: 1536 } };
+  const message = { id: "a", role: "assistant", status: "completed", text: intro + outro,
+    image, imageGeneration: true, details: { imageAt: intro.length } };
+  const html = options => render(ChatContent, { conversationId: "thread", messages: [{ ...message, ...options }], receipts: new Map() });
+  const output = html({ citations: [{ url: "https://example.org/help", title: "说明", range: { start: intro.length, end: intro.length + 3 } }] });
+  assert.match(output, /先绘制<strong>星空<\/strong>[\s\S]+点击放大查看生成的图片[\s\S]+图中有流星。[\s\S]*source-chip/);
+  assert.equal((output.match(/class="source-chip"/g) ?? []).length, 1);
+  const failed = html({ details: { ...message.details, followupIncomplete: true } });
+  assert.match(failed, /图中有流星。[\s\S]*图片已保存，后续文字未完成/);
+  const previous = html({ replacing: { user: { text: "原问题" }, reply: message }, text: "新回复", image: undefined, status: "streaming" });
+  assert.match(previous, /原问题[\s\S]+先绘制[\s\S]+点击放大查看生成的图片[\s\S]+图中有流星。[\s\S]+新回复/);
+  assert.match(html({ details: { imageAt: 0 } }), /点击放大查看生成的图片[\s\S]+先绘制/);
+  assert.doesNotMatch(html({ text: "", details: { imageAt: 0 } }), /class="markdown"/);
+  const reviewing = text => render(ChatContent, {
+    conversationId: "thread", messages: [{ ...message, text, status: "streaming" }], receipts: new Map(), phase: "reviewing_image",
+  });
+  assert.match(reviewing(intro), /点击放大查看生成的图片[\s\S]+正在查看成品/);
+  assert.doesNotMatch(reviewing(intro + "图"), /正在查看成品/);
+  assert.match(html({ image: undefined, imageGeneration: false }), /先绘制[\s\S]*<\/div><div class="markdown"><p>图中有流星/);
 });

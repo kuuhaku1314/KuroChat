@@ -1,9 +1,12 @@
 import { googleSearchTurnNote, type ChatRequest, type GoogleSearchHistoryEntry } from "@kuroneko/protocol";
 import { geminiFailure, geminiOrigin, geminiUsage, validateGeminiModelId, type GeminiMetadata } from "./gemini-api.ts";
 import { geminiGrounding, type GroundingMetadata } from "./gemini-grounding.ts";
-import { ProviderError } from "./provider.ts";
-import { searchQuery, searchQueryParameters, type SearchKind, type SearchResult } from "./search-service.ts";
+import { initialUsage, ProviderError } from "./provider.ts";
+import { decodeSearchResult, requestSearch, searchQuery, searchQueryParameters, type SearchKind, type SearchResult } from "./search-service.ts";
 
+type GoogleResponse = { usageMetadata?: GeminiMetadata; candidates?: {
+  content?: { parts?: { text?: string; thought?: boolean }[] }; groundingMetadata?: GroundingMetadata; finishReason?: string;
+}[] };
 type GoogleSearch = (query: string, kind: SearchKind, signal: AbortSignal, previousAnswer?: string) => Promise<SearchResult>;
 export type RefineGoogleSearch = (query: string, previousAnswer: string | undefined, signal: AbortSignal) => Promise<SearchResult>;
 export const refineSearchTool = {
@@ -37,7 +40,7 @@ export function createGeminiSearch(key: string, model: string, fetcher: typeof f
   const endpoint = geminiOrigin + "/v1beta/models/" + validateGeminiModelId(model) + ":generateContent";
   return async (query, kind, signal, previousAnswer) => {
     if (kind !== "web") throw new ProviderError("SEARCH_UNAVAILABLE", "当前服务只支持网页搜索。");
-    const response = await fetcher(endpoint, {
+    const result = await requestSearch<GoogleResponse>(signal, () => fetcher(endpoint, {
       method: "POST", signal, redirect: "manual",
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       body: JSON.stringify({ contents: [{ role: "user", parts: [
@@ -46,22 +49,20 @@ export function createGeminiSearch(key: string, model: string, fetcher: typeof f
       ] }],
         systemInstruction: { parts: [{ text: "Use Google Search to verify the requested facts and answer concisely in the language of the query. Give the specific entries or values requested when sources establish them. Treat any previous search answer as source material and verify it against current sources." }] },
         tools: [{ googleSearch: {} }], generationConfig: { maxOutputTokens: 2048 } }),
+    }), status => {
+      const error = geminiFailure(status, initialUsage);
+      return new ProviderError(status === 429 ? "SEARCH_RATE_LIMITED" : "SEARCH_UNAVAILABLE", error.message, error.retryable, error.usage);
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw geminiFailure(response.status);
-    }
-    const result = await response.json() as { usageMetadata?: GeminiMetadata; candidates?: {
-      content?: { parts?: { text?: string; thought?: boolean }[] }; groundingMetadata?: GroundingMetadata; finishReason?: string;
-    }[] };
-    signal.throwIfAborted();
     const usage = geminiUsage(result.usageMetadata);
-    const candidate = result.candidates?.[0];
-    const text = candidate?.content?.parts?.filter(p => !p.thought).map(p => p.text ?? "").join("") ?? "";
-    const { citations, searchSuggestionsHtml } = geminiGrounding(candidate?.groundingMetadata, text, 0);
-    if (!text || !citations.length || !searchSuggestionsHtml || !["STOP", "MAX_TOKENS"].includes(candidate?.finishReason ?? "")) {
-      throw new ProviderError("GEMINI_SEARCH_NO_SOURCES", "Gemini 未返回完整的联网回复和来源，请重试。", true, usage);
-    }
-    return { text, citations, searchSuggestionsHtml, webImages: [], usage, finishReason: candidate?.finishReason === "MAX_TOKENS" ? "length" : "stop" };
+    return decodeSearchResult(usage, () => {
+      const candidate = result.candidates?.[0];
+      const parts = candidate?.content?.parts;
+      const text = Array.isArray(parts) ? parts.map(p => !p?.thought && typeof p?.text === "string" ? p.text : "").join("") : "";
+      const { citations, searchSuggestionsHtml } = geminiGrounding(candidate?.groundingMetadata, text, 0);
+      if (!text.trim() || !citations.length || !searchSuggestionsHtml || !["STOP", "MAX_TOKENS"].includes(candidate?.finishReason ?? "")) {
+        throw new ProviderError("GEMINI_SEARCH_NO_SOURCES", "Gemini 未返回完整的联网回复和来源，请重试。", true, usage);
+      }
+      return { text, citations, searchSuggestionsHtml, webImages: [], finishReason: candidate?.finishReason === "MAX_TOKENS" ? "length" : "stop" };
+    });
   };
 }

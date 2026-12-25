@@ -51,8 +51,10 @@ test("invalid original image and policy failures remain distinct without switchi
     [{ code: "invalid_image_url", message: "Image not available" }, 400, "WEB_IMAGE_UNAVAILABLE"],
     [{ code: "invalid_value", param: "images[0].image_url" }, 422, "WEB_IMAGE_UNAVAILABLE"],
     [{ message: "Failed to download image" }, 403, "WEB_IMAGE_UNAVAILABLE"],
-    [{ code: "moderation_blocked" }, 400, "IMAGE_PROMPT_REJECTED"],
-    [{ code: "model_not_found" }, 404, "IMAGE_ACCESS_DENIED"],
+    [{ code: "moderation_blocked" }, 400, "IMAGE_CONTENT_REJECTED"],
+    [{ code: "content_policy_violation", param: "images[0].image_url" }, 400, "IMAGE_CONTENT_REJECTED"],
+    [{ code: "invalid_value", param: "size" }, 400, "IMAGE_INVALID_REQUEST"],
+    [{ code: "model_not_found", param: "model" }, 404, "IMAGE_ACCESS_DENIED"],
     [{ code: "rate_limit_exceeded" }, 429, "IMAGE_RATE_LIMITED"],
   ]) {
     let attempts = 0;

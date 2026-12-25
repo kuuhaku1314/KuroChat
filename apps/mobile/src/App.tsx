@@ -4,7 +4,7 @@ import {
   AlertCircle, ArrowUp, ChevronDown, ClipboardPaste, Globe2,
   Lightbulb, LoaderCircle, Mic, Plus, Settings, ShieldCheck, Square, SquarePen, WifiOff, X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent, DragEvent, FormEvent, ReactNode } from "react";
 import type { DeviceUsage } from "@kuroneko/protocol";
 import type { Citation } from "@kuroneko/protocol/citations";
@@ -12,12 +12,15 @@ import { preferredVoice, speechProvider, transcriptionProvider, voiceMaxSeconds 
 import { fetchUsage } from "./api";
 import { BrandMark } from "./BrandMark";
 import type { Conversation, Message } from "./chat-model";
-import { composerCapacity, composerBudget, attachmentPrompt } from "./chat-model";
+import { composerCapacity, composerBudget, attachmentPrompt, wasCompletedReply } from "./chat-model";
+import { HandoffChip, HandoffPanel } from "./HandoffPanel";
+import type { Handoff } from "./handoff";
 import { maxTextPartLength } from "@kuroneko/protocol/context-budget";
 import { draftKey, type Draft, type SubmittedDraft } from "./drafts";
 import { ChatContent } from "./ChatContent";
 import { ReplyDetailsPanel, SourcesPanel } from "./ReplyDetails";
 import type { ReplyDetails } from "./message-details";
+import { quoteDraft, quoteSource } from "./reply-quote";
 import { canReadReply, effortMeta, formatDuration } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
 import { documentMime, prepareDocument } from "./documents";
@@ -34,11 +37,16 @@ import { drafts, storage } from "./storage";
 import { errorText, useChat } from "./use-chat";
 import { useAppUpdate } from "./use-app-update";
 import { useVoice, voicePreviewId } from "./use-voice";
+import { voiceInput } from "./voice-script";
+import { forgetVoiceReply } from "./voice-cache";
+import { hasDeliveredImage } from "./reply-parts";
 
 type Overlay =
   | "history"
   | "models"
   | "info"
+  | "handoff"
+  | "edit-handoff"
   | "reasoning"
   | "settings"
   | "device-name"
@@ -184,25 +192,27 @@ export default function App() {
   const selectionRef = useRef<string | null>(null);
   selectionRef.current = selectedMessage;
   useEffect(() => { setSelectedMessage(null); }, [chat.activeId]);
-  const [replyDetails, setReplyDetails] = useState<ReplyDetails | null>(null);
+  const [replyDetails, setReplyDetails] = useState<{ details: ReplyDetails; sourceId?: string; conversationId: string | null } | null>(null);
   const [replySources, setReplySources] = useState<Citation[] | null>(null);
   const openSources = useCallback((sources: Citation[]) => {
     setReplySources(sources);
     setOverlay("reply-sources");
   }, [setOverlay]);
-  const openDetails = useCallback((details: ReplyDetails) => {
-    setReplyDetails(details);
+  const openDetails = useCallback((details: ReplyDetails, sourceId?: string) => {
+    setReplyDetails({ details, sourceId, conversationId: chat.activeId });
     setOverlay("reply-details");
-  }, [setOverlay]);
-  const slotKey = draftKey(chat.activeId);
-  const draftSlot = useSyncExternalStore(drafts.subscribe, () => drafts.get(slotKey));
-  useEffect(() => { if (chat.ready) void drafts.load(slotKey); }, [slotKey, chat.ready]);
+  }, [chat.activeId, setOverlay]);
+  const { slotKey, draftSlot } = chat;
   const draft = draftSlot.draft;
   const setDraft = (value: Draft | ((previous: Draft) => Draft)) => { void drafts.set(slotKey, value); };
   const [attachmentDraft, setAttachmentDraft] = useState<PreparedImage | PreparedDocument | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [viewImage, setViewImage] = useState<{ image: ChatImage; jpeg?: Blob; generated?: boolean } | null>(null);
+  const openImage = useCallback((image: ChatImage, generated?: boolean) => {
+    setViewImage({ image, generated });
+    setOverlay("image");
+  }, [setOverlay]);
   const [actionError, setActionError] = useState("");
   const [usage, setUsage] = useState<DeviceUsage | null>(null);
   const [usageError, setUsageError] = useState("");
@@ -210,14 +220,28 @@ export default function App() {
 
   const voice = useVoice(chat.token, chat.activeId, chat.model?.key, (text) => {
     setDraft((previous) => ({
-      text: [previous.text.trimEnd(), text].filter(Boolean).join("\n").slice(0, maxTextPartLength),
+      ...previous,
+      text: [previous.text.trimEnd(), text].filter(Boolean).join("\n"),
       fromVoice: true,
     }));
   }, setActionError);
 
   const previewActive = voice.playback?.id === voicePreviewId;
+  // A process may stop after the SQLite replacement commits but before
+  // IndexedDB finishes deleting the old recording. Reconcile on reopen.
+  useEffect(() => {
+    if (!chat.activeId || chat.busyId || chat.loadingHistory || !voice.receipts.size) return;
+    for (const message of chat.messages) {
+      const cached = voice.receipts.get(message.id);
+      if (cached?.conversationId === chat.activeId && !message.replacing && hasDeliveredImage(message)) {
+        void forgetVoiceReply(message.id, cached).catch(() => undefined);
+      }
+    }
+  }, [chat.activeId, chat.busyId, chat.loadingHistory, chat.messages, voice.receipts]);
+
   const stopSpeech = voice.stopSpeech;
   const input = useRef<HTMLTextAreaElement>(null);
+  const focusQuote = useRef<Draft | null>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
   const draftRevision = useRef(0);
   const currentDraft = useRef({ attachmentDraft, slotKey });
@@ -348,14 +372,20 @@ export default function App() {
   }
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    if (!canSend || !accepts) return;
     const files = event.clipboardData?.files;
-    if (files && files.length > 0) {
+    if (canSend && accepts && files && files.length > 0) {
       const file = files[0];
       if (file.type.startsWith("image/") || documentMime(file.name)) {
         event.preventDefault();
         void chooseAttachment(file);
+        return;
       }
+    }
+    const { value, selectionStart, selectionEnd } = event.currentTarget;
+    const pasted = event.clipboardData.getData("text/plain");
+    if (value.length - (selectionEnd - selectionStart) + pasted.length > messageLengthLimit) {
+      event.preventDefault();
+      setActionError("粘贴后会超过单条消息上限，请分段粘贴或改用文件发送。");
     }
   }
 
@@ -413,8 +443,9 @@ export default function App() {
     if (!fromVoice || !sent || !sent.reply?.voiceReply || !canReadReply(sent.reply) || !provider || document.hidden ||
         overlayRef.current) return sent;
     if (voicePreferences.current.voiceAutoplay === "voice") {
-      void voice.play(sent.conversationId, sent.reply.id, sent.reply.text, preferredVoice(provider, voicePreferences.current.voice),
-        true, { citations: sent.reply.citations });
+      const speech = voiceInput(sent.reply);
+      void voice.play(sent.conversationId, sent.reply.id, speech.text, preferredVoice(provider, voicePreferences.current.voice),
+        true, { citations: speech.citations });
     }
     return sent;
   }
@@ -423,9 +454,10 @@ export default function App() {
     if (!chat.activeId || !message.voiceReply || !canReadReply(message)) return;
     const saved = voice.receipts.get(message.id);
     const provider = speechProvider(chat.model);
-    if (saved?.conversationId === chat.activeId) void voice.replay(saved, message.text);
-    else if (provider) void voice.play(chat.activeId, message.id, message.text, preferredVoice(provider, voicePreferences.current.voice),
-      Boolean(chat.token), { citations: message.citations });
+    const speech = voiceInput(message);
+    if (saved?.conversationId === chat.activeId) void voice.replay(saved, speech.text);
+    else if (provider) void voice.play(chat.activeId, message.id, speech.text, preferredVoice(provider, voicePreferences.current.voice),
+      Boolean(chat.token), { citations: speech.citations });
   }
 
   function submit() {
@@ -442,7 +474,7 @@ export default function App() {
   }
 
   function suggest(text: string) {
-    setDraft({ text, fromVoice: false });
+    setDraft({ text, fromVoice: false, handoff: draft.handoff, handoffModelKey: draft.handoffModelKey });
     requestAnimationFrame(() => {
       const field = input.current;
       if (field) {
@@ -456,16 +488,62 @@ export default function App() {
   const activeRun = chat.busyId !== null && (chat.busyId === chat.activeId || (chat.activeId === null && uploading));
   const draftImage = attachmentDraft && "image" in attachmentDraft ? attachmentDraft : null;
   const draftDocument = attachmentDraft && "document" in attachmentDraft ? attachmentDraft.document : null;
-  const instructions = chat.conversations.find(item => item.id === chat.activeId)?.customInstructions ?? chat.preferences.customInstructions;
+  const conversation = chat.conversations.find(item => item.id === chat.activeId);
+  const instructions = conversation?.customInstructions ?? chat.preferences.customInstructions;
+  const handoff = !chat.activeId ? draft.handoff : undefined;
   const capacity = useMemo(() => chat.model && !chat.busyId && !chat.loadingHistory
-    ? composerCapacity(chat.messages, chat.model, { image: draftImage?.image, document: draftDocument ?? undefined, customInstructions: instructions })
-    : undefined, [chat.model, chat.messages, chat.busyId, chat.loadingHistory, draftImage, draftDocument, instructions]);
+    ? composerCapacity(chat.messages, chat.model, { image: draftImage?.image, document: draftDocument ?? undefined,
+      customInstructions: instructions, handoff })
+    : undefined, [chat.model, chat.messages, chat.busyId, chat.loadingHistory, draftImage, draftDocument, instructions, handoff]);
   const budget = capacity && composerBudget(capacity, attachmentPrompt(draft.text, Boolean(draftImage), Boolean(draftDocument)));
+  const messageLengthLimit = capacity?.maxLength ?? maxTextPartLength;
   const incompatible = Boolean((draftImage && !chat.model?.vision) || (draftDocument && !chat.model?.files));
   const speechLoading = Boolean(voice.playback && !voice.playback.url);
   const awaitingReply = Boolean(chat.messages[chat.messages.length - 1]?.resumeRequestId);
   const canSend = Boolean(draftSlot.ready && chat.config && chat.model && !chat.busyId && !chat.loadingHistory && !chat.contextFull &&
     !preparing && !incompatible && !voice.capture && !speechLoading && !awaitingReply);
+  const canSummarize = Boolean(conversation && chat.model?.summary && draftSlot.ready && !chat.loadingHistory && !chat.busyId &&
+    !preparing && !voice.capture && !awaitingReply && chat.messages.some(wasCompletedReply));
+  const openHandoff = () => { voice.stopSpeech(); setOverlay("handoff"); };
+  async function continueWithSummary(value: Handoff) {
+    if (!conversation || !canSummarize || drafts.get(slotKey).draft !== draft) throw new Error("原对话已变更，请重新打开。");
+    await drafts.stageHandoff(value, conversation.modelKey, draft);
+    if (overlayRef.current !== "handoff" || currentDraft.current.slotKey !== slotKey) return;
+    setMessageTarget(null);
+    setActionError("");
+    ++draftRevision.current;
+    await chat.select(null);
+    setOverlay(null);
+  }
+  async function editHandoff(value: Handoff) {
+    if (drafts.get(slotKey).draft !== draft) throw new Error("草稿已变更，请重新打开。");
+    await drafts.set(slotKey, { ...draft, handoff: value });
+    if (drafts.get(slotKey).problem) throw new Error("本机草稿保存失败，请先复制摘要。");
+    setOverlay(null);
+  }
+  const source = (overlay === "reply-details" || exiting === "reply-details") && canSend && !draftSlot.problem &&
+    chat.activeId && replyDetails?.sourceId && replyDetails.conversationId === chat.activeId
+    ? chat.messages.find(item => item.id === replyDetails.sourceId) : undefined;
+  const excerpt = useMemo(() => source ? quoteSource(source) : "", [source]);
+  const quoted = excerpt ? quoteDraft(excerpt, draft, capacity?.available ?? 0) : undefined;
+  function quoteReply() {
+    if (!quoted || overlay !== "reply-details" || drafts.get(slotKey).draft !== draft) return;
+    focusQuote.current = quoted;
+    setDraft(quoted);
+    setActionError("");
+    setOverlay(null);
+  }
+  useEffect(() => {
+    // A closing modal keeps the composer inert until the exit animation finishes.
+    if (!focusQuote.current || overlay === "reply-details" || exiting === "reply-details") return;
+    const expected = focusQuote.current;
+    focusQuote.current = null;
+    const field = input.current;
+    if (overlay || draft !== expected || !field || field.disabled) return;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(field.value.length, field.value.length);
+    field.scrollTop = field.scrollHeight;
+  }, [overlay, exiting, draft]);
   const canRecord = !chat.busyId && !chat.loadingHistory && !chat.contextFull && !preparing && !speechLoading && !awaitingReply;
   const hasDraft = Boolean(draft.text.trim() || attachmentDraft);
   const accepts = [
@@ -480,8 +558,9 @@ export default function App() {
     setOverlay(null);
   };
   const unavailableModel = Boolean(chat.config && chat.activeId && !chat.model && !chat.loadingHistory);
+  const needsHandoffModel = Boolean(chat.config && handoff && !chat.model);
   const error = actionError || (unavailableModel ? "此对话绑定的模型暂不可用，可以开启新对话继续。" :
-    chat.contextFull ? "这段对话内容已经比较长了，请开启新对话继续聊。" : chat.notice);
+    chat.contextFull ? canSummarize ? "对话已满，可带着摘要继续聊。" : "这段对话已满，请开启新对话。" : chat.notice);
   const composerPlaceholder = chat.contextFull
     ? "这段对话已满，请开启新对话继续"
     : "询问 KuroChat";
@@ -553,14 +632,14 @@ export default function App() {
               type="button"
               className="model-pill"
               aria-label={chat.activeId ? "查看当前对话助手与思考深度" : "切换聊天助手"}
-              disabled={Boolean(chat.busyId) || !chat.config || !chat.model}
+              disabled={Boolean(chat.busyId) || !chat.config || !draftSlot.ready || (!chat.model && !needsHandoffModel)}
               onClick={() => setOverlay(chat.activeId ? "info" : "models")}
             >
-              <span className="model-pill-name">{chat.model?.label ?? "KuroChat"}</span>
+              <span className="model-pill-name">{chat.model?.label ?? (needsHandoffModel ? "请选择助手" : "KuroChat")}</span>
               {hasReasoningChoices && chat.reasoningEffort !== "default" && (
                 <span className="model-pill-tag">{effortMeta[chat.reasoningEffort].short}</span>
               )}
-              {chat.config && chat.model && <ChevronDown size={15} strokeWidth={2} className="model-pill-arrow" />}
+              {chat.config && (chat.model || needsHandoffModel) && <ChevronDown size={15} strokeWidth={2} className="model-pill-arrow" />}
             </button>
           </div>
 
@@ -591,6 +670,13 @@ export default function App() {
           <span>正在连接服务…</span>
         </div>
       )}
+      {needsHandoffModel && (
+        <div className="connection-bar warn" role="status">
+          <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
+          <span>摘要原先使用的助手暂不可用，请重新选择</span>
+          <button type="button" onClick={() => setOverlay("models")}>选择助手</button>
+        </div>
+      )}
       {chat.config && chat.activeId && !chat.model && (
         <div className="connection-bar warn" role="status">
           <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
@@ -609,6 +695,7 @@ export default function App() {
         busyId={chat.busyId}
         ready={Boolean(chat.model) && !chat.loadingHistory && !voice.capture && !speechLoading}
         contextFull={chat.contextFull}
+        hasHandoff={Boolean(handoff)}
         model={chat.model}
         token={chat.token}
         imageReady={Boolean(chat.model?.chatImageGeneration)}
@@ -620,7 +707,7 @@ export default function App() {
         readVoice={readVoice}
         stopPlayback={voice.stopSpeech}
         suggest={suggest}
-        openImage={(image, generated) => { setViewImage({ image, generated }); setOverlay("image"); }}
+        openImage={openImage}
         openDetails={openDetails}
         openSources={openSources}
         openModels={() => { if (chat.config && !chat.busyId) setOverlay("models"); }}
@@ -631,14 +718,17 @@ export default function App() {
       />
 
       <div className="composer-area">
-        <IncomingShare receive={receiveShare} disabled={!draftSlot.ready || chat.loadingHistory || chat.contextFull || preparing || Boolean(voice.capture || chat.busyId)}
+        <IncomingShare receive={receiveShare} disabled={!draftSlot.ready || chat.loadingHistory || chat.contextFull || preparing ||
+          overlay === "handoff" || overlay === "edit-handoff" || Boolean(voice.capture || chat.busyId)}
           hasAttachment={Boolean(attachmentDraft)} />
         {error && (
           <div className={actionError ? "composer-banner error" : "composer-banner"} role="status">
             <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
             <span className="banner-text">{error}</span>
             {!actionError && (chat.contextFull || (chat.activeId && chat.contextLimited)) && (
-              <button type="button" className="banner-action" onClick={() => select(null)}>开启新对话</button>
+              <button type="button" className="banner-action" onClick={canSummarize ? openHandoff : () => select(null)}>
+                {canSummarize ? "摘要续聊" : "开启新对话"}
+              </button>
             )}
             {actionError && (
               <button type="button" className="banner-dismiss" aria-label="关闭提示" onClick={() => setActionError("")}>
@@ -705,6 +795,8 @@ export default function App() {
           onDragLeave={() => setDragging(false)}
           onDrop={handleDrop}
         >
+          {handoff && <HandoffChip value={handoff} disabled={Boolean(chat.busyId)} edit={() => setOverlay("edit-handoff")}
+            remove={() => setDraft({ ...draft, handoff: undefined, handoffModelKey: undefined })} />}
           {draftImage && (
             <div className="draft-chip">
               <button
@@ -739,7 +831,7 @@ export default function App() {
             }}
             onPaste={handlePaste}
             rows={1}
-            maxLength={maxTextPartLength}
+            maxLength={messageLengthLimit}
             disabled={!draftSlot.ready || chat.contextFull || unavailableModel}
             placeholder={composerPlaceholder}
             aria-label="输入消息"
@@ -753,7 +845,11 @@ export default function App() {
           />
 
           {draftSlot.problem && <p className="composer-budget" role="status">本机草稿读写失败，请先复制保留文字。</p>}
-          {!chat.contextFull && budget?.hint && <p className="composer-budget" role="status">{budget.hint}</p>}
+          {!chat.contextFull && budget?.hint && <div className="composer-budget" role="status">
+            {budget.hint}
+            {canSummarize && !chat.contextLimited && (budget.blocked || budget.nearLimit) &&
+              <button type="button" className="text-link-button" onClick={openHandoff}>摘要续聊</button>}
+          </div>}
           <div className="composer-actions">
             <div className="composer-tools">
               {accepts && (
@@ -862,6 +958,7 @@ export default function App() {
           model={chat.model}
           reasoningEffort={chat.reasoningEffort}
           busy={Boolean(chat.busyId)}
+          summarize={canSummarize ? openHandoff : undefined}
           chooseReasoning={(effort) => {
             void chat.chooseReasoning(effort).catch((error) => { setActionError(errorText(error)); close(); });
           }}
@@ -871,6 +968,18 @@ export default function App() {
           }}
           close={close}
         />,
+      )}
+      {conversation && chat.model && renderPanel("handoff",
+        <HandoffPanel source={{
+          token: chat.token, conversation, label: chat.model.label, messages: chat.messages,
+          draftText: draft.text, openDraft: () => select(null),
+          session: { conversationId: conversation.id, modelKey: conversation.modelKey, searchMode: chat.searchMode,
+            reasoningEffort: chat.reasoningEffort, answerDetail: conversation.answerDetail,
+            customInstructions: conversation.customInstructions || undefined },
+        }} close={close} save={continueWithSummary} />,
+      )}
+      {handoff && renderPanel("edit-handoff",
+        <HandoffPanel draft={handoff} close={close} save={editHandoff} />,
       )}
       {chat.model && chat.model.reasoningEfforts.length > 1 && renderPanel("reasoning",
         <ReasoningPanel
@@ -933,8 +1042,9 @@ export default function App() {
       {renderPanel("instructions",
         <InstructionsPanel
           value={chat.preferences.customInstructions}
+          detail={chat.preferences.answerDetail}
           close={() => setOverlay("settings")}
-          save={(customInstructions) => chat.savePreferences({ ...chat.preferences, customInstructions })}
+          save={(customInstructions, answerDetail) => chat.savePreferences({ ...chat.preferences, customInstructions, answerDetail })}
         />,
       )}
       {renderPanel("backup",
@@ -951,6 +1061,7 @@ export default function App() {
           busy={chat.busyId === managed.id}
           close={() => setOverlay("history")}
           rename={(value) => act(() => chat.rename(managed.id, value), "history")}
+          togglePin={() => act(() => chat.setPinned(managed.id, !managed.pinnedAt), "history")}
           remove={() => setOverlay("delete")}
         />,
       )}
@@ -985,7 +1096,8 @@ export default function App() {
           confirm={() => act(async () => { await chat.disconnect(); resetComposerMedia(); })}
         />,
       )}
-      {replyDetails && renderPanel("reply-details", <ReplyDetailsPanel details={replyDetails} close={close} />)}
+      {replyDetails && renderPanel("reply-details", <ReplyDetailsPanel details={replyDetails.details} close={close}
+        quote={quoted ? quoteReply : undefined} noRoom={Boolean(excerpt && !quoted)} />)}
       {replySources && renderPanel("reply-sources", <SourcesPanel sources={replySources} close={close} />)}
       {viewImage && renderPanel("image",
         <ImageLightbox {...viewImage} close={close}

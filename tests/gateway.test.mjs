@@ -4,10 +4,12 @@ import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
 import { getPlatformProxy } from "wrangler";
 import { googleSearchTurnNote } from "@kuroneko/protocol";
-import { maxDocumentBytes } from "@kuroneko/protocol/documents";
-import { imageChunkBytes } from "@kuroneko/protocol/images";
+import { attachmentContextUnits, defaultTextContextUnits, messageContextUnits } from "@kuroneko/protocol/context-budget";
+import { maxDocumentBytes, maxDocumentTokens } from "@kuroneko/protocol/documents";
+import { imageChunkBytes, imageContextUnits } from "@kuroneko/protocol/images";
 import { readEvents } from "@kuroneko/protocol/sse";
 import app from "../apps/gateway/src/app.ts";
+import { responseBudgets } from "../apps/gateway/src/provider.ts";
 import { dailyUsage, extendChatReservation, issuePairCode, reserve, settle } from "../apps/gateway/src/repository.ts";
 
 let platform;
@@ -616,7 +618,7 @@ test("editing a numbered web result charges one image and preserves the selected
   tool = undefined;
   for (const [args, config] of [[{}, catalogue({ imageEditing: false })],
     [{ imageMode: undefined }, {}], [{ webImageReferences: undefined }, {}],
-    [{ messages: question("x".repeat(12_100)).messages }, {}]]) {
+    [{ messages: question("x".repeat(defaultTextContextUnits - messageContextUnits)).messages }, {}]]) {
     assert.equal((await run(args, config)).at(-1).event, "done");
     assert.equal(showsTool("edit_web_image"), false);
   }
@@ -810,7 +812,7 @@ test("OpenAI output files survive sandbox deletion and can be reused in the orig
   expireSandbox();
   const stopped = await timed;
   assert.equal(stopped.event, "error");
-  assert.equal(JSON.parse(stopped.data).code, "GENERATION_TIMEOUT");
+  assert.equal(JSON.parse(stopped.data).code, "PYTHON_INCOMPLETE");
   assert.equal(sandboxDeleted, 4);
   stalled = undefined;
   exportFile = false;
@@ -825,6 +827,15 @@ test("OpenAI output files survive sandbox deletion and can be reused in the orig
   assert.equal(unexecuted.event, "error");
   assert.equal(JSON.parse(unexecuted.data).code, "PYTHON_NOT_RUN");
   assert.equal(sandboxDeleted, 6);
+  reportExecution = exportFile = true;
+  bindings.ARTIFACTS = { put: async () => { throw new Error("private storage details"); } };
+  const undelivered = await run();
+  assert.equal(undelivered.event, "error");
+  const failure = JSON.parse(undelivered.data);
+  assert.equal(failure.code, "ARTIFACT_DELIVERY_FAILED");
+  assert.deepEqual(failure.usage, { inputTokens: 20, outputTokens: 4 });
+  assert.doesNotMatch(undelivered.data, /private storage details/);
+  assert.equal(sandboxDeleted, 7);
   await bucket.delete([artifact.id, JSON.parse(updated.data).artifacts[0].id].map((id) => deviceId + "/" + id));
 });
 
@@ -964,6 +975,7 @@ test("Gemini-only devices route files, titles and chat images to Gemini under th
   const fileUri = origin + "/v1beta/" + id;
   const upload = origin + "/upload/v1beta/files";
   const sequence = [];
+  let totalTokens = maxDocumentTokens + 1;
   mock.method(globalThis, "fetch", async (url, init) => {
     assert.ok(url.startsWith(origin + "/"));
     assert.equal(init.redirect, "manual");
@@ -981,7 +993,7 @@ test("Gemini-only devices route files, titles and chat images to Gemini under th
     const body = JSON.parse(init.body);
     if (url.endsWith(":countTokens")) {
       assert.deepEqual(body.contents[0].parts, [{ fileData: { fileUri, mimeType: "text/plain" } }]);
-      return Response.json({ totalTokens: 12 });
+      return Response.json({ totalTokens });
     }
     if (url.endsWith(":generateContent")) {
       assert.equal(body.generationConfig.responseMimeType, "application/json");
@@ -1019,7 +1031,14 @@ test("Gemini-only devices route files, titles and chat images to Gemini under th
   const uploadPath = `/v1/attachments?id=${attachmentId}&modelKey=${modelKey}`;
   const headers = { "Content-Type": "text/csv", "Content-Length": String(file.byteLength) };
   assert.equal((await request(uploadPath, { token: other, raw: file, headers })).status, 403);
-  assert.equal((await request(uploadPath, { raw: file, headers })).status, 201);
+  const excessive = await request(uploadPath, { raw: file, headers });
+  assert.equal(excessive.status, 413);
+  assert.equal((await excessive.json()).code, "FILE_CONTEXT_LIMIT");
+  assert.deepEqual(sequence.at(-1), ["DELETE", "/v1beta/" + id]);
+  totalTokens = maxDocumentTokens;
+  const uploaded = await request(uploadPath, { raw: file, headers });
+  assert.equal(uploaded.status, 201);
+  assert.equal((await uploaded.json()).inputTokens, maxDocumentTokens);
   const exchange = { modelKey, conversationId: crypto.randomUUID(), question: "表中 Blue 是多少？" };
   assert.deepEqual(await (await request("/v1/chat/title", { body: exchange })).json(), { title: "蓝色数据" });
   assert.equal((await request("/v1/chat/title", { body: exchange })).status, 409);
@@ -1036,7 +1055,7 @@ test("Gemini-only devices route files, titles and chat images to Gemini under th
   assert.ok(generated.some(({ event }) => event === "image"));
   assert.equal(JSON.parse(generated.at(-1).data).imageBytes, sampleJpeg.length);
   assert.equal((await request(`/v1/attachments/${attachmentId}`, { method: "DELETE" })).status, 204);
-  assert.ok(sequence.some(([method, path]) => method === "DELETE" && path === "/v1beta/" + id));
+  assert.equal(sequence.filter(([method, path]) => method === "DELETE" && path === "/v1beta/" + id).length, 2);
   const usage = await (await request("/v1/usage")).json();
   assert.equal(usage.imageRequestCount, 1);
   assert.equal(usage.usedUnits, 30);
@@ -1147,7 +1166,7 @@ test("Gemini selects native Python as needed, returns charts, and saves Markdown
   assert.equal((await run("修改上一个导出的文件", { artifactReferences: [chart.id] })).at(-1).data.code, "ARTIFACT_TYPE_UNSUPPORTED");
   const largeId = crypto.randomUUID();
   const { device } = await (await call("/v1/config", { token, bindings })).json();
-  await bindings.ARTIFACTS.put(device.id + "/" + largeId, "a".repeat(24_000), {
+  await bindings.ARTIFACTS.put(device.id + "/" + largeId, "a".repeat(attachmentContextUnits), {
     customMetadata: { conversationId: session, name: "长.md", mimeType: "text/markdown", expiresAt: String(Date.now() + 60_000) },
   });
   assert.equal((await run("修改上一个导出的文件", { artifactReferences: [largeId] })).at(-1).data.code, "FILE_CONTEXT_LIMIT");
@@ -1207,7 +1226,7 @@ test("Gemini budgets selected gallery pixels together with files already opened 
       usageMetadata: { promptTokenCount: 11, totalTokenCount: 14 } };
     return new Response("data: " + JSON.stringify(chunk) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
   });
-  for (const size of [50, 21_000]) {
+  for (const size of [50, attachmentContextUnits - imageContextUnits + 1]) {
     const id = crypto.randomUUID();
     await bindings.ARTIFACTS.put(deviceId + "/" + id, "a".repeat(size), {
       customMetadata: { conversationId, name: "说明.md", mimeType: "text/markdown", expiresAt: String(Date.now() + 60_000) },
@@ -1262,17 +1281,17 @@ test("reading selected web images extends the current lease once and settles act
   assert.equal(calls.length, 1);
   assert.equal(JSON.stringify(calls[0]).includes(images[1].imageUrl), false);
   assert.ok(plain.row.reserved_units > noReferences.row.reserved_units);
-  assert.ok(plain.row.reserved_units - noReferences.row.reserved_units < 4096);
+  assert.ok(plain.row.reserved_units - noReferences.row.reserved_units < imageContextUnits);
   assert.equal(plain.row.actual_units, 15);
 
   const one = await send([2]);
   assert.equal(one.terminal.event, "done");
   assert.equal(calls.length, 2);
   assert.equal(one.row.actual_units, 30);
-  assert.ok(one.row.reserved_units > plain.row.reserved_units + 4096);
+  assert.ok(one.row.reserved_units > plain.row.reserved_units + imageContextUnits);
   const two = await send([2, 3]);
   assert.equal(two.terminal.event, "done");
-  assert.equal(two.row.reserved_units - one.row.reserved_units, 4096);
+  assert.equal(two.row.reserved_units - one.row.reserved_units, imageContextUnits);
   const duplicate = await call("/v1/chat/stream", { body: two.body, token, bindings });
   assert.equal(duplicate.status, 409);
   assert.equal((await duplicate.json()).code, "DUPLICATE_REQUEST");
@@ -1295,8 +1314,10 @@ test("reading selected web images extends the current lease once and settles act
   assert.equal(scarce.terminal.data.code, "WEB_IMAGE_CONTEXT_LIMIT");
   assert.equal(calls.length, 1);
   assert.equal(scarce.row.actual_units, 15);
-  for (const messages of [[user, assistant, user, assistant, user],
-    [user, assistant, user, assistant, { role: "user", parts: [{ type: "text", text: "a".repeat(12_000) }] }]]) {
+  const history = [user, assistant, user, assistant];
+  const room = defaultTextContextUnits - (history.length + 1) * messageContextUnits
+    - 2 * Buffer.byteLength(user.parts[0].text + assistant.parts[0].text);
+  for (const messages of [[...history, user], [...history, ...question("a".repeat(room)).messages]]) {
     const bounded = await send(undefined, { messages });
     assert.equal(bounded.terminal.event, "done");
     assert.equal(calls[0].tools.some((tool) => tool.name === "inspect_web_images"), false);
@@ -1341,6 +1362,7 @@ test("uploaded files are scoped to the device, reused, bounded in chat, re-uploa
   let uploads = 0;
   let deletes = 0;
   const chatInputs = [];
+  let fileTokens = maxDocumentTokens;
   mock.method(globalThis, "fetch", async (url, init) => {
     if (url === "https://api.openai.com/v1/files") {
       const multipart = new Response(init.body, { headers: init.headers });
@@ -1364,11 +1386,12 @@ test("uploaded files are scoped to the device, reused, bounded in chat, re-uploa
       const body = JSON.parse(init.body);
       assert.equal(body.model, uploads === 4 ? "gpt-6.1-terra" : "gpt-6-luna");
       assert.equal(body.input[0].content[0].file_id, `file-test-${uploads}`);
-      return Response.json({ input_tokens: 11_900 });
+      return Response.json({ input_tokens: fileTokens });
     }
     if (url === "https://api.openai.com/v1/responses") {
       chatInputs.push(JSON.parse(init.body).input);
-      return new Response('data: {"type":"response.completed","response":{"usage":{"input_tokens":11922,"output_tokens":7}}}\n\n',
+      const usage = { input_tokens: fileTokens + 22, output_tokens: 7 };
+      return new Response("data: " + JSON.stringify({ type: "response.completed", response: { usage } }) + "\n\n",
         { headers: { "Content-Type": "text/event-stream" } });
     }
     if (url === `https://api.openai.com/v1/files/file-test-${uploads}` && init.method === "DELETE") {
@@ -1398,7 +1421,7 @@ test("uploaded files are scoped to the device, reused, bounded in chat, re-uploa
   assert.equal(attached.status, 201);
   const receipt = await attached.json();
   assert.equal(receipt.attachmentId, id);
-  assert.equal(receipt.inputTokens, 11_900);
+  assert.equal(receipt.inputTokens, maxDocumentTokens);
   assert.equal(JSON.stringify(receipt).includes("file-test"), false);
   assert.equal((await upload()).status, 200);
   assert.equal(uploads, 1);
@@ -1428,7 +1451,9 @@ test("uploaded files are scoped to the device, reused, bounded in chat, re-uploa
   assert.deepEqual(chatInputs[1][3].content[1], { type: "input_file", file_id: "file-test-2" });
 
   comparison.requestId = crypto.randomUUID();
-  comparison.messages[2].parts[0].text = "补充材料".repeat(100);
+  const textBudget = attachmentContextUnits - 2 * maxDocumentTokens - comparison.messages.length * messageContextUnits;
+  const priorBytes = Buffer.byteLength(comparison.messages[0].parts[0].text + comparison.messages[1].parts[0].text);
+  comparison.messages[2].parts[0].text = "a".repeat(textBudget - priorBytes + 1);
   const long = await call("/v1/chat/stream", { body: comparison, token, bindings });
   assert.equal(long.status, 413);
   assert.equal((await long.json()).code, "FILE_CONTEXT_LIMIT");
@@ -1449,6 +1474,11 @@ test("uploaded files are scoped to the device, reused, bounded in chat, re-uploa
   assert.equal((await call(`/v1/attachments/${terraId}`, { token, bindings })).status, 404);
   assert.equal((await call(`/v1/attachments/${terraId}`, { method: "DELETE", token, bindings })).status, 204);
   assert.equal(deletes, 3);
+  fileTokens = maxDocumentTokens + 1;
+  const excessive = await upload();
+  assert.equal(excessive.status, 413);
+  assert.equal((await excessive.json()).code, "FILE_CONTEXT_LIMIT");
+  assert.equal(deletes, 4);
 });
 
 test("only OpenAI test devices can use Responses and D1 settles the reported token usage", async ({ mock }) => {
@@ -1689,7 +1719,7 @@ test("web search streams article titles and full URLs with site names for recogn
     const annotations = sources.map(source => ({ type: "url_citation", ...source, start_index: 0, end_index: answer.length }));
     const events = [
       { type: "response.output_text.delta", output_index: 1, content_index: 0, delta: answer },
-      { type: "response.completed", response: { output: [{ type: "web_search_call" }, {
+      { type: "response.completed", response: { output: [{ type: "web_search_call", status: "completed" }, {
         type: "message", content: [{ type: "output_text", text: answer, annotations }],
       }], usage: { input_tokens: 10, output_tokens: 6 } } },
     ];
@@ -1978,12 +2008,57 @@ test("mock chat streams Unicode incrementally, then settles usage and deduplicat
   assert.equal((await duplicate.json()).code, "DUPLICATE_REQUEST");
 });
 
+test("both providers receive the full previous answer at the UTF-8 limit and reject one extra byte before reservation", async ({ mock }) => {
+  const { token } = await pair("长文续写", ["openai", "gemini"]);
+  const bindings = {
+    OPENAI_ENABLED: "true", OPENAI_API_KEY: "fixture", GEMINI_ENABLED: "true", GEMINI_API_KEY: "fixture",
+    GEMINI_MODEL: "gemini-4-hydrogen", WEB_SEARCH_PROVIDER: "off",
+  };
+  const first = "写一篇文章";
+  const next = "请继续";
+  const room = defaultTextContextUnits - 3 * messageContextUnits - Buffer.byteLength(first + next);
+  const width = Buffer.byteLength("文");
+  const answer = "文".repeat(Math.floor(room / width)) + "a".repeat(room % width);
+  const calls = [];
+  mock.method(globalThis, "fetch", async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    const result = url.endsWith("/responses")
+      ? { type: "response.completed", response: { usage: { input_tokens: 20, output_tokens: 2 } } }
+      : { candidates: [{ content: { parts: [{ text: "续文" }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 20, totalTokenCount: 22 } };
+    return new Response("data: " + JSON.stringify(result) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+  });
+  for (const modelKey of ["openai-terra", "gemini-4-hydrogen"]) {
+    const send = text => call("/v1/chat/stream", { token, bindings, body: {
+      ...question(), modelKey, reasoningEffort: "medium", messages: [
+        { role: "user", parts: [{ type: "text", text: first }] },
+        { role: "assistant", parts: [{ type: "text", text: answer }] },
+        { role: "user", parts: [{ type: "text", text }] },
+      ],
+    } });
+    const accepted = await send(next);
+    assert.equal(accepted.status, 200);
+    assert.equal((await readChat(accepted)).at(-1).event, "done");
+    const sent = calls.at(-1);
+    assert.equal(sent.max_output_tokens ?? sent.generationConfig.maxOutputTokens, responseBudgets.medium);
+    assert.equal(sent.input?.find(item => item.role === "assistant").content ?? sent.contents[1].parts[0].text, answer);
+    const excessive = await send(next + "!");
+    assert.equal(excessive.status, 413);
+    assert.equal((await excessive.json()).code, "CONTEXT_LIMIT");
+  }
+  assert.equal(calls.length, 2);
+  const usage = await (await call("/v1/usage", { token, bindings })).json();
+  assert.deepEqual([usage.requestCount, usage.usedUnits, usage.pendingUnits], [2, 44, 0]);
+});
+
 test("invalid messages, excessive context, and incompatible capabilities are rejected before reservation", async () => {
   const { token } = await pair();
   const body = question();
   const unsupported = await call("/v1/chat/stream", { token, body: { ...body, searchMode: "on" } });
   assert.equal((await unsupported.json()).code, "UNSUPPORTED_CAPABILITY");
-  const excessive = await call("/v1/chat/stream", { token, body: question("长".repeat(5_000)) });
+  const long = "长".repeat(Math.ceil(defaultTextContextUnits / Buffer.byteLength("长")));
+  const excessive = await call("/v1/chat/stream", { token, body: question(long) });
   assert.equal(excessive.status, 413);
   assert.equal((await excessive.json()).code, "CONTEXT_LIMIT");
   const foreign = await call("/v1/chat/stream", { token, body: { ...body, providerUrl: "https://example.test" } });

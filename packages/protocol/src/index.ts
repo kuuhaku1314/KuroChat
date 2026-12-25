@@ -3,7 +3,7 @@ import { artifactIdPattern, maxArtifactReferences } from "./artifacts.ts";
 import type { Artifact } from "./artifacts.ts";
 import type { Citation } from "./citations.ts";
 import { maxWebImages, readWebImages, webImageEditSchema, webImageReferenceSchema, type WebImage, type WebImageEditRecipe } from "./web-images.ts";
-import { maxChatMessages, maxCustomInstructionsLength, maxTextPartLength } from "./context-budget.ts";
+import { maxChatMessages, maxCustomInstructionsLength, maxTextPartLength, modelText } from "./context-budget.ts";
 import { documentRefPattern, maxDocumentsPerDevice } from "./documents.ts";
 import { inlineImageMime, maxContextImages, maxImagePromptLength, maxInlineBase64Length } from "./images.ts";
 import { voiceMaxText, voices } from "./voice.ts";
@@ -25,7 +25,13 @@ export const deviceNameSchema = z.strictObject({
 export const searchMode = z.enum(["off", "auto", "on"]);
 export const reasoningEffort = z.enum(["default", "low", "medium", "high", "xhigh", "max"]);
 export type ReasoningEffort = z.infer<typeof reasoningEffort>;
-const textPart = z.strictObject({ type: z.literal("text"), text: z.string().trim().min(1).max(maxTextPartLength) });
+export const answerDetail = z.enum(["brief", "detailed"]);
+export type AnswerDetail = z.infer<typeof answerDetail>;
+export const maxSummaryLength = 3_000;
+const handoffText = z.string().trim().min(1).refine((text) => text.length <= maxSummaryLength);
+const textPart = z.strictObject({
+  type: z.literal("text"), text: z.string().trim().min(1).max(maxTextPartLength), handoff: handoffText.optional(),
+});
 const inlineImagePart = z.strictObject({
   type: z.literal("inlineImage"),
   mimeType: z.literal(inlineImageMime),
@@ -77,9 +83,42 @@ export const titleResponseSchema = z.strictObject({
 });
 export type TitleResponse = z.infer<typeof titleResponseSchema>;
 
+export const maxSummaryInputBytes = 192 * 1024;
+const summaryText = z.string().refine((text) => text.trim().length > 0);
+export const summaryRequestSchema = z.strictObject({
+  requestId: localId,
+  conversationId: localId,
+  modelKey: modelKeySchema,
+  searchMode: searchMode.optional(),
+  reasoningEffort: reasoningEffort.optional(),
+  answerDetail: answerDetail.optional(),
+  customInstructions: z.string().trim().min(1).max(maxCustomInstructionsLength).optional(),
+  turns: z.array(z.strictObject({
+    question: summaryText, handoff: handoffText.optional(), answer: summaryText.optional(), reasoningEffort: reasoningEffort.optional(),
+  })).min(1).max(Math.floor(maxChatMessages / 2)),
+}).refine(({ turns }) => turns.every((turn, index) => !index || !turn.handoff)).refine(({ turns }) => {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  for (const { question, handoff, answer } of turns) {
+    bytes += encoder.encode(modelText({ text: question, handoff })).byteLength;
+    if (answer) bytes += encoder.encode(answer).byteLength;
+    if (bytes > maxSummaryInputBytes) return false;
+  }
+  return true;
+}, { message: "总结素材过长。", params: { code: "SUMMARY_INPUT_LIMIT" } });
+export type SummaryRequest = z.infer<typeof summaryRequestSchema>;
+export const summaryResponseSchema = z.strictObject({
+  summary: handoffText,
+  usage: z.strictObject({
+    inputTokens: z.int().nonnegative(), outputTokens: z.int().nonnegative(),
+    cachedInputTokens: z.int().nonnegative().optional(), cacheWriteInputTokens: z.int().nonnegative().optional(),
+  }).optional(),
+});
+export type SummaryResponse = z.infer<typeof summaryResponseSchema>;
+
 // Numbered within the transmitted history, which consists of complete user/assistant pairs.
 export const googleSearchTurnNote = (turn: number) => `（第 ${turn} 轮使用了 Google 搜索。）`;
-export const maxGoogleSearchHistoryBytes = 12_288;
+export const maxGoogleSearchHistoryBytes = 48 * 1024;
 export const maxGoogleSearchHistoryEntries = 4;
 const googleSearchHistoryEntry = z.strictObject({
   turn: z.int().positive().max(Math.floor(maxChatMessages / 2)),
@@ -103,10 +142,14 @@ export const chatRequestSchema = z.strictObject({
   artifactReferences: z.array(z.string().regex(artifactIdPattern)).max(maxArtifactReferences).optional(),
   timezone: z.string().regex(/^(?:[A-Za-z][A-Za-z0-9_+./-]{0,63}|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/).optional(),
   customInstructions: z.string().trim().min(1).max(maxCustomInstructionsLength).optional(),
+  answerDetail: answerDetail.optional(),
   messages: z.array(message).min(1).max(maxChatMessages),
 }).refine(({ messages }) =>
   messages.length % 2 === 1 && messages.every(({ role }, index) => role === (index % 2 === 0 ? "user" : "assistant")),
   "聊天上下文须包含完整对话轮次，最后一条应是用户消息。",
+).refine(({ messages, webImageEditRetry }) => messages.every(({ parts }, i) => parts.every((part, j) =>
+  part.type !== "text" || !part.handoff || (!i && !j && !webImageEditRetry && modelText(part).length <= maxTextPartLength))),
+  "对话摘要只能随首个问题发送。",
 ).refine(({ googleSearchHistory: history, messages, searchMode, imageMode }) => {
   if (!history) return true;
   if (searchMode === "off" || imageMode === "retry") return false;
@@ -151,7 +194,7 @@ export type ChatRequest = z.infer<typeof chatRequestSchema>;
 export type Usage = { inputTokens: number; outputTokens: number; cachedInputTokens?: number; cacheWriteInputTokens?: number };
 export type FinishReason = "stop" | "length";
 export const maxSearchSuggestionsHtml = 24_000;
-export type GatewayError = { code: string; safeMessage: string; retryable: boolean; requestId: string };
+export type GatewayError = { code: string; safeMessage: string; retryable: boolean; requestId: string; usage?: Usage };
 export type Model = {
   key: string;
   label: string;
@@ -159,6 +202,7 @@ export type Model = {
   searchModes: z.infer<typeof searchMode>[];
   reasoningEfforts: z.infer<typeof reasoningEffort>[];
   defaultReasoningEffort?: ReasoningEffort;
+  summary?: boolean;
   vision: boolean;
   files: boolean;
   imageGeneration?: boolean;
@@ -199,10 +243,12 @@ export type DeviceUsage = {
 };
 export type ChatEventData = {
   start: { requestId: string; messageId: string; modelKey: string };
-  status: { phase: "thinking" | "searching" | "generating" | "image" | "reading_web_images" | "checking_time" | "calculating" | "processing_file"; webImageEdit?: WebImageEditRecipe | null; replaceText?: true };
+  status: { phase: "thinking" | "searching" | "generating" | "image" | "reviewing_image" | "reading_web_images" | "checking_time" | "calculating" | "processing_file"; webImageEdit?: WebImageEditRecipe | null; replaceText?: true };
   delta: { itemId: string; partIndex: number; text: string };
   image: { index: number; base64: string };
-  done: { finishReason: FinishReason; usage?: Usage; citations?: Citation[]; webImages?: WebImage[]; imageBytes?: number; webImageEdit?: WebImageEditRecipe | null; searchSuggestionsHtml?: string; artifacts?: Artifact[] };
+  image_preview: { preview: number; index: number; base64: string; last: boolean };
+  image_ready: { partIndex: 1; imageBytes: number; webImageEdit?: WebImageEditRecipe | null };
+  done: { finishReason: FinishReason; usage?: Usage; citations?: Citation[]; webImages?: WebImage[]; imageBytes?: number; webImageEdit?: WebImageEditRecipe | null; searchSuggestionsHtml?: string; artifacts?: Artifact[]; followupIncomplete?: true };
   error: GatewayError;
 };
 

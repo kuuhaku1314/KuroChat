@@ -849,14 +849,36 @@ button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
   object-fit: cover;
 }
 .generated-image {
-  width: min(100%, 360px);
+  width: fit-content;
+  max-width: min(100%, 360px);
   height: auto;
-  min-height: 180px;
-  margin: 4px 0 12px;
+  margin: 0 0 12px;
   border-radius: 16px;
   box-shadow: var(--shadow-sm);
 }
-.generated-image img { object-fit: contain; max-height: 420px; }
+.generated-image.sized-image {
+  width: min(100%, 360px, calc(min(62svh, 520px) * var(--image-ratio)));
+  aspect-ratio: var(--image-ratio);
+}
+.generated-image img { width: auto; max-width: 100%; height: auto; max-height: min(62svh, 520px); object-fit: contain; }
+.generated-image.sized-image img { width: 100%; height: 100%; }
+.markdown + .generated-image, .markdown + .reply-status, .markdown + .markdown { margin-top: 12px; }
+.drawing-preview {
+  pointer-events: none;
+  position: relative;
+  user-select: none;
+}
+.drawing-preview span {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 0.75rem;
+  color: white;
+  background: rgb(0 0 0 / 52%);
+}
+.image-followup-note { display: block; margin-top: 8px; }
 
 .image-unavailable {
   min-height: 54px;
@@ -906,6 +928,8 @@ button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 /* ─── Assistant Reply ─── */
 .reply { margin: 0 0 28px; }
 .reply-status { margin-bottom: 10px; }
+.reply-status[data-phase="reviewing_image"] { animation: showReview 120ms ease-out 220ms backwards; }
+@keyframes showReview { from { opacity: 0; } to { opacity: 1; } }
 .phase-pill {
   display: inline-flex;
   align-items: center;
@@ -1175,6 +1199,8 @@ button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 .transcript .web-image-source,
 .transcript .user-meta,
 .transcript .message-actions,
+.transcript .reply-status,
+.transcript .image-followup-note,
 .transcript .code-header,
 .transcript .message-time {
   -webkit-user-select: none;
@@ -1423,6 +1449,33 @@ textarea::placeholder {
   background: var(--panel-subtle);
 }
 .draft-chip.doc { padding: 4px 6px 4px 4px; }
+.handoff-chip { padding-left: 11px; margin-right: 4px; }
+.handoff-chip .draft-image-btn svg { flex: none; color: var(--muted); }
+.handoff-panel { display: grid; gap: 14px; line-height: 1.6; }
+.handoff-panel > .text-link-button { justify-self: center; }
+.handoff-panel p { margin: 0; }
+.handoff-panel textarea {
+  padding: 12px;
+  background: var(--panel-subtle);
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  resize: vertical;
+  min-width: 0;
+  max-height: 42dvh;
+}
+.handoff-usage, .sent-handoff { font-size: 0.83rem; color: var(--muted); }
+.handoff-usage summary, .sent-handoff summary { cursor: pointer; user-select: none; }
+.sent-handoff { max-width: 100%; margin: 0 0 7px; }
+.sent-handoff summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sent-handoff div {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--panel-subtle);
+  border-radius: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
 .draft-chip.doc .document-badge { border: 0; background: transparent; padding: 2px 4px; }
 .draft-image-btn {
   display: inline-flex;
@@ -1494,6 +1547,24 @@ textarea::placeholder {
 .reply-more { justify-content: center; min-width: 36px; }
 .reply-more:active:not(:disabled) { color: var(--ink); }
 .reply-details { color: var(--muted); font-size: .87rem; overflow-wrap: anywhere; }
+.reply-quote {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  text-align: start;
+  color: var(--ink);
+  background: transparent;
+  border: 0;
+  border-radius: 12px;
+  font-size: .96rem;
+}
+.reply-quote:is(:hover, :active):enabled { background: var(--panel-soft); }
+.reply-quote svg { color: var(--muted); flex: none; }
+.reply-quote small { color: var(--muted); margin-inline-start: auto; }
 .reply-usage {
   display: grid;
   gap: 12px;
@@ -1691,6 +1762,7 @@ textarea::placeholder {
   line-height: 1.25;
 }
 .panel-subtitle {
+  overflow-wrap: anywhere;
   margin: 2px 0 0;
   color: var(--muted);
   font-size: 0.8rem;
@@ -2240,11 +2312,32 @@ textarea::placeholder {
 /* ─── Instructions, Backup, Manage, Confirm ─── */
 .instructions-form { display: grid; gap: 12px; }
 .preset-block { display: grid; gap: 8px; }
-.preset-label { font-size: 0.8rem; color: var(--muted); font-weight: 550; }
-.preset-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.answer-detail {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 4px;
+  background: var(--panel-soft);
+  border-radius: 14px;
+}
+.answer-detail button {
+  min-height: 36px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.answer-detail button[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--panel);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+.preset-chips { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
 .preset-chip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   min-height: 34px;
   padding: 4px 11px;
@@ -2260,6 +2353,7 @@ textarea::placeholder {
   border-color: var(--line-strong);
   background: var(--panel-soft);
 }
+.instructions-form .preset-chip[aria-pressed="true"] { background: var(--panel-soft); border-color: var(--ink); }
 .instructions-form textarea {
   width: 100%;
   min-height: 132px;

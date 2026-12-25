@@ -28,6 +28,7 @@ function applySettings(provider: ChatProvider, settings: ModelSettings) {
     if (!model.reasoningEfforts.length) return;
   }
   if (defaultReasoningEffort && model.reasoningEfforts.includes(defaultReasoningEffort)) model.defaultReasoningEffort = defaultReasoningEffort;
+  if (provider.outputBudget) model.maxOutputTokens = provider.outputBudget(model.defaultReasoningEffort ?? model.reasoningEfforts[0]);
   if (capabilities?.search === false) {
     model.searchModes = capabilities.imageSearch === true && model.imageSearch ? ["off", "auto"] : ["off"];
     delete model.liveSearch;
@@ -102,7 +103,7 @@ export function availableProviders(env: GatewayEnv["Bindings"], grants?: string[
     let provider: ChatProvider;
     if (settings.provider === "openai" && openAIEnabled) {
       const baseEffort = settings.baseEffort ?? openAIModels.find(({ id }) => id === settings.id)?.baseEffort ?? "low";
-      provider = createOpenAIProvider(openAIKey, { ...settings, baseEffort }, openAITransport, env.OPENAI_VISION === "true", {
+      provider = createOpenAIProvider(openAIKey, { ...settings, baseEffort }, openAITransport, env.OPENAI_VISION === "true" && settings.capabilities?.vision !== false, {
         webSearchService: allowWeb ? webSearchService : undefined, imageSearchService,
         groundedSearch: allowWeb && Boolean(googleSearchService), webEnabled: allowWeb && Boolean(openAISearch || webSearchService),
       });
@@ -114,12 +115,13 @@ export function availableProviders(env: GatewayEnv["Bindings"], grants?: string[
       provider.title = openAITitle;
     } else if (settings.provider === "gemini" && geminiEnabled) {
       provider = createGeminiProvider(geminiKey, settings.id, fetch, {
-        vision: env.GEMINI_VISION !== "false", search: allowWeb && geminiSearch, image: image?.generate,
+        vision: env.GEMINI_VISION !== "false" && settings.capabilities?.vision !== false, search: allowWeb && geminiSearch, image: image?.generate,
         webSearchService: allowWeb ? webSearchService : undefined, imageSearchService, groundedSearch: allowWeb && Boolean(googleSearchService),
         codeExecution: geminiPython && settings.capabilities?.fileOutput !== false &&
           (settings.capabilities?.fileOutput === true || /^gemini-(?:3\.1-flash-lite|4-hydrogen|4-neon)(?:-|$)/.test(settings.id)),
       });
     } else continue;
+    provider.model.summary = true;
     provider.imageGrant = image?.grant;
     provider.generateImage = image?.generate;
     provider.model.imageGeneration = Boolean(image);

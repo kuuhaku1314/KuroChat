@@ -3,6 +3,7 @@ import { Filesystem } from "@capacitor/filesystem";
 import { inlineImageMime, jpegDimensions, maxInlineImageSide, maxOriginalImageBytes } from "@kuroneko/protocol/images";
 import type { ImageSize, InlineImage } from "@kuroneko/protocol/images";
 import { createId } from "./chat-model";
+import { generatedMetadata, imageHash } from "./generated-jpeg.ts";
 import { blobBase64, filesDirectory as directory, nativeFiles as native, writePrivateFile } from "./private-files";
 
 export type ChatImage = {
@@ -11,6 +12,7 @@ export type ChatImage = {
   mimeType: "image/jpeg" | "image/png" | "image/webp";
   size: number;
   sha256: string;
+  dimensions?: ImageSize;
 };
 
 export type PreparedImage = { image: ChatImage; original: File; jpeg: Blob };
@@ -90,18 +92,13 @@ async function encodeImage(file: Blob, mimeType: ChatImage["mimeType"]) {
   throw new Error("图片压缩后仍过大，请换一张小一点的图片试试。");
 }
 
-async function imageHash(file: Blob) {
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()));
-  return Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 export async function prepareImage(file: File): Promise<PreparedImage> {
   if (file.size > maxOriginalImageBytes) throw new Error("图片超过 20 MB，请选择小一点的图片。");
   const detected = signatures(new Uint8Array(await file.slice(0, 1024 * 1024).arrayBuffer()));
   if (!detected?.width || !detected.height) throw new Error("仅支持常见的 JPG、PNG 或 WebP 图片。");
   if (detected.width * detected.height > maxInputPixels) throw new Error("图片像素过高，请稍微缩小后再发。");
   const jpeg = await encodeImage(file, detected.mimeType);
-  const sha256 = await imageHash(file);
+  const sha256 = await imageHash(await file.arrayBuffer());
   const name = Array.from(file.name.replace(/[\u0000-\u001f\u007f]/g, "").trim()).slice(0, 100).join("") || "图片";
   return { image: { id: createId(), name, mimeType: detected.mimeType, size: file.size, sha256 }, original: file, jpeg };
 }
@@ -132,13 +129,16 @@ export const imageFiles = {
   async putGenerated(jpeg: Blob): Promise<ChatImage> {
     const id = createId();
     try {
-      const sha256 = await imageHash(jpeg);
+      const { dimensions, sha256 } = await generatedMetadata(jpeg);
       await writePrivateFile(pathFor(id, "jpg"), jpeg);
-      return { id, name: "生成的图片", mimeType: inlineImageMime, size: jpeg.size, sha256 };
+      return { id, name: "生成的图片", mimeType: inlineImageMime, size: jpeg.size, sha256, dimensions };
     } catch {
       await remove(id);
       throw new Error("图片保存失败，请检查设备存储。");
     }
+  },
+  async matchesGenerated(image: ChatImage, jpeg: Blob) {
+    return image.size === jpeg.size && image.sha256 === (await generatedMetadata(jpeg)).sha256;
   },
   remove,
   async prune(used: Set<string>) {

@@ -1,4 +1,4 @@
-import { deviceNameSchema, deviceTokenSchema, pairRequestSchema, protocolVersion } from "@kuroneko/protocol";
+import { deviceNameSchema, deviceTokenSchema, maxSummaryInputBytes, pairRequestSchema, protocolVersion } from "@kuroneko/protocol";
 import { maxContextImages, maxInlineBase64Length } from "@kuroneko/protocol/images";
 import { voiceMaxRecordingBytes } from "@kuroneko/protocol/voice";
 import { Hono } from "hono";
@@ -16,6 +16,7 @@ import { readModelCatalog } from "./model-catalog.ts";
 import { defaultOpenAIModelKey } from "./openai-models.ts";
 import { modelsForDevice } from "./providers.ts";
 import { allowPairAttempt, dailyUsage, findDevice, redeemPairCode, renameDevice } from "./repository.ts";
+import { generateSummary } from "./summary.ts";
 import { generateTitle } from "./title.ts";
 import { speak, transcribe } from "./voice.ts";
 
@@ -136,8 +137,15 @@ app.post("/v1/chat/title", requireDevice, requireJson, bodyLimit({
   onError: (c) => fail(c, 413, "BODY_TOO_LARGE", "标题素材过长。"),
 }), generateTitle);
 
+app.post("/v1/chat/summary", requireDevice, requireJson, bodyLimit({
+  // JSON can encode each control character as six bytes. Leave room for turn metadata too.
+  maxSize: 6 * maxSummaryInputBytes + 256 * 1024,
+  onError: (c) => fail(c, 413, "BODY_TOO_LARGE", "总结请求过大。"),
+}), generateSummary);
+
 app.post("/v1/chat/stream", requireDevice, requireJson, bodyLimit({
-  maxSize: (maxContextImages + 1) * maxInlineBase64Length + 96 * 1024,
+  // Reserve room for JSON escaping, message metadata and live search history.
+  maxSize: (maxContextImages + 1) * maxInlineBase64Length + 1024 * 1024,
   onError: (c) => fail(c, 413, "BODY_TOO_LARGE", "聊天请求过大。"),
 }), chat);
 app.get("/v1/chat/stream/:id", requireDevice, chatReply);

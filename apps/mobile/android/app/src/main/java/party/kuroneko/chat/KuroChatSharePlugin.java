@@ -30,7 +30,7 @@ import java.util.concurrent.Executors;
 public class KuroChatSharePlugin extends Plugin {
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
     private static final int MIB = 1024 * 1024;
-    private static final int MAX_TEXT = 16384;
+    private static final int MAX_TEXT = 65_536;
 
     private SharedPreferences inbox() {
         return getContext().getSharedPreferences("share-inbox", Context.MODE_PRIVATE);

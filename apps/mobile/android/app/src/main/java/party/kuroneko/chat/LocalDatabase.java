@@ -10,7 +10,7 @@ final class LocalDatabase extends SQLiteOpenHelper {
     }
 
     LocalDatabase(Context context, String name) {
-        super(context, name, null, 12);
+        super(context, name, null, 13);
     }
 
     @Override
@@ -22,7 +22,7 @@ final class LocalDatabase extends SQLiteOpenHelper {
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
                 + "model_key TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
-                + "reasoning_effort TEXT, custom_instructions TEXT)");
+                + "reasoning_effort TEXT, custom_instructions TEXT, answer_detail TEXT, pinned_at INTEGER)");
         db.execSQL("CREATE TABLE messages (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, "
                 + "id TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, "
                 + "role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, "
@@ -54,6 +54,10 @@ final class LocalDatabase extends SQLiteOpenHelper {
             createAttempts(db);
         }
         if (oldVersion < 12) db.execSQL("ALTER TABLE messages ADD COLUMN voice_reply INTEGER NOT NULL DEFAULT 0");
+        if (oldVersion < 13) {
+            db.execSQL("ALTER TABLE conversations ADD COLUMN answer_detail TEXT");
+            db.execSQL("ALTER TABLE conversations ADD COLUMN pinned_at INTEGER");
+        }
     }
 
     private void createAttempts(SQLiteDatabase db) {

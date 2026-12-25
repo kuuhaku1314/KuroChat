@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildContext, ContextLimitError, createId, recentArtifactReferences, replySnapshot, retainedReply, wasCompletedReply } from "../apps/mobile/src/chat-model.ts";
 import { chatRequestSchema, googleSearchTurnNote, maxGoogleSearchHistoryBytes } from "@kuroneko/protocol";
-import { defaultTextContextUnits } from "@kuroneko/protocol/context-budget";
+import { attachmentContextUnits, defaultTextContextUnits, messageContextUnits } from "@kuroneko/protocol/context-budget";
+import { maxDocumentTokens } from "@kuroneko/protocol/documents";
 
 const message = (role, text, status = "completed") => ({ role, text, status, id: createId(), error: null, createdAt: 1 });
 const turn = (text, answer, status = "completed") => [message("user", text), message("assistant", answer, status)];
@@ -141,6 +142,22 @@ test("上下文超限时阻止发送，不裁去前缀后偷偷发送", () => {
   assert.throws(() => buildContext([], "超长消息", { maxInputBytes: 5 }), ContextLimitError);
 });
 
+test("长文续写在文字预算边界完整保留历史，超出一个字节时阻止发送", () => {
+  const model = { maxInputBytes: defaultTextContextUnits };
+  const first = "请开始写作";
+  const next = "继续写";
+  const bytes = defaultTextContextUnits - 3 * messageContextUnits - Buffer.byteLength(first + next);
+  const history = turn(first, "a".repeat(bytes));
+  history[1].finishReason = "length";
+  const options = { continueIncomplete: true };
+  const context = buildContext(history, next, model, options);
+  assert.equal(context.inputUnits, defaultTextContextUnits);
+  assert.deepEqual(context.messages.map(m => m.parts[0].text), [first, history[1].text, next]);
+  assert.ok(chatRequestSchema.safeParse({ requestId: createId(), conversationId: createId(), modelKey: "openai-terra",
+    messages: context.messages }).success);
+  assert.throws(() => buildContext(history, next + "!", model, options), ContextLimitError);
+});
+
 test("预算范围内超过 24 轮也保留全部原序消息和请求前缀", () => {
   const model = { maxInputBytes: defaultTextContextUnits };
   const history = Array.from({ length: 30 }, (_, i) => turn(`问题 ${i}`, `回复 ${i}`)).flat();
@@ -180,8 +197,8 @@ test("继续发图时保留历史图片的位置，文字模型仍保留文字",
 test("可以比较两个文件，原位置保持不变，合计超预算时停止发送", () => {
   const prior = turn("前面的提问", "前一轮回复");
   const withFile = turn("文件里的标题", "报告标题");
-  const file = { id: "first", inputTokens: 11_900 };
-  const second = { id: "second", inputTokens: 11_900 };
+  const file = { id: "first", inputTokens: maxDocumentTokens };
+  const second = { id: "second", inputTokens: maxDocumentTokens };
   withFile[0].document = file;
   const model = { maxInputBytes: defaultTextContextUnits, files: true };
   const first = buildContext(prior, "文件里的标题", model, { document: file });
@@ -191,7 +208,11 @@ test("可以比较两个文件，原位置保持不变，合计超预算时停�
     { index: 2, document: file, messageId: withFile[0].id },
     { index: 4, document: second, messageId: undefined },
   ]);
-  assert.throws(() => buildContext([...prior, ...withFile], "继续".repeat(100), model, { document: second }), ContextLimitError);
+  assert.equal(followUp.textLimit, attachmentContextUnits - 2 * maxDocumentTokens);
+  const room = followUp.textLimit - followUp.inputUnits + Buffer.byteLength("比较两份文件");
+  const compare = size => buildContext([...prior, ...withFile], "a".repeat(size), model, { document: second });
+  assert.equal(compare(room).inputUnits, followUp.textLimit);
+  assert.throws(() => compare(room + 1), ContextLimitError);
   const textOnly = buildContext(withFile, "继续", { ...model, files: false });
   assert.deepEqual(textOnly.attachments, []);
   assert.equal(textOnly.omittedDocuments, true);
@@ -233,4 +254,22 @@ test("支持查看或编辑网页图片的模型获得最近一组有效结果�
   assert.equal(buildContext(turn("普通问题", "旧版本的回复"), question, model).webImageReferences, undefined);
   const interrupted = pictured("只保留半轮", [image(9)], "interrupted");
   assert.equal(buildContext(interrupted, question, model, { continueIncomplete: true }).webImageReferences, undefined);
+});
+
+test("ordered replies retain both text segments, image references and offsets in chat context", () => {
+  const source = "打算用**夜色**。", comment = "接下来可以修改星空。";
+  const history = turn("请画一张夜景", source + comment);
+  Object.assign(history[1], { imageGeneration: true, image: { id: "generated" }, details: { imageAt: source.length } });
+  const context = buildContext(history, "把星空改亮一点", { vision: true, maxInputBytes: 1024 });
+  assert.equal(context.messages[1].parts[0].text, source + "\n\n已生成图片。\n\n" + comment);
+  assert.equal(context.editReference.id, "generated");
+  const streaming = { ...history[1], status: "streaming", imagePreview: new Blob(["temporary"]) };
+  const live = replySnapshot(streaming);
+  assert.equal(Object.hasOwn(live, "imagePreview"), false);
+  assert.equal(live.status, "completed");
+  assert.equal(live.details.followupIncomplete, true);
+  const pending = replySnapshot({ ...streaming, resumeRequestId: crypto.randomUUID() });
+  assert.equal(pending.status, "streaming");
+  assert.equal(pending.details.imageAt, source.length);
+  assert.equal(pending.details.followupIncomplete, undefined);
 });

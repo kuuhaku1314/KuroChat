@@ -16,6 +16,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,7 +45,7 @@ final class ChatBackup {
     private static final int MAX_ROWS = 20_000;
     private static final String UUID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
     private static final String[] CHATS = {"id", "title", "model_key", "created_at", "updated_at",
-            "reasoning_effort", "custom_instructions"};
+            "reasoning_effort", "custom_instructions", "answer_detail", "pinned_at"};
     private static final String[] MESSAGES = {"id", "conversation_id", "role", "text", "status", "error", "created_at",
             "image_json", "citations_json", "document_json", "image_generation", "reasoning_effort", "details_json", "finish_reason", "voice_reply"};
     private final LocalDatabase database;
@@ -69,7 +70,10 @@ final class ChatBackup {
         try {
             long[] budget = {MAX_MANIFEST};
             JSONArray chats = readRows(db, "conversations", CHATS, "rowid", budget);
-            String[] columns = MESSAGES.clone();
+            String[] columns = Arrays.copyOf(MESSAGES, MESSAGES.length + 1);
+            // Check the source row even for text-only exports. Resume IDs stay on the source device.
+            columns[MESSAGES.length] = "role='assistant' AND status IN ('streaming','interrupted','stopped') "
+                    + "AND resume_request_id<>'' AND image_generation=1 AND image_json IS NOT NULL AS pending_image";
             if (textOnly) {
                 for (int i = 0; i < columns.length; i++) {
                     if (columns[i].equals("image_json") || columns[i].equals("document_json")) columns[i] = "NULL AS " + columns[i];
@@ -77,9 +81,11 @@ final class ChatBackup {
                 }
             }
             JSONArray messages = readRows(db, "messages", columns, "ordinal", budget);
+            JSONObject preferences = preferences(db);
             JSONObject root = new JSONObject().put("format", FORMAT).put("version", VERSION)
                     .put("conversations", chats).put("messages", messages)
-                    .put("customInstructions", preferences(db).optString("customInstructions", ""));
+                    .put("customInstructions", preferences.optString("customInstructions", ""))
+                    .put("answerDetail", preferences.opt("answerDetail"));
             manifest = new Manifest(root);
             db.setTransactionSuccessful();
         } finally {
@@ -215,9 +221,15 @@ final class ChatBackup {
                 JSONObject preferences = preferences(db);
                 if (preferences.optString("customInstructions", "").trim().isEmpty() && !manifest.instructions.isEmpty()) {
                     preferences.put("customInstructions", manifest.instructions);
+                    instructionsRestored = true;
+                }
+                if (preferences.isNull("answerDetail") && manifest.answerDetail != null) {
+                    preferences.put("answerDetail", manifest.answerDetail);
+                    instructionsRestored = true;
+                }
+                if (instructionsRestored) {
                     db.execSQL("INSERT OR REPLACE INTO settings (key,value) VALUES ('preferences',?)",
                             new Object[]{preferences.toString()});
-                    instructionsRestored = true;
                 }
                 db.setTransactionSuccessful();
             } finally {
@@ -274,6 +286,7 @@ final class ChatBackup {
         final JSONArray chats;
         final JSONArray messages;
         final String instructions;
+        final String answerDetail;
         final Map<String, Asset> assets = new LinkedHashMap<>();
 
         Manifest(JSONObject root) throws Exception {
@@ -282,6 +295,7 @@ final class ChatBackup {
                 throw new Failure("这份备份格式当前版本无法读取。");
             }
             instructions = text(root, "customInstructions", 1_000).trim();
+            answerDetail = readAnswerDetail(root, "answerDetail");
             chats = root.getJSONArray("conversations");
             messages = root.getJSONArray("messages");
             if (chats.length() > MAX_ROWS || messages.length() > MAX_ROWS) throw tooLarge();
@@ -296,8 +310,13 @@ final class ChatBackup {
                 reasoning(row);
                 if (row.isNull("custom_instructions")) row.put("custom_instructions", instructions);
                 else text(row, "custom_instructions", 1_000);
+                if (!row.has("answer_detail")) row.put("answer_detail", JSONObject.NULL);
+                readAnswerDetail(row, "answer_detail");
+                if (row.isNull("pinned_at")) row.put("pinned_at", JSONObject.NULL);
+                else timestamp(row, "pinned_at");
             }
             Set<String> messageIds = new HashSet<>();
+            Set<String> startedChats = new HashSet<>();
             for (int i = 0; i < messages.length(); i++) {
                 JSONObject row = messages.getJSONObject(i);
                 String chat = id(row, "conversation_id");
@@ -306,7 +325,7 @@ final class ChatBackup {
                         !(user ? "user" : "assistant").equals(text(row, "role", 9))) throw invalid();
                 nextUser.put(chat, !user);
                 if (!text(row, "status", 11).matches("streaming|completed|interrupted|stopped|failed")) throw invalid();
-                text(row, "text", 512 * 1024);
+                String body = text(row, "text", 512 * 1024);
                 optionalText(row, "error", 4096);
                 timestamp(row, "created_at");
                 reasoning(row);
@@ -315,13 +334,26 @@ final class ChatBackup {
                 if (number(row, "voice_reply", 1) != 0 && user) throw invalid();
                 String citations = optionalText(row, "citations_json", 131_072);
                 if (citations != null) new JSONArray(citations);
-                String details = row.has("details_json") ? optionalText(row, "details_json", 8192) : null;
+                // A first question can carry up to 3,000 UTF-16 units of summary,
+                // which may expand up to sixfold when JSON-escaped.
+                boolean firstQuestion = user && startedChats.add(chat);
+                String details = row.has("details_json") ? optionalText(row, "details_json", firstQuestion ? 24 * 1024 : 8192) : null;
                 if (details == null) row.put("details_json", JSONObject.NULL);
-                else new JSONObject(details);
+                JSONObject metadata = details == null ? new JSONObject() : new JSONObject(details);
+                if (metadata.has("handoff")) {
+                    JSONObject handoff = metadata.optJSONObject("handoff");
+                    if (!firstQuestion || handoff == null) throw invalid();
+                    String title = text(handoff, "title", 80);
+                    if (title.trim().isEmpty() || !title.matches("[^\\p{Cc}\\p{Zl}\\p{Zp}]+")
+                            || text(handoff, "summary", 3_000).trim().isEmpty()) throw invalid();
+                }
                 String finish = row.has("finish_reason") ? optionalText(row, "finish_reason", 8) : null;
                 if (finish == null) row.put("finish_reason", JSONObject.NULL);
                 else if (!finish.equals("stop") && !finish.equals("length")) throw invalid();
                 String image = optionalText(row, "image_json", 4096);
+                if (!user && image != null && generated == 1 && !validImageBoundary(metadata, body)) {
+                    row.put("details_json", metadata.put("imageAt", 0).toString());
+                }
                 String document = optionalText(row, "document_json", 4096);
                 if ((image != null && document != null) || (!user && document != null) || (user && generated != 0)
                         || (!user && image != null && generated != 1)) throw invalid();
@@ -416,16 +448,38 @@ final class ChatBackup {
         }
     }
 
+    private static boolean validImageBoundary(JSONObject metadata, String body) {
+        Object value = metadata.opt("imageAt");
+        if (!(value instanceof Integer) && !(value instanceof Long)) return false;
+        long offset = ((Number) value).longValue();
+        return offset >= 0 && offset <= body.length()
+                && (offset == 0 || !Character.isHighSurrogate(body.charAt((int) offset - 1)));
+    }
+
+    private static void snapshotDeliveredImage(JSONObject row) throws Exception {
+        // Only a recorded image_ready boundary proves delivery. Legacy images acquire
+        // a default position later, during manifest validation, never for this check.
+        if (row.isNull("details_json")) return;
+        JSONObject details = new JSONObject(row.getString("details_json"));
+        if (!validImageBoundary(details, row.getString("text"))) return;
+        row.put("status", "completed");
+        row.put("error", JSONObject.NULL);
+        row.put("details_json", details.put("followupIncomplete", true).toString());
+    }
+
     private static JSONArray readRows(SQLiteDatabase db, String table, String[] columns, String order, long[] budget) throws Exception {
         JSONArray rows = new JSONArray();
         try (Cursor cursor = db.query(table, columns, null, null, null, null, order)) {
+            int pendingImage = cursor.getColumnIndex("pending_image");
             while (cursor.moveToNext()) {
                 JSONObject row = new JSONObject();
                 for (int i = 0; i < columns.length; i++) {
+                    if (i == pendingImage) continue;
                     Object value = cursor.isNull(i) ? JSONObject.NULL
                             : cursor.getType(i) == Cursor.FIELD_TYPE_INTEGER ? cursor.getLong(i) : cursor.getString(i);
                     row.put(cursor.getColumnName(i), value);
                 }
+                if (pendingImage >= 0 && cursor.getInt(pendingImage) == 1) snapshotDeliveredImage(row);
                 budget[0] -= row.toString().getBytes(StandardCharsets.UTF_8).length + 1L;
                 if (budget[0] < 0 || rows.length() >= MAX_ROWS) throw tooLarge();
                 rows.put(row);
@@ -482,6 +536,13 @@ final class ChatBackup {
     private static void reasoning(JSONObject row) throws Exception {
         String effort = optionalText(row, "reasoning_effort", 7);
         if (effort != null && !effort.matches("default|low|medium|high|xhigh|max")) throw invalid();
+    }
+
+    private static String readAnswerDetail(JSONObject object, String key) throws Exception {
+        if (object.isNull(key)) return null;
+        String detail = text(object, key, 8);
+        if (!detail.equals("brief") && !detail.equals("detailed")) throw invalid();
+        return detail;
     }
 
     private static void unpack(ZipFile zip, ZipEntry entry, OutputStream out) throws IOException {

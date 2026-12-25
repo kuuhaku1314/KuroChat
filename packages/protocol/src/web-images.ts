@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { maxImagePromptLength } from "./images.ts";
+import { imageAspects, imageQualities, maxImagePromptLength, type ImageOptions } from "./images.ts";
 
 export type WebImage = { imageUrl: string; sourceUrl: string; thumbnailUrl?: string; caption?: string };
-export type WebImageEditRecipe = { image: WebImage; prompt: string };
+export type WebImageEditRecipe = { image: WebImage; prompt: string; options?: ImageOptions };
 export const maxWebImages = 3;
 
 export const webImageReferenceSchema = z.strictObject({
@@ -41,13 +41,14 @@ export function readWebImages(value: unknown): WebImage[] {
 
 export const webImageEditSchema = z.strictObject({
   image: webImageReferenceSchema, prompt: z.string().trim().min(1).max(maxImagePromptLength),
-}).transform(({ image, prompt }, ctx): WebImageEditRecipe => {
+  options: z.strictObject({ aspect: z.enum(imageAspects), quality: z.enum(imageQualities) }).optional(),
+}).transform(({ image, prompt, options }, ctx): WebImageEditRecipe => {
   const [original] = readWebImages([image]);
   if (!original || (image.thumbnailUrl && !original.thumbnailUrl)) {
     ctx.addIssue({ code: "custom", message: "网页原图引用无效。" });
     return z.NEVER;
   }
-  return { image: original, prompt };
+  return { image: original, prompt, ...(options ? { options } : {}) };
 });
 
 export function readWebImageEdit(value: unknown): WebImageEditRecipe | undefined {

@@ -12,10 +12,14 @@ import { ArtifactCard } from "./ArtifactCard";
 import { WebImageResults } from "./WebImageResults";
 import { liveSearchHistoryNotice } from "./chat-model";
 import type { Message } from "./chat-model";
+import { replyParts } from "./reply-parts";
+import { voiceInput } from "./voice-script";
+import { canQuoteReply } from "./reply-quote";
+import { failedToolResult } from "./tool-outcome";
 import { citationSources, sourceSiteLabel } from "./citations";
 import { canReadReply, formatClockTime, modelCapabilities, phaseMeta, timeGreeting } from "./copy";
 import { DocumentBadge } from "./DocumentBadge";
-import { MessageImage } from "./ImagePreview";
+import { DrawingPreview, MessageImage } from "./ImagePreview";
 import type { ChatImage } from "./images";
 import { CopyButton } from "./CopyButton";
 import { MessageMarkdown } from "./MessageMarkdown";
@@ -118,15 +122,27 @@ function welcomeCards(model: Model | undefined, searchReady: boolean): PromptCar
 }
 
 type OpenSources = (sources: Citation[]) => void;
+type OpenDetails = (details: ReplyDetails, sourceId?: string) => void;
 
-const ReplyContent = memo(function ReplyContent({ reply, token, openSources }: {
+const ReplyContent = memo(function ReplyContent({ reply, token, openImage, openSources }: {
+  openImage(image: ChatImage, generated?: boolean): void;
   reply: Message; token: string | null; openSources: OpenSources;
 }) {
   const streaming = reply.status === "streaming";
   return <>
-    {reply.text && <MessageMarkdown source={reply.text} streaming={streaming} citations={reply.citations} openSources={openSources} />}
-    {!streaming && reply.webImages && <WebImageResults images={reply.webImages} />}
-    {!streaming && reply.artifacts?.map(artifact => <ArtifactCard key={artifact.id} artifact={artifact} token={token} />)}
+    {replyParts(reply).map(part => {
+      switch (part.type) {
+        case "text": return <MessageMarkdown key={"text-" + part.start} source={part.source}
+          streaming={streaming && !reply.imagePreview && (!reply.image || part.start === reply.details?.imageAt)}
+          citations={part.citations} openSources={openSources} />;
+        case "image": return <MessageImage key={part.image.id} image={part.image} generated open={() => openImage(part.image, true)} />;
+        case "preview": return <DrawingPreview key="preview" frame={part.frame} />;
+        case "gallery": return <WebImageResults key="gallery" images={part.images} />;
+        case "file": return <ArtifactCard key={part.artifact.id} artifact={part.artifact} token={token} />;
+      }
+    })}
+    {!streaming && reply.image && reply.details?.followupIncomplete &&
+      <small className="quiet image-followup-note" role="status">图片已保存，后续文字未完成。</small>}
     {!streaming && reply.searchSuggestionsHtml && <GoogleSearchSuggestions html={reply.searchSuggestionsHtml} />}
   </>;
 });
@@ -148,14 +164,15 @@ function MessageActionToggle({ question = false, selected, visible = false, time
 }
 
 const ReplyInfoActions = memo(function ReplyInfoActions({ reply, openDetails, openSources }: {
-  reply: Message; openDetails(details: ReplyDetails): void; openSources: OpenSources;
+  reply: Message; openDetails: OpenDetails; openSources: OpenSources;
 }) {
   const { details, citations } = reply;
+  const quotable = canQuoteReply(reply);
   const sources = citationSources(citations ?? []);
   const sites = [...new Set(sources.map(({ url, siteName }) => sourceSiteLabel(url, siteName)))].slice(0, 3);
   return <>
-    {details && <button type="button" className="action-chip reply-more" aria-label="更多操作" title="消息详情"
-      aria-haspopup="dialog" onClick={() => openDetails(details)}>
+    {(details || quotable) && <button type="button" className="action-chip reply-more" aria-label="更多操作" title="消息详情"
+      aria-haspopup="dialog" onClick={() => openDetails(details ?? {}, quotable ? reply.id : undefined)}>
       <Ellipsis size={18} strokeWidth={1.9} aria-hidden="true" />
     </button>}
     {sources.length > 0 && <button type="button" className="action-chip reply-sources" aria-label={`查看全部来源（${sources.length}）`}
@@ -173,19 +190,17 @@ function PreviousTurn({ turn, token, openImage, openSources, openDetails, expand
   openSources: OpenSources; openDetails(details: ReplyDetails): void;
 }) {
   const { user, reply } = turn;
-  const { image } = reply;
   return <details className="previous-turn" open={expanded}>
     <summary>查看原来的问答</summary>
     <p className="user-text">{user.text}</p>
-    {image && <MessageImage image={image} generated open={() => openImage(image, true)} />}
-    <ReplyContent reply={reply} token={token} openSources={openSources} />
-    <div className="message-actions"><ReplyInfoActions reply={reply} openDetails={openDetails} openSources={openSources} /></div>
+    <ReplyContent reply={reply} token={token} openImage={openImage} openSources={openSources} />
+    <div className="message-actions"><ReplyInfoActions reply={reply} openDetails={details => openDetails(details)} openSources={openSources} /></div>
   </details>;
 }
 
 export function ChatContent({
   messageTarget, selectedMessage, selectMessage,
-  messages, conversationId, phase, busyId, ready, contextFull, model, imageReady, searchReady, playback, stopPlayback,
+  messages, conversationId, phase, busyId, ready, contextFull, hasHandoff, model, imageReady, searchReady, playback, stopPlayback,
   suggest, regenerate, editLastQuestion, stopReply, continueReply, openImage, openDetails, openSources, openModels, token, receipts, replay,
   canSynthesizeVoice, readVoice,
 }: {
@@ -198,6 +213,7 @@ export function ChatContent({
   phase: string;
   ready: boolean;
   contextFull: boolean;
+  hasHandoff?: boolean;
   model?: Model;
   token: string | null;
   imageReady: boolean;
@@ -214,7 +230,7 @@ export function ChatContent({
   stopReply(): void;
   continueReply(): void;
   openImage(image: ChatImage, generated?: boolean): void;
-  openDetails(details: ReplyDetails): void;
+  openDetails: OpenDetails;
   openSources: OpenSources;
   openModels(): void;
 }) {
@@ -284,8 +300,8 @@ export function ChatContent({
           <div className="welcome">
             <div className="welcome-hero">
               <BrandMark size="lg" />
-              <h1>{greeting.title}</h1>
-              <p className="welcome-sub">{greeting.subtitle}</p>
+              <h1>{hasHandoff ? "接着上次聊" : greeting.title}</h1>
+              <p className="welcome-sub">{hasHandoff ? "摘要会随第一条消息发送" : greeting.subtitle}</p>
               {model && capabilities.length > 0 && (
                 <button type="button" className="welcome-caps" onClick={openModels} aria-label={`当前助手 ${model.label}，点此切换`}>
                   <span className="welcome-caps-model">{model.label}</span>
@@ -296,7 +312,7 @@ export function ChatContent({
                 </button>
               )}
             </div>
-            <div className="suggestions-grid">
+            {!hasHandoff && <div className="suggestions-grid">
               {cards.map(({ icon: Icon, tone, label, desc, prompt }) => (
                 <button key={label} type="button" className="suggestion-card" onClick={() => suggest(prompt)}>
                   <span className={`suggestion-icon tone-${tone}`} aria-hidden="true">
@@ -308,7 +324,7 @@ export function ChatContent({
                   </span>
                 </button>
               ))}
-            </div>
+            </div>}
           </div>
         ) : (
           <div className="thread">
@@ -321,6 +337,10 @@ export function ChatContent({
                 return (
                   <div className="user-row" id={`message-${message.id}`} key={message.id}>
                     <div className="user-stack">
+                      {index === 0 && message.details?.handoff && <details className="sent-handoff">
+                        <summary>对话摘要 · {message.details.handoff.title}</summary>
+                        <div>{message.details.handoff.summary}</div>
+                      </details>}
                       <div className="user-bubble" data-select-message={message.id}>
                         {image && <MessageImage image={image} open={() => openImage(image)} />}
                         {message.document && (
@@ -357,7 +377,6 @@ export function ChatContent({
                 : message.status === "stopped"
                   ? "已停止生成"
                   : "回复未能完成";
-              const { image } = message;
               const keptReply = message.status === "completed" && message.error;
               const showActions = last || selected;
               const canSelect = !streaming;
@@ -366,16 +385,17 @@ export function ChatContent({
               const cached = receipts.get(message.id);
               const receipt = cached?.conversationId === conversationId ? cached : undefined;
               const readable = showActions && !voiceReply && canReadReply(message);
-              const showPhase = streaming && !message.cancelRequested && (!message.text || ["searching", "image", "reading_web_images", "checking_time", "calculating", "processing_file"].includes(phase));
+              const showPhase = streaming && !message.cancelRequested && (message.image
+                ? phase === "reviewing_image" && message.details?.imageAt === message.text.length
+                : !message.text || ["searching", "image", "reading_web_images", "checking_time", "calculating", "processing_file"].includes(phase));
 
               return (
                 <article className="reply" id={`message-${message.id}`} key={message.id} aria-label="KuroChat 回复">
                   <div className="reply-body" data-select-message={canSelect ? message.id : undefined}>
                     {message.replacing && <PreviousTurn turn={message.replacing} token={token} openImage={openImage} openSources={openSources}
                       openDetails={openDetails} expanded={!streaming} />}
-                    {showPhase && <div className="reply-status"><PhasePill phase={phase} /></div>}
-                    {image && <MessageImage image={image} generated open={() => openImage(image, true)} />}
-                    <ReplyContent reply={message} token={token} openSources={openSources} />
+                    <ReplyContent reply={message} token={token} openImage={openImage} openSources={openSources} />
+                    {showPhase && <div className="reply-status" data-phase={phase}><PhasePill phase={phase} /></div>}
                     {(incomplete || keptReply || message.cancelRequested) && (
                       <div className={`message-notice notice-${keptReply || message.cancelRequested ? "interrupted" : message.status}`} role="status">
                         <AlertCircle size={16} strokeWidth={2} aria-hidden="true" />
@@ -395,14 +415,14 @@ export function ChatContent({
                       <div className="message-actions" hidden={!showActions}>
                         {last && message.resumeRequestId && !message.cancelRequested && !busyId &&
                           <button className="action-chip" type="button" onClick={stopReply}>取消原请求</button>}
-                        {showActions && message.text && <CopyButton variant="reply" text={message.text} citations={message.citations} />}
+                        {showActions && message.text && <CopyButton variant="reply" text={message.text} reply={message} />}
                         {readable && message.voiceReply && (canSynthesizeVoice || receipt) && (
                           <button className="action-chip" type="button" onClick={() => readVoice(message)}>
                             <Volume2 size={15} strokeWidth={1.9} aria-hidden="true" /><span>朗读</span>
                           </button>
                         )}
                         {readable && !message.voiceReply && receipt && (
-                          <ReplayVoice receipt={receipt} text={message.text} replay={replay} />
+                          <ReplayVoice receipt={receipt} text={voiceInput(message).text} replay={replay} />
                         )}
                         {voiceReply && <ActiveVoiceAction playback={voiceReply} visible={showActions} stop={stopPlayback} />}
                         {last && !message.resumeRequestId && (
@@ -418,7 +438,7 @@ export function ChatContent({
                             <span>重新生成</span>
                           </button>
                         )}
-                        {last && (incomplete || truncated) && !message.resumeRequestId && message.text && !message.imageGeneration && (
+                        {last && (incomplete || truncated) && !message.resumeRequestId && message.text && !message.imageGeneration && !failedToolResult(message) && (
                           <button
                             className="continue-button"
                             type="button"

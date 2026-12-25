@@ -36,7 +36,7 @@ test("OpenAI accepts a completed search event larger than a text delta", async (
   }));
   const provider = createOpenAIProvider(fixtureKey, modelId, async () => fixtureStream({
     type: "response.completed", response: {
-      output: [{ type: "web_search_call", action: { sources } }], usage: { input_tokens: 20, output_tokens: 3 },
+      output: [{ type: "web_search_call", status: "completed", action: { sources } }], usage: { input_tokens: 20, output_tokens: 3 },
     },
   }));
   const job = { ...input, request: { ...input.request, searchMode: "on" } };
@@ -240,7 +240,7 @@ test("Luna requires search when enabled and maps final citations across output p
       { type: "response.output_text.delta", output_index: 1, content_index: 0, delta: lunar },
       { type: "response.output_text.delta", output_index: 1, content_index: 1, delta: source },
       { type: "response.completed", response: { output: [
-        { type: "web_search_call" },
+        { type: "web_search_call", status: "completed" },
         { type: "message", content: [
           { type: "output_text", text: lunar, annotations: [
             { type: "url_citation", url: "https://science.nasa.gov/moon/", title: "月球", start_index: 1, end_index: 5 },
@@ -301,7 +301,7 @@ test("the automatic search request loads web search once and preserves native ci
       { type: "response.web_search_call.completed", output_index: 0 },
       { type: "response.output_text.delta", output_index: 1, delta: "月球资料" },
       { type: "response.completed", response: { output: [
-        { type: "web_search_call" },
+        { type: "web_search_call", status: "completed" },
         { type: "message", content: [{ type: "output_text", text: "月球资料",
           annotations: [{ type: "url_citation", url: URL, title: "NASA", start_index: 0, end_index: 4 }] }] },
       ], usage } },
@@ -384,7 +384,7 @@ test("old clients and search-off requests get no image search tool; ordinary web
       assert.ok(!body.include.includes("web_search_call.results"));
       assert.ok(!body.tools.some(({ search_content_types }) => search_content_types));
       if (++calls === 1 && wantsWeb) return finishSearch([{ ...chooseWebImages, name: "request_web_search" }]);
-      return finishSearch([{ type: "web_search_call", results: [{ type: "image_result",
+      return finishSearch([{ type: "web_search_call", status: "completed", results: [{ type: "image_result",
         image_url: "https://photos.example/unasked.jpg", source_website_url: "https://photos.example/page" }] }]);
     });
     const events = await Array.fromAsync(provider.generate(job, new AbortController().signal));
@@ -406,7 +406,7 @@ test("a model rejecting image options falls back once to source pages; missing p
       }, { status: 400 });
       assert.equal(calls.length, rejectsOptions ? 3 : 2);
       assert.equal(body.include.includes("web_search_call.results"), !rejectsOptions);
-      return finishSearch([{ type: "web_search_call", action: { sources: [{ type: "url", url: source }] }, results: [] }]);
+      return finishSearch([{ type: "web_search_call", status: "completed", action: { sources: [{ type: "url", url: source }] }, results: [] }]);
     });
     const events = await Array.fromAsync(provider.generate(photoJob("auto"), new AbortController().signal));
     assert.equal(events.at(-1).data.citations[0].url, source);
@@ -512,11 +512,37 @@ test("web editing is opt-in and does not change old prompts, retries, or read-on
       assert.equal(body.tools.some(({ name }) => name === "inspect_web_images"), canRead);
       assert.doesNotMatch(body.input[0].content, /edit_web_image/);
       if (job === legacy) assert.equal(body.input[0].content, assistantPromptFor({ image: true }));
-      if (job.request.imageMode === "retry") assert.deepEqual(body.tool_choice, { type: "function", name: "generate_image" });
+      if (job.request.imageMode === "retry") {
+        assert.deepEqual(body.tool_choice, { type: "function", name: "generate_image" });
+        return finishSearch([{ type: "function_call", name: "generate_image", arguments: JSON.stringify({ prompt: "画一只猫" }) }]);
+      }
       return finishSearch([]);
     }, true);
     await Array.fromAsync(provider.generate(job, new AbortController().signal));
   }
+});
+
+test("OpenAI image retries require a completed image tool and never replace the original with a refusal", async () => {
+  const usage = { input_tokens: 7, output_tokens: 2 };
+  const args = { prompt: webEditPrompt, aspect: "portrait", quality: "medium", before: "", after: "", review: false };
+  const edit = { type: "function_call", name: "edit_image", status: "completed", arguments: JSON.stringify(args) };
+  const rejected = { type: "message", content: [{ type: "refusal", refusal: "无法修改。" }] };
+  const job = { ...input, orderedParts: true, request: { ...input.request, imageMode: "retry", editSource: 2 } };
+  const retry = response => Array.fromAsync(createOpenAIProvider(fixtureKey, modelId, async () => response, true)
+    .generate(job, new AbortController().signal));
+  for (const response of [
+    finishSearch([]), finishSearch([rejected]), finishSearch([rejected, edit]),
+    fixtureStream({ type: "response.refusal.delta", delta: "无法修改。" }, { type: "response.completed", response: { output: [edit], usage } }),
+    fixtureStream({ type: "response.output_text.delta", delta: "稍等。" }, { type: "response.completed", response: { output: [], usage } }),
+    fixtureStream({ type: "response.incomplete", response: { output: [edit], incomplete_details: { reason: "max_output_tokens" }, usage } }),
+    finishSearch([{ ...edit, status: "incomplete" }]),
+  ]) {
+    await assert.rejects(retry(response), { code: "IMAGE_TOOL_INVALID", usage: priorInspectionUsage });
+  }
+  const success = (await retry(finishSearch([edit]))).at(-1);
+  assert.equal(success.editImage, true);
+  assert.equal(success.imagePrompt, args.prompt);
+  assert.equal(success.imagePlan.options.aspect, "portrait");
 });
 
 test("invalid web edit numbers, arbitrary URLs and parallel image edits never select a billable source", async () => {

@@ -1,10 +1,10 @@
 import { Check, Copy } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { storage } from "./storage";
-import type { Citation } from "@kuroneko/protocol/citations";
-import { copyReplyMarkdown } from "./citations";
+import type { Message } from "./chat-model";
+import { replyMarkdown } from "./reply-parts";
 
-export function CopyButton({ text, citations, variant = "reply" }: { text: string; citations?: Citation[]; variant?: "reply" | "code" | "user" }) {
+export function CopyButton({ text, reply, variant = "reply" }: { text: string; reply?: Message; variant?: "reply" | "code" | "user" }) {
   const [state, setState] = useState<"idle" | "copied" | "error">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -13,7 +13,7 @@ export function CopyButton({ text, citations, variant = "reply" }: { text: strin
   async function copy() {
     clearTimeout(timer.current);
     try {
-      await storage.copy(variant === "reply" ? copyReplyMarkdown(text, citations) : text);
+      await storage.copy(reply ? replyMarkdown(reply) : text);
       setState("copied");
     } catch {
       setState("error");

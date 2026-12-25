@@ -1,5 +1,5 @@
-import { deviceNameSchema, maxSearchSuggestionsHtml, titleResponseSchema } from "@kuroneko/protocol";
-import type { ChatRequest, DeviceUsage, GatewayConfig, GatewayError, PairResponse, SpeechRequest, TitleRequest } from "@kuroneko/protocol";
+import { deviceNameSchema, maxSearchSuggestionsHtml, summaryResponseSchema, titleResponseSchema } from "@kuroneko/protocol";
+import type { ChatRequest, DeviceUsage, GatewayConfig, GatewayError, PairResponse, SpeechRequest, SummaryRequest, TitleRequest } from "@kuroneko/protocol";
 import { readCitations } from "@kuroneko/protocol/citations";
 import { readWebImageEdit, readWebImages, type WebImageEditRecipe } from "@kuroneko/protocol/web-images";
 import { maxArtifactBytes, readArtifacts } from "@kuroneko/protocol/artifacts";
@@ -10,6 +10,7 @@ import { imageChunkBytes, inlineImageMime, maxInlineImageBytes } from "@kuroneko
 import { readEvents } from "@kuroneko/protocol/sse";
 import { speechByteLimit } from "@kuroneko/protocol/voice";
 import type { ChatDocument } from "./documents";
+import { checkedJpeg } from "./generated-jpeg.ts";
 
 declare const __GATEWAY__: string;
 
@@ -19,18 +20,23 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly requestId?: string;
-  constructor(message: string, status: number, code?: string, requestId?: string) {
+  readonly usage?: GatewayError["usage"];
+  constructor(message: string, status: number, code?: string, requestId?: string, usage?: GatewayError["usage"]) {
     super(message);
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    this.usage = usage;
   }
 }
 export class ChatConnectionError extends Error {}
 
 type ResponseProgress = {
-  onDelta(text: string): void;
+  expectImage?: boolean;
+  onDelta(text: string, partIndex: 0 | 2): void;
   onStatus(phase: string, webImageEdit?: WebImageEditRecipe | null, replaceText?: boolean): void;
+  onImagePreview?(frame: Blob): void;
+  onImageReady?(image: Blob, edit?: WebImageEditRecipe | null): Promise<void> | void;
 };
 
 // A final event can contain citations, escaped search suggestions and file metadata together.
@@ -77,6 +83,15 @@ export const pairDevice = (code: string) => json<PairResponse>("/v1/pair", {
 });
 export const fetchConfig = (token: string) => json<GatewayConfig>("/v1/config?grounding=1&artifacts=1", { headers: authorize(token) });
 export const fetchUsage = (token: string) => json<DeviceUsage>("/v1/usage", { headers: authorize(token) });
+export function fetchSummary(body: SummaryRequest, token: string, signal: AbortSignal) {
+  return timedRequest("/v1/chat/summary", {
+    method: "POST", headers: { ...bodyHeaders, ...authorize(token) }, body: JSON.stringify(body), signal,
+  }, 75_000, async response => {
+    const result = summaryResponseSchema.safeParse(await response.json().catch(() => null));
+    if (!result.success) throw new Error("没有收到完整的摘要，请稍后重试。");
+    return result.data;
+  }, "整理摘要超时，原对话已保留。");
+}
 export function fetchAndroidRelease() {
   return timedRequest("/v1/app-update", {}, 12_000, async (response) =>
     response.status === 204 ? null : androidReleaseSchema.parse(await response.json()));
@@ -219,9 +234,37 @@ function decodeImageChunk(base64: unknown) {
   return chunk;
 }
 
+class ImageChunks {
+  private chunks: Uint8Array<ArrayBuffer>[] = [];
+  size = 0;
+
+  append(index: unknown, base64: unknown) {
+    if (index !== this.chunks.length || this.size !== this.chunks.length * imageChunkBytes) throw invalidImage();
+    const chunk = decodeImageChunk(base64);
+    if (!chunk.length || this.size + chunk.length > maxInlineImageBytes) throw invalidImage();
+    this.chunks.push(chunk);
+    this.size += chunk.length;
+  }
+
+  blob() {
+    return new Blob(this.chunks, { type: inlineImageMime });
+  }
+
+  async verifiedJpeg(preview = false) {
+    const bytes = this.chunks.length === 1 ? this.chunks[0] : new Uint8Array(this.size);
+    if (this.chunks.length > 1) {
+      for (let i = 0; i < this.chunks.length; i++) bytes.set(this.chunks[i], i * imageChunkBytes);
+    }
+    this.chunks = [];
+    const blob = await checkedJpeg(bytes, preview);
+    if (!blob) throw invalidImage();
+    return blob;
+  }
+}
+
 export function streamChat(body: ChatRequest, token: string, signal: AbortSignal, progress: ResponseProgress, resumable = false) {
-  return receiveChat(body.requestId, Boolean(body.imageMode), signal, progress, (connection) => request(
-    resumable ? "/v1/chat/stream?grounding=1&resume=1" : "/v1/chat/stream?grounding=1&replaceText=1", {
+  return receiveChat(body.requestId, body.imageMode, signal, progress, (connection) => request(
+    resumable ? "/v1/chat/stream?grounding=1&resume=1&parts=1" : "/v1/chat/stream?grounding=1&replaceText=1&parts=1", {
       method: "POST", headers: { ...bodyHeaders, ...authorize(token), Accept: "text/event-stream" },
       body: JSON.stringify(body), signal: connection,
     }), true);
@@ -229,7 +272,7 @@ export function streamChat(body: ChatRequest, token: string, signal: AbortSignal
 
 export async function resumeChat(requestId: string, token: string, signal: AbortSignal, progress: ResponseProgress, cancelFirst = false) {
   if (cancelFirst) await cancelChat(requestId, token);
-  return receiveChat(requestId, true, signal, progress, (connection) => request(`/v1/chat/stream/${requestId}`, {
+  return receiveChat(requestId, progress.expectImage ? "retry" : "auto", signal, progress, (connection) => request(`/v1/chat/stream/${requestId}`, {
     headers: { ...authorize(token), Accept: "text/event-stream" }, signal: connection,
   }), false);
 }
@@ -250,9 +293,10 @@ export async function cancelChat(requestId: string, token: string) {
 }
 
 async function receiveChat(
-  requestId: string, allowImage: boolean, signal: AbortSignal, progress: ResponseProgress,
+  requestId: string, imageMode: ChatRequest["imageMode"], signal: AbortSignal, progress: ResponseProgress,
   open: (signal: AbortSignal) => Promise<Response>, retryOpen: boolean,
 ) {
+  const allowImage = Boolean(imageMode);
   let controller = new AbortController();
   const cancel = () => controller.abort();
   let timedOut = false;
@@ -287,14 +331,17 @@ async function receiveChat(
     }
     arm(40_000);
     let started = false;
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    let imageBytes = 0;
+    const image = new ImageChunks();
+    let delivered: Blob | undefined;
+    let preview: ImageChunks | undefined;
+    let frame = -1;
     for await (const { event, data } of readEvents(response.body, () => arm(40_000), maxChatEventChars)) {
       let payload;
       try { payload = JSON.parse(data); }
       catch { throw new ApiError("服务返回了无法读取的流式事件。", 502); }
       if (event === "error") {
-        throw new ApiError(typeof payload?.safeMessage === "string" ? payload.safeMessage : "生成失败。", 502, payload?.code, payload?.requestId);
+        throw new ApiError(typeof payload?.safeMessage === "string" ? payload.safeMessage : "生成失败。", 502,
+          payload?.code, payload?.requestId, readReplyUsage(payload?.usage));
       }
       if (event === "start") {
         if (started || payload?.requestId !== requestId) throw new ApiError("回复编号不匹配。", 502);
@@ -304,28 +351,56 @@ async function receiveChat(
           progress.onStatus(payload.phase, allowImage ? readEditState(payload.webImageEdit) : undefined,
             payload.phase === "searching" && payload.replaceText === true);
         }
-        if (event === "delta" && typeof payload?.text === "string") progress.onDelta(payload.text);
-        if (event === "image") {
-          if (!allowImage || payload?.index !== chunks.length || (chunks.length && chunks[chunks.length - 1].length !== imageChunkBytes)) {
-            throw invalidImage();
+        if (event === "delta" && typeof payload?.text === "string") {
+          const part = delivered ? 2 : 0;
+          if (payload.partIndex !== undefined && payload.partIndex !== part) throw invalidImage();
+          progress.onDelta(payload.text, part);
+        }
+        if (event === "image_preview" && allowImage && !image.size && progress.onImagePreview) {
+          // Previews are transient. A late subscriber may join in the middle of a frame.
+          if (!Number.isSafeInteger(payload?.preview) || payload.preview < 0 || payload.preview < frame) continue;
+          if (payload.preview > frame) {
+            frame = payload.preview;
+            preview = new ImageChunks();
           }
-          const chunk = decodeImageChunk(payload.base64);
-          imageBytes += chunk.length;
-          if (!chunk.length || imageBytes > maxInlineImageBytes) throw invalidImage();
-          chunks.push(chunk);
+          if (!preview) continue;
+          try {
+            preview.append(payload.index, payload.base64);
+            if (payload.last === true) {
+              const jpeg = await preview.verifiedJpeg(true);
+              preview = undefined;
+              progress.onImagePreview(jpeg);
+            }
+          } catch { preview = undefined; }
+        }
+        if (event === "image") {
+          preview = undefined;
+          if (!allowImage || delivered) throw invalidImage();
+          image.append(payload?.index, payload?.base64);
+        }
+        if (event === "image_ready") {
+          if (!allowImage || delivered || !image.size || payload?.partIndex !== 1 || payload.imageBytes !== image.size) throw invalidImage();
+          delivered = await image.verifiedJpeg();
+          await progress.onImageReady?.(delivered, readEditState(payload.webImageEdit));
         }
         if (event === "done") {
-          if ((payload?.imageBytes ?? 0) !== imageBytes) throw invalidImage();
+          if ((payload?.imageBytes ?? 0) !== image.size) throw invalidImage();
+          // A retry must not replace a saved image with text, a preview or a truncated result.
+          if (imageMode === "retry" && !delivered) {
+            if (!image.size) throw new ApiError("未收到新的图片。", 502, "IMAGE_MISSING");
+            delivered = await image.verifiedJpeg();
+          }
           return {
             finishReason: payload?.finishReason === "length" ? "length" as const : "stop" as const,
             citations: readCitations(payload?.citations),
             usage: readReplyUsage(payload?.usage),
             webImages: readWebImages(payload?.webImages),
-            webImageEdit: imageBytes ? readEditState(payload?.webImageEdit) : undefined,
+            webImageEdit: image.size ? readEditState(payload?.webImageEdit) : undefined,
             artifacts: readArtifacts(payload?.artifacts),
             searchSuggestionsHtml: typeof payload?.searchSuggestionsHtml === "string" &&
               payload.searchSuggestionsHtml.length <= maxSearchSuggestionsHtml ? payload.searchSuggestionsHtml : undefined,
-            image: imageBytes ? new Blob(chunks, { type: inlineImageMime }) : undefined,
+            image: delivered ?? (image.size ? image.blob() : undefined),
+            followupIncomplete: delivered && payload?.followupIncomplete === true ? true as const : undefined,
           };
         }
       }

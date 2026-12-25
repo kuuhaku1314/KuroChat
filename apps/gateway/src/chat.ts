@@ -3,15 +3,17 @@ import type { ChatEvent, ChatRequest, Usage } from "@kuroneko/protocol";
 import type { Artifact } from "@kuroneko/protocol/artifacts";
 import { knownCitationSite } from "@kuroneko/protocol/citation-sites";
 import { groundingSourceHost } from "@kuroneko/protocol/citations";
-import { attachmentContextUnits, customInstructionsContextUnits, messageContextUnits, textContextLimit } from "@kuroneko/protocol/context-budget";
-import { imageChunkBytes, imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
-import type { WebImageEditRecipe } from "@kuroneko/protocol/web-images";
+import { attachmentContextUnits, customInstructionsContextUnits, messageContextUnits, modelText, textContextLimit } from "@kuroneko/protocol/context-budget";
+import { imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
+import { maxWebImages } from "@kuroneko/protocol/web-images";
 import { stream } from "hono/streaming";
 import { resolveAttachment } from "./attachments.ts";
 import { artifactKey, artifactMetadata, isTextArtifact, readArtifactTexts, saveArtifact } from "./artifacts.ts";
 import { fail, gatewayError } from "./context.ts";
 import type { GatewayContext, GatewayEnv } from "./context.ts";
 import { validInlineImage } from "./inline-image.ts";
+import { generatedImageSource } from "./generated-image-inspection.ts";
+import { deliverImage } from "./image-reply.ts";
 import { editingSource } from "./image-edit.ts";
 import { modelGrant } from "./model-access.ts";
 import { createSandbox, deleteSandbox, retrieveOutputFile, stageArtifact } from "./openai-artifacts.ts";
@@ -20,7 +22,7 @@ import { openAIFetch } from "./openai-relay.ts";
 import { webImageCatalog } from "./web-image-catalog.ts";
 import { createPageTool } from "./page-reader.ts";
 import { ProviderError } from "./provider.ts";
-import type { ChatProvider, ProviderEvent, ProviderImageSource, ResolvedDocument } from "./provider.ts";
+import type { ChatProvider, ProviderEvent, ResolvedDocument } from "./provider.ts";
 import { availableProviders } from "./providers.ts";
 import { googleRefinement } from "./gemini-search-service.ts";
 import { claimChatImage, extendChatReservation, reserve, settle } from "./repository.ts";
@@ -35,6 +37,9 @@ export type ReplyInput = {
   inputBytes: number;
   documents: [string, ResolvedDocument][];
   artifacts?: Artifact[];
+  orderedParts?: boolean;
+  searchImageSlots?: number;
+  generatedImageBudget?: number;
   artifactTextBudget?: number;
   pageTextBudget?: number;
   webImageReadLimit?: number;
@@ -48,7 +53,7 @@ export const generationLimitMs = 150_000;
 const sandboxLimitMs = 120_000;
 
 export async function runReply(
-  env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, artifactTextBudget, pageTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, replaceGroundingText, units }: ReplyInput,
+  env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, orderedParts, searchImageSlots, generatedImageBudget, artifactTextBudget, pageTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, replaceGroundingText, units }: ReplyInput,
   controller: AbortController, emit: (event: ChatEvent) => void | Promise<unknown>, googleHistory?: ChatRequest["googleSearchHistory"],
 ) {
   const messageId = crypto.randomUUID();
@@ -69,6 +74,8 @@ export async function runReply(
   const staged: string[] = [];
   let sandboxId: string | undefined;
   let sandboxTimeout: ReturnType<typeof setTimeout> | undefined;
+  // Keep chat deadlines distinct from timeouts inside a selected tool.
+  let timeoutCode = "GENERATION_TIMEOUT";
   const started = Date.now();
   const timeout = setTimeout(() => controller.abort(new DOMException("Generation timed out", "TimeoutError")), generationLimitMs);
   const { signal } = controller;
@@ -93,19 +100,30 @@ export async function runReply(
     const readLimit = provider.model.webImageReading ? webImageReadLimit ?? 0 : 0;
     const priorFiles = new Map(artifacts?.map((artifact) => [artifact.id, artifact]));
     let contextRoom = artifactTextBudget ?? pageTextBudget ?? attachmentContextUnits;
-    const job = { request, messageId, inputBytes, documents: new Map(documents),
+    let reservedUnits = units;
+    async function extend(extra: number) {
+      signal.throwIfAborted();
+      const ok = await extendChatReservation(db, deviceId, requestId, request.modelKey, reservedUnits, extra,
+        Number(env.GLOBAL_DAILY_UNITS), Date.now());
+      if (ok) reservedUnits += extra;
+      return ok;
+    }
+    const reserveImageTurn = (count: number) => extend(attachmentContextUnits + count * imageContextUnits +
+      2 * (provider.outputBudget?.(request.reasoningEffort) ?? provider.model.maxOutputTokens));
+    const job = { request, messageId, inputBytes, documents: new Map(documents), orderedParts,
+      reserveSearchStep: () => extend(attachmentContextUnits + searchReservationUnits +
+        2 * (provider.outputBudget?.(request.reasoningEffort) ?? provider.model.maxOutputTokens)),
       pageTool: createPageTool(request, pageTextBudget === undefined ? undefined : provider.pageReader, async count => {
         // Reader input varies with page size. Reserve only after selection and settle both models' actual usage.
         const limit = Math.min(12_288, contextRoom);
         if (limit < 512) throw new ProviderError("PAGE_CONTEXT_LIMIT", "本轮剩余上下文不足以阅读网页，请新建对话。");
         const output = provider.outputBudget?.(request.reasoningEffort) ?? provider.model.maxOutputTokens;
         const extra = count * 32_768 + attachmentContextUnits + limit + 2 * output;
-        if (!await extendChatReservation(db, deviceId, requestId, request.modelKey, units,
-          extra, Number(env.GLOBAL_DAILY_UNITS), Date.now())) {
+        if (!await extend(extra)) {
           throw new ProviderError("DAILY_QUOTA", "本次网页阅读所需额度不足，请稍后再试。");
         }
         return limit;
-      }),
+      }, orderedParts),
       refineGoogleSearch: provider.refineGoogleSearch && request.searchMode !== "off" && !retry
         ? googleRefinement(request.messages, googleHistory, provider.refineGoogleSearch) : undefined,
       webImageReadLimit: readLimit, replaceGroundingText,
@@ -116,9 +134,23 @@ export async function runReply(
         if (count * imageContextUnits > contextRoom) {
           throw new ProviderError("WEB_IMAGE_CONTEXT_LIMIT", "这次读取的文件和图片超出上下文上限，请减少图片数量或新建对话。");
         }
-        return extendChatReservation(db, deviceId, requestId, request.modelKey, units,
-          webImageRoundUnits + count * imageContextUnits, Number(env.GLOBAL_DAILY_UNITS), Date.now());
+        return extend(webImageRoundUnits + count * imageContextUnits);
       } : undefined,
+      reserveSearchImageRead: orderedParts && provider.model.webImageReading && searchImageSlots !== undefined
+        ? async (count: number) => {
+          if (!Number.isSafeInteger(count) || count < 1 || count > Math.min(maxWebImages, searchImageSlots) ||
+              count * imageContextUnits > contextRoom) {
+            throw new ProviderError("WEB_IMAGE_CONTEXT_LIMIT", "本轮读图超出上下文上限，请减少图片数量或新建对话。");
+          }
+          return reserveImageTurn(count);
+        } : undefined,
+      reserveGeneratedImageRead: orderedParts && provider.model.vision && provider.model.imageEditing && generatedImageBudget !== undefined
+        ? async () => {
+          if (Math.min(contextRoom, generatedImageBudget) < imageContextUnits) {
+            throw new ProviderError("IMAGE_CONTEXT_LIMIT", "本轮无法再读入成品图，请减少图片或新建对话。");
+          }
+          return reserveImageTurn(1);
+        } : undefined,
       artifacts: priorFiles,
       readArtifactTexts: bucket && artifactTextBudget !== undefined ? async (ids: string[], signal: AbortSignal) => {
         const selected = ids.map(id => priorFiles.get(id));
@@ -134,6 +166,7 @@ export async function runReply(
       } : undefined,
       openSandbox: bucket && key ? async (fileIds: string[]) => {
         signal.throwIfAborted();
+        timeoutCode = "PYTHON_INCOMPLETE";
         sandboxTimeout = setTimeout(() => controller.abort(new DOMException("File processing timed out", "TimeoutError")), sandboxLimitMs);
         sandboxId = await createSandbox(key, fetcher, fileIds);
         return sandboxId;
@@ -149,46 +182,23 @@ export async function runReply(
     const events: Iterable<ProviderEvent> | AsyncIterable<ProviderEvent> = retry
       ? [{ event: "done", data: { finishReason: "stop", usage }, imagePrompt: retry.prompt }]
       : provider.generate(job, signal);
+    let hasText = false;
     for await (const event of events) {
+      if (event.event === "delta" && event.data.text.trim()) hasText = true;
       if (event.event === "done") usage = event.data.usage;
       signal.throwIfAborted();
       if (event.event === "done") {
         if (event.imagePrompt) {
-          if (!request.imageMode || !provider.generateImage) throw new ProviderError("IMAGE_FORBIDDEN", "这台设备未开通生图。");
-          let source: ProviderImageSource | undefined;
-          let webImageEdit: WebImageEditRecipe | null = retry ?? null;
-          if (event.webEditImageNumber !== undefined) {
-            const number = event.webEditImageNumber;
-            const image = job.webImageEditing && Number.isSafeInteger(number) && number >= 1
-              ? request.webImageReferences?.[number - 1] : undefined;
-            if (!image) throw new ProviderError("IMAGE_EDIT_SOURCE_REQUIRED", "所选网页图片不可用，请重新选择。");
-            webImageEdit = { image, prompt: event.imagePrompt };
-          }
-          if (webImageEdit) {
-            source = { type: "webImage", imageUrl: webImageEdit.image.imageUrl };
-          } else if (event.editImage) {
-            source = editingSource(request);
-            if (!source) throw new ProviderError("IMAGE_EDIT_SOURCE_REQUIRED", "找不到要编辑的图片，请重新选择。");
-          }
-          // Android 0.1.14 drops web references when retrying a reply marked as an image.
-          // Keep an unsuccessful edit eligible for an ordinary retry with the original gallery.
-          await emit({ event: "status", data: { phase: webImageEdit ? "reading_web_images" : "image", webImageEdit } });
-          signal.throwIfAborted();
-          if (!await claimChatImage(db, deviceId, requestId, request.modelKey, Date.now(), provider.imageGrant)) {
-            throw new ProviderError("DAILY_IMAGE_QUOTA", "今日生图次数已达上限，或设备的生图权限已变更。");
-          }
-          signal.throwIfAborted();
-          const bytes = await provider.generateImage(event.imagePrompt, signal, source);
-          if (webImageEdit) await emit({ event: "status", data: { phase: "image", webImageEdit } });
-          for (let offset = 0; offset < bytes.length; offset += imageChunkBytes) {
-            signal.throwIfAborted();
-            const chunk = bytes.subarray(offset, offset + imageChunkBytes);
-            await emit({ event: "image", data: { index: offset / imageChunkBytes, base64: btoa(String.fromCharCode(...chunk)) } });
-          }
-          event.data.imageBytes = bytes.length;
-          event.data.webImageEdit = webImageEdit;
+          timeoutCode = "IMAGE_GENERATION_TIMEOUT";
+          await deliverImage({
+            provider, request, messageId, emit, signal, ordered: Boolean(orderedParts), hasText, webImageEditing: job.webImageEditing,
+            claim: () => claimChatImage(db, deviceId, requestId, request.modelKey, Date.now(), provider.imageGrant),
+            reserveReview: extend,
+          }, event);
+          usage = event.data.usage;
         }
         if (bucket && (event.outputFiles?.length || event.inlineArtifacts?.length)) {
+          timeoutCode = "ARTIFACT_DELIVERY_FAILED";
           const saved: Artifact[] = [];
           try {
             for (const file of event.outputFiles ?? []) {
@@ -202,10 +212,14 @@ export async function runReply(
             }
           } catch (error) {
             await Promise.allSettled(saved.map(({ id }) => bucket.delete(artifactKey(deviceId, id))));
+            if (!signal.aborted && !(error instanceof ProviderError)) {
+              throw new ProviderError("ARTIFACT_DELIVERY_FAILED", "没能保存导出文件，请稍后重试。", true);
+            }
             throw error;
           }
           event.data.artifacts = saved;
         }
+        timeoutCode = "GENERATION_TIMEOUT";
         for (const citation of event.data.citations ?? []) {
           const source = event.data.searchSuggestionsHtml ? groundingSourceHost(citation.url, citation.title) : undefined;
           const siteName = citation.siteName ?? knownCitationSite(source ?? new URL(citation.url).hostname) ?? source;
@@ -221,12 +235,15 @@ export async function runReply(
   } catch (cause) {
     if (cause instanceof ProviderError) usage ??= cause.usage;
     const error = signal.reason?.name === "TimeoutError"
-      ? gatewayError(requestId, "GENERATION_TIMEOUT", "生成超时，请重试。", true)
+      ? gatewayError(requestId, timeoutCode, "等待结果超时，请重试。", true)
       : signal.aborted
         ? gatewayError(requestId, "GENERATION_STOPPED", "已停止生成。")
         : cause instanceof ProviderError
           ? gatewayError(requestId, cause.code, cause.message, cause.retryable)
           : gatewayError(requestId, "GENERATION_FAILED", "生成未完成，请重试。", true);
+    // A later tool can fail after a billable chat turn. Never substitute the
+    // initial zero-unit placeholder, an image-only lease or a quota estimate.
+    if (!retry && usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) error.usage = usage;
     if (!settled) await settleUsage();
     await emit({ event: "error", data: error });
   } finally {
@@ -376,7 +393,7 @@ export async function chat(c: GatewayContext) {
   for (const message of request.messages) {
     for (const part of message.parts) {
       if (part.type === "text") {
-        inputBytes += encoder.encode(part.text).byteLength;
+        inputBytes += encoder.encode(modelText(part)).byteLength;
       } else if (part.type === "inlineImage") {
         if (!model.vision) return fail(c, 400, "VISION_UNSUPPORTED", "该模型未开放图片问答。");
         if (!validInlineImage(part.data)) return fail(c, 400, "INVALID_IMAGE", "图片不是有效的 JPEG，或超出了尺寸限制。");
@@ -418,9 +435,14 @@ export async function chat(c: GatewayContext) {
   const initialUnits = textUnits + webImages.catalogUnits + attachmentUnits + artifactUnits + (request.searchMode === "off" ? 0 : searchReservationUnits)
     + (request.imageMode ? imageToolReservationUnits : 0) + (provider.outputBudget?.(request.reasoningEffort) ?? model.maxOutputTokens);
   const otherRounds = provider.additionalReservation?.(request, initialUnits, 0) ?? 0;
+  const orderedParts = c.req.query("parts") === "1";
   const input: ReplyInput = {
     deviceId: device.id, request, inputBytes, documents: [...documents], artifactTextBudget,
-    ...(provider.pageReader && request.searchMode !== "off" ? { pageTextBudget: fileRoom } : {}),
+    ...(orderedParts ? { orderedParts: true } : {}),
+    ...(orderedParts && model.vision && generatedImageSource(request)
+      ? { generatedImageBudget: contextImages < maxContextImages ? fileRoom : 0 } : {}),
+    ...(orderedParts && request.imageSearch && provider.model.webImageReading ? { searchImageSlots: maxContextImages - contextImages } : {}),
+    ...((provider.pageReader || orderedParts && request.imageSearch) && request.searchMode !== "off" ? { pageTextBudget: fileRoom } : {}),
     ...(liveSearch && c.req.query("replaceText") === "1" ? { replaceGroundingText: true } : {}),
     ...(webImages.editing ? { webImageEditing: true } : {}),
     ...(webImages.count ? { webImageReadLimit: webImages.count,
@@ -434,7 +456,7 @@ export async function chat(c: GatewayContext) {
     ? replyStub(c, request.requestId) : undefined;
   if (stub) {
     // Bind retries to the validated client request, before model defaults and attachment budgets are applied.
-    const original = JSON.stringify({ ...parsed.data, googleSearchHistory: undefined });
+    const original = JSON.stringify({ ...parsed.data, googleSearchHistory: undefined, ...(orderedParts ? { orderedParts: true } : {}) });
     const digest = await crypto.subtle.digest("SHA-256", encoder.encode(original));
     return stub.fetch("https://reply.internal/" + request.requestId, {
       method: "POST", headers: { "X-Request-Digest": btoa(String.fromCharCode(...new Uint8Array(digest))) },

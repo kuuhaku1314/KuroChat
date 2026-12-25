@@ -18,6 +18,40 @@ export type SearchResult = {
 };
 export type SearchService = (query: string, kind: SearchKind, signal: AbortSignal) => Promise<SearchResult>;
 
+const incomplete = (usage?: Usage) =>
+  new ProviderError("SEARCH_INCOMPLETE", "搜索服务未返回可用的结果，请重试。", true, usage);
+
+// Failures here belong to the delegated search, even when the chat model and
+// its tools use the same provider. A transport error has no confirmed usage.
+export async function requestSearch<T>(signal: AbortSignal, send: () => Promise<Response>,
+  httpError: (status: number) => ProviderError): Promise<T> {
+  signal.throwIfAborted();
+  try {
+    const response = await send();
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw httpError(response.status);
+    }
+    const result = await response.json<T>();
+    signal.throwIfAborted();
+    if (!result || typeof result !== "object" || Array.isArray(result)) throw incomplete();
+    return result;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof ProviderError) throw error;
+    throw new ProviderError("SEARCH_UNAVAILABLE", "搜索服务暂不可用，请稍后重试。", true);
+  }
+}
+
+// A valid JSON envelope can include usage even when its source list is malformed.
+export function decodeSearchResult(usage: Usage | undefined, decode: () => Omit<SearchResult, "usage">): SearchResult {
+  try { return { ...decode(), usage }; }
+  catch (error) {
+    if (error instanceof ProviderError) throw error;
+    throw incomplete(usage);
+  }
+}
+
 const maxQueryLength = 960;
 export const searchQueryParameters = {
   type: "object", additionalProperties: false, required: ["query"],
@@ -48,9 +82,8 @@ export function createOpenAISearch(apiKey: string, modelId: string, fetcher: typ
   return async (query, kind, signal) => {
     const input = searchQuery({ query });
     if (!input) throw new ProviderError("INVALID_SEARCH_QUERY", "搜索词为空或过长，请缩短后重试。", false, initialUsage);
-    signal.throwIfAborted();
     const images = kind === "images";
-    const response = await fetcher("https://api.openai.com/v1/responses", {
+    const result = await requestSearch<OpenAISearchResponse>(signal, () => fetcher("https://api.openai.com/v1/responses", {
       method: "POST", redirect: "manual", signal, headers: openAIHeaders(apiKey, { contentType: "application/json" }),
       body: JSON.stringify({
         model: modelId, input, store: false, max_output_tokens: 2048, reasoning: { effort: "low" },
@@ -63,41 +96,40 @@ export function createOpenAISearch(apiKey: string, modelId: string, fetcher: typ
         tool_choice: { type: "web_search" },
         include: ["web_search_call.action.sources", ...(images ? ["web_search_call.results"] : [])],
       }),
+    }), status => {
+      const usage = [400, 401, 403, 404, 413, 422, 429].includes(status) ? initialUsage : undefined;
+      if (status === 429) return new ProviderError("SEARCH_RATE_LIMITED", "搜索服务的额度或请求频率受限，请稍后重试。", true, usage);
+      return new ProviderError("SEARCH_UNAVAILABLE", "搜索服务暂不可用，请检查供应商和模型配置。", status >= 500, usage);
     });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      const usage = [400, 401, 403, 404, 413, 422, 429].includes(response.status) ? initialUsage : undefined;
-      if (response.status === 429) throw new ProviderError("SEARCH_RATE_LIMITED", "搜索服务的额度或请求频率受限，请稍后重试。", true, usage);
-      throw new ProviderError("SEARCH_UNAVAILABLE", "搜索服务暂不可用，请检查供应商和模型配置。", response.status >= 500, usage);
-    }
-    const result = await response.json() as OpenAISearchResponse;
-    signal.throwIfAborted();
     const usage = readOpenAIUsage(result.usage);
-    const finishReason = result.status === "incomplete" && result.incomplete_details?.reason === "max_output_tokens" ? "length" : "stop";
-    if ((result.status !== "completed" && finishReason !== "length") || !Array.isArray(result.output) ||
-      !result.output.some(item => item.type === "web_search_call" && (!item.status || item.status === "completed"))) {
-      throw new ProviderError("SEARCH_INCOMPLETE", "搜索服务未完成这次检索，请重试。", true, usage);
-    }
-    const annotations = openAICitations();
-    let text = "";
-    for (const [index, item] of result.output.entries()) {
-      if (item.type !== "message") continue;
-      for (const [part, content] of (item.content ?? []).entries()) {
-        if (content.type !== "output_text" || typeof content.text !== "string") continue;
-        annotations.append(index, part, content.text);
-        text += content.text;
+    return decodeSearchResult(usage, () => {
+      const finishReason = result.status === "incomplete" && result.incomplete_details?.reason === "max_output_tokens" ? "length" : "stop";
+      const searches = Array.isArray(result.output)
+        ? result.output.filter(item => item.type === "web_search_call" && item.status === "completed") : [];
+      if ((result.status !== "completed" && finishReason !== "length") || !result.output || !searches.length) {
+        throw new ProviderError("SEARCH_INCOMPLETE", "搜索服务未完成这次检索，请重试。", true, usage);
       }
-    }
-    let citations = annotations.read(result.output);
-    if (!citations.length) citations = verifiedMarkdownCitations(text, webSearchPages(result.output));
-    const webImages = images ? webSearchImages(result.output) : [];
-    if (images && !webImages.length) {
-      if (!citations.length) citations = webSearchPages(result.output);
-      text = "本次检索没有返回可展示的图片。" + (citations.length ? "可以打开参考来源查看。" : "");
-      citations = citations.map(({ url, title }) => ({ url, title }));
-    } else if (!images && (!text.trim() || !citations.length)) {
-      throw new ProviderError("SEARCH_NO_SOURCES", "搜索服务未返回可核对的答案和来源，请重试。", true, usage);
-    }
-    return { text: text || "找到了这些图片。", citations, webImages, finishReason, usage };
+      const annotations = openAICitations();
+      let text = "";
+      for (const [index, item] of result.output.entries()) {
+        if (item.type !== "message") continue;
+        for (const [part, content] of (item.content ?? []).entries()) {
+          if (content.type !== "output_text" || typeof content.text !== "string") continue;
+          annotations.append(index, part, content.text);
+          text += content.text;
+        }
+      }
+      let citations = annotations.read(result.output);
+      if (!citations.length) citations = verifiedMarkdownCitations(text, webSearchPages(searches));
+      const webImages = images ? webSearchImages(searches) : [];
+      if (images && !webImages.length) {
+        if (!citations.length) citations = webSearchPages(searches);
+        text = "本次检索没有返回可展示的图片。" + (citations.length ? "可以打开参考来源查看。" : "");
+        citations = citations.map(({ url, title }) => ({ url, title }));
+      } else if (!images && (!text.trim() || !citations.length)) {
+        throw new ProviderError("SEARCH_NO_SOURCES", "搜索服务未返回可核对的答案和来源，请重试。", true, usage);
+      }
+      return { text: text || "找到了这些图片。", citations, webImages, finishReason };
+    });
   };
 }

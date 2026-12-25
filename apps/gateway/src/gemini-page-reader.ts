@@ -56,7 +56,8 @@ export function createGeminiPageReader(apiKey: string, model: string, fetcher: t
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       signal.throwIfAborted();
-      throw geminiFailure(response.status, initialUsage);
+      const error = geminiFailure(response.status, initialUsage);
+      throw new ProviderError("PAGE_UNAVAILABLE", error.message, error.retryable, error.usage);
     }
     const result = await response.json<PageResponse>().catch(() => undefined);
     signal.throwIfAborted();

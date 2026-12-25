@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createGeminiProvider } from "../apps/gateway/src/gemini.ts";
-import { googleRefinement } from "../apps/gateway/src/gemini-search-service.ts";
+import { createGeminiSearch, googleRefinement } from "../apps/gateway/src/gemini-search-service.ts";
 import { googleSearchTurnNote } from "@kuroneko/protocol";
+import { initialUsage, ProviderError } from "../apps/gateway/src/provider.ts";
 import { createOpenAISearch } from "../apps/gateway/src/search-service.ts";
 
 const url = "https://example.org/results?page=1#map";
@@ -21,6 +22,53 @@ const geminiStream = parts => new Response("data: " + JSON.stringify({
   candidates: [{ content: { parts }, finishReason: "STOP" }],
   usageMetadata: { promptTokenCount: 6, candidatesTokenCount: 3, totalTokenCount: 9 },
 }) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+
+test("delegated search failures keep their tool identity, confirmed usage and cancellation", async () => {
+  for (const [create, kind] of [
+    [fetcher => createOpenAISearch("fixture", "gpt-6.1-terra", fetcher), "images"],
+    [fetcher => createGeminiSearch("fixture", "gemini-3.1-flash-lite", fetcher), "web"],
+  ]) {
+    const run = (fetcher, signal = AbortSignal.timeout(2000)) => create(fetcher)(subject, kind, signal);
+    for (const [status, code] of [[429, "SEARCH_RATE_LIMITED"], [403, "SEARCH_UNAVAILABLE"], [503, "SEARCH_UNAVAILABLE"]]) {
+      await assert.rejects(run(async () => new Response("private", { status })), error => {
+        assert.ok(error instanceof ProviderError);
+        assert.equal(error.code, code);
+        assert.equal(error.retryable, status !== 403);
+        assert.equal(error.usage, status >= 500 ? undefined : initialUsage);
+        assert.doesNotMatch(error.message, /private/);
+        return true;
+      });
+    }
+    for (const fetcher of [async () => new Response("private"), async () => { throw new TypeError("private"); }]) {
+      await assert.rejects(run(fetcher), { code: "SEARCH_UNAVAILABLE", retryable: true, usage: undefined });
+    }
+    await assert.rejects(run(async () => Response.json(null)), { code: "SEARCH_INCOMPLETE", usage: undefined });
+    const malformed = kind === "images" ? success([nativeSearch, null]) : Response.json({
+      usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 7 },
+      candidates: [{ finishReason: "STOP", content: { parts: [{ text: answer }] }, groundingMetadata: { groundingChunks: [null] } }],
+    });
+    await assert.rejects(run(async () => malformed), { code: "SEARCH_INCOMPLETE", usage: { inputTokens: 11, outputTokens: 7 } });
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    await assert.rejects(run(async () => {
+      controller.abort(reason);
+      throw new TypeError("aborted");
+    }, controller.signal), error => error === reason);
+    await assert.rejects(run(assert.fail, controller.signal), error => error === reason);
+  }
+});
+
+test("a Google search rejected before generation retains the successful planning turn's usage", async () => {
+  const service = createGeminiSearch("fixture", "gemini-3.1-flash-lite", async () => new Response(null, { status: 429 }));
+  const provider = createGeminiProvider("fixture", "gemini-4-hydrogen", async () =>
+    geminiStream([{ functionCall: { name: "request_web_search", args: { query: subject } } }]), {
+    webSearchService: service, groundedSearch: true,
+  });
+  await assert.rejects(Array.fromAsync(provider.generate({
+    request: { messages: [{ role: "user", parts: [{ type: "text", text: subject }] }], searchMode: "auto" },
+    messageId: "reply", inputBytes: 60,
+  }, AbortSignal.timeout(2000))), { code: "SEARCH_RATE_LIMITED", usage: { inputTokens: 6, outputTokens: 3 } });
+});
 
 test("Gemini can refine an earlier grounded result and rejects invalid turn references", async () => {
   const messages = ["第一问", googleSearchTurnNote(1), "第二项呢？"].map((text, index) => ({
@@ -142,6 +190,25 @@ test("delegated web search remains resumable and only registers the configured t
   assert.equal(invocations, 1);
   assert.ok(!turns[0].includes("request_web_search") && turns[1].includes("request_web_search"));
   assert.ok(!turns[1].includes("request_web_image_search"));
+});
+
+test("delegated OpenAI search uses only completed calls for sources and image results", async () => {
+  const search = output => createOpenAISearch("fixture", "gpt-6.1-terra", async () => success(output));
+  const signal = AbortSignal.timeout(1000);
+  const other = "https://example.org/unchecked";
+  for (const status of [undefined, "in_progress", "failed"]) {
+    const unconfirmed = { ...nativeSearch, status, action: { sources: [{ type: "url", url: other }] }, results: [imageResult] };
+    for (const kind of ["web", "images"]) {
+      await assert.rejects(search([unconfirmed, messageItem])(subject, kind, signal), {
+        code: "SEARCH_INCOMPLETE", usage: { inputTokens: 11, outputTokens: 7 },
+      });
+    }
+    const mixed = await search([unconfirmed, nativeSearch])(subject, "images", signal);
+    assert.deepEqual(mixed.webImages, []);
+    assert.deepEqual(mixed.citations.map(c => c.url), [url]);
+    const markdown = { type: "message", content: [{ type: "output_text", text: "[地图](" + other + ")" }] };
+    await assert.rejects(search([nativeSearch, unconfirmed, markdown])(subject, "web", signal), { code: "SEARCH_NO_SOURCES" });
+  }
 });
 
 test("search failures preserve Gemini usage and empty image results cannot claim an image exists", async () => {

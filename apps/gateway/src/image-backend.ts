@@ -16,7 +16,8 @@ export function imageBackend(env: GatewayEnv["Bindings"], chat: ImageGrant, gran
     if (!apiKey || (configured === "native" && env.OPENAI_IMAGE_ENABLED !== "true")) return;
     const model = env.OPENAI_IMAGE_MODEL?.trim() || defaultImageModel;
     const transport = openAIFetch(env);
-    return { grant, generate: (prompt, signal, source) => generateOpenAIImage({ apiKey, model }, prompt, signal, transport, source) };
+    return { grant, generate: (prompt, signal, source, options, preview) =>
+      generateOpenAIImage({ apiKey, model }, prompt, signal, transport, source, options, preview) };
   }
   if (grant === "gemini") {
     const apiKey = env.GEMINI_API_KEY?.trim();

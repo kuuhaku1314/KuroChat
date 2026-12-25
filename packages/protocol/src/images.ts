@@ -5,6 +5,12 @@ export const maxInlineImageSide = 1536;
 export const maxInlineBase64Length = 4 * Math.ceil(maxInlineImageBytes / 3);
 export const inlineImageMime = "image/jpeg";
 export const generatedImageSide = 1024;
+export const imageAspects = ["square", "portrait", "landscape", "phone", "wide"] as const;
+export const imageQualities = ["low", "medium", "high"] as const;
+export type ImageOptions = {
+  aspect: typeof imageAspects[number];
+  quality: typeof imageQualities[number];
+};
 export const maxImagePromptLength = 2_000;
 export const imageChunkBytes = 45 * 1024;
 

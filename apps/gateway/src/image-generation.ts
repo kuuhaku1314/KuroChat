@@ -41,7 +41,8 @@ export async function generateImage(c: GatewayContext) {
   } catch (error) {
     if (deadline.aborted) return fail(c, 502, "IMAGE_GENERATION_TIMEOUT", "等待图片超时，请重试。", true);
     if (error instanceof ProviderError) {
-      const status = error.code === "IMAGE_RATE_LIMITED" ? 429 : error.code === "IMAGE_PROMPT_REJECTED" ? 400 : 502;
+      const rejected = error.code === "IMAGE_PROMPT_REJECTED" || error.code === "IMAGE_CONTENT_REJECTED";
+      const status = error.code === "IMAGE_RATE_LIMITED" ? 429 : rejected ? 400 : 502;
       return fail(c, status, error.code, error.message, error.retryable);
     }
     return fail(c, 502, "IMAGE_PROVIDER_FAILED", "生图连接中断，请稍后重试。", true);

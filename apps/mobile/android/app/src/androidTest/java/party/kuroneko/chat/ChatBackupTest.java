@@ -9,6 +9,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteConstraintException;
 import android.database.sqlite.SQLiteDatabase;
+import android.graphics.Bitmap;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.ByteArrayInputStream;
@@ -17,6 +18,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -82,6 +84,137 @@ public class ChatBackupTest {
         assertEquals("2", value(db, "SELECT COUNT(*) FROM messages"));
     }
 
+    private JSONObject generatedImage() throws Exception {
+        File images = new File(original, "chat-images");
+        assertTrue(images.isDirectory() || images.mkdirs());
+        Bitmap bitmap = Bitmap.createBitmap(864, 1536, Bitmap.Config.ARGB_8888);
+        ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+        assertTrue(bitmap.compress(Bitmap.CompressFormat.JPEG, 85, jpeg));
+        bitmap.recycle();
+        byte[] bytes = jpeg.toByteArray();
+        StringBuilder hash = new StringBuilder();
+        for (byte octet : MessageDigest.getInstance("SHA-256").digest(bytes)) {
+            hash.append(String.format("%02x", octet & 255));
+        }
+        String imageId = UUID.randomUUID().toString();
+        try (FileOutputStream output = new FileOutputStream(new File(images, imageId + ".jpg"))) {
+            output.write(bytes);
+        }
+        return new JSONObject().put("id", imageId).put("name", "壁纸").put("mimeType", "image/jpeg")
+                .put("size", bytes.length).put("sha256", hash.toString());
+    }
+
+    @Test
+    public void backupKeepsImagePositionsAndNormalizesEarlierImages() throws Exception {
+        SQLiteDatabase db = source.getWritableDatabase();
+        addChat(db, SOURCE_CHAT);
+        for (int turn = 0; turn < 2; turn++) {
+            JSONObject image = generatedImage();
+            addMessage(db, SOURCE_CHAT, UUID.randomUUID().toString(), "user", null);
+            String id = UUID.randomUUID().toString();
+            addMessage(db, SOURCE_CHAT, id, "assistant", null);
+            JSONObject details = new JSONObject().put("requestId", UUID.randomUUID().toString());
+            if (turn == 1) details.put("imageAt", 2).put("followupIncomplete", true);
+            db.execSQL("UPDATE messages SET text=?,image_json=?,image_generation=1,details_json=? WHERE id=?",
+                    new Object[]{"图前图后", image.toString(), details.toString(), id});
+        }
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new ChatBackup(source, original, root).exportTo(archive, false);
+        restore(new ChatBackup(target, destination, root), archive.toByteArray());
+        try (Cursor rows = target.getReadableDatabase().rawQuery(
+                "SELECT text,details_json FROM messages WHERE role='assistant' ORDER BY ordinal", null)) {
+            assertTrue(rows.moveToFirst());
+            assertEquals(0, new JSONObject(rows.getString(1)).getInt("imageAt"));
+            assertTrue(rows.moveToNext());
+            assertEquals("图前图后", rows.getString(0));
+            JSONObject details = new JSONObject(rows.getString(1));
+            assertEquals(2, details.getInt("imageAt"));
+            assertTrue(details.getBoolean("followupIncomplete"));
+        }
+    }
+
+    @Test
+    public void deliveredImageRemainsUsableWhenReviewCannotResumeOnAnotherDevice() throws Exception {
+        SQLiteDatabase db = source.getWritableDatabase();
+        addChat(db, SOURCE_CHAT);
+        String pending = UUID.randomUUID().toString();
+        String body = "图前😺图后";
+        String details = new JSONObject().put("imageAt", 4).put("requestId", pending).toString();
+        addMessage(db, SOURCE_CHAT, FIRST_MESSAGE, "user", null);
+        addMessage(db, SOURCE_CHAT, UUID.randomUUID().toString(), "assistant", null);
+        db.execSQL("UPDATE messages SET text=?, image_json=?, image_generation=1, details_json=?, "
+                        + "status='interrupted', error='等待补收', resume_request_id=? WHERE role='assistant'",
+                new Object[]{body, generatedImage().toString(), details, pending});
+
+        SQLiteDatabase restored = target.getWritableDatabase();
+        for (boolean textOnly : new boolean[]{false, true}) {
+            ByteArrayOutputStream archive = new ByteArrayOutputStream();
+            new ChatBackup(source, original, root).exportTo(archive, textOnly);
+            restore(new ChatBackup(target, destination, root), archive.toByteArray());
+            try (Cursor row = restored.rawQuery("SELECT text,status,error,resume_request_id,details_json,image_json,image_generation "
+                    + "FROM messages WHERE role='assistant'", null)) {
+                assertTrue(row.moveToFirst());
+                assertEquals(body, row.getString(0));
+                assertEquals("completed", row.getString(1));
+                assertTrue(row.isNull(2));
+                assertTrue(row.isNull(3));
+                JSONObject meta = new JSONObject(row.getString(4));
+                assertEquals(4, meta.getInt("imageAt"));
+                assertTrue(meta.getBoolean("followupIncomplete"));
+                assertEquals(textOnly, row.isNull(5));
+                assertEquals(textOnly ? 0 : 1, row.getInt(6));
+            }
+            restored.execSQL("DELETE FROM conversations WHERE id=?", new Object[]{SOURCE_CHAT});
+        }
+        assertEquals(pending, value(db, "SELECT resume_request_id FROM messages WHERE status='interrupted' AND error='等待补收'"));
+        assertEquals(details, value(db, "SELECT details_json FROM messages WHERE role='assistant'"));
+    }
+
+    @Test
+    public void onlyOriginalDeliveryMarkersCanCompleteAPendingImage() throws Exception {
+        SQLiteDatabase db = source.getWritableDatabase();
+        addChat(db, SOURCE_CHAT);
+        String body = "😺图后";
+        addImageReply(db, body, "streaming", 0, true, true);
+        addImageReply(db, body, "interrupted", body.length(), true, true);
+        addImageReply(db, body, "interrupted", null, true, true);
+        addImageReply(db, body, "interrupted", 1, true, true); // inside the emoji
+        addImageReply(db, body, "interrupted", -1, true, true);
+        addImageReply(db, body, "interrupted", 100, true, true);
+        addImageReply(db, body, "interrupted", 0, false, true);
+        addImageReply(db, body, "interrupted", 0, true, false);
+        addImageReply(db, body, "failed", 0, true, true);
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new ChatBackup(source, original, root).exportTo(archive, false);
+        restore(new ChatBackup(target, destination, root), archive.toByteArray());
+        try (Cursor rows = target.getReadableDatabase().rawQuery(
+                "SELECT status,error,details_json FROM messages WHERE role='assistant' ORDER BY ordinal", null)) {
+            assertImageReply(rows, "completed", 0);
+            assertImageReply(rows, "completed", body.length());
+            for (int i = 0; i < 6; i++) assertImageReply(rows, "interrupted", 0);
+            assertImageReply(rows, "failed", 0);
+        }
+    }
+
+    private void addImageReply(SQLiteDatabase db, String body, String status, Integer at, boolean pending, boolean saved) throws Exception {
+        addMessage(db, SOURCE_CHAT, UUID.randomUUID().toString(), "user", null);
+        String id = UUID.randomUUID().toString();
+        addMessage(db, SOURCE_CHAT, id, "assistant", null);
+        db.execSQL("UPDATE messages SET text=?, image_json=?, image_generation=1, details_json=?, "
+                        + "status=?, error='未完成', resume_request_id=? WHERE id=?",
+                new Object[]{body, saved ? generatedImage().toString() : null, new JSONObject().put("imageAt", at).toString(),
+                        status, pending ? UUID.randomUUID().toString() : null, id});
+    }
+
+    private static void assertImageReply(Cursor rows, String status, int at) throws Exception {
+        assertTrue(rows.moveToNext());
+        assertEquals(status, rows.getString(0));
+        assertEquals("completed".equals(status), rows.isNull(1));
+        JSONObject meta = new JSONObject(rows.getString(2));
+        assertEquals(at, meta.getInt("imageAt"));
+        assertEquals("completed".equals(status), meta.optBoolean("followupIncomplete"));
+    }
+
     @Test
     public void interruptedEditRetainsOriginalAndPromptBeforeImageIsSaved() throws Exception {
         assertTrue(root.mkdirs());
@@ -114,6 +247,78 @@ public class ChatBackupTest {
         byte[] archive = exportFixture(null);
         restore(new ChatBackup(target, destination, root), archive);
         assertEquals(CUSTOM, value(target.getReadableDatabase(), "SELECT custom_instructions FROM conversations"));
+    }
+
+    @Test
+    public void pinsAndAnswerDetailRoundTripIndependentlyOfLocalPreferences() throws Exception {
+        assertTrue(root.mkdirs());
+        SQLiteDatabase db = source.getWritableDatabase();
+        addChat(db, SOURCE_CHAT);
+        db.execSQL("UPDATE conversations SET answer_detail='brief', pinned_at=1796100999000");
+        addChat(db, LOCAL_CHAT);
+        JSONObject preferences = new JSONObject().put("customInstructions", CUSTOM).put("answerDetail", "detailed");
+        db.execSQL("INSERT INTO settings (key,value) VALUES ('preferences',?)", new Object[]{preferences.toString()});
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new ChatBackup(source, original, root).exportTo(archive, false);
+
+        SQLiteDatabase restored = target.getWritableDatabase();
+        JSONObject local = new JSONObject().put("customInstructions", SNAPSHOT);
+        restored.execSQL("INSERT INTO settings (key,value) VALUES ('preferences',?)", new Object[]{local.toString()});
+        ChatBackup backup = new ChatBackup(target, destination, root);
+        assertTrue(restore(backup, archive.toByteArray()).getBoolean("instructionsRestored"));
+        assertEquals("1", value(restored, "SELECT COUNT(answer_detail) FROM conversations"));
+        assertEquals("brief", value(restored, "SELECT answer_detail FROM conversations WHERE pinned_at=1796100999000"));
+        assertEquals("1", value(restored, "SELECT COUNT(pinned_at) FROM conversations"));
+        JSONObject merged = new JSONObject(value(restored, "SELECT value FROM settings"));
+        assertEquals(SNAPSHOT, merged.getString("customInstructions"));
+        assertEquals("detailed", merged.getString("answerDetail"));
+        merged.put("answerDetail", "brief");
+        restored.execSQL("UPDATE settings SET value=? WHERE key='preferences'", new Object[]{merged.toString()});
+        assertTrue(!restore(backup, archive.toByteArray()).getBoolean("instructionsRestored"));
+        assertEquals("brief", new JSONObject(value(restored, "SELECT value FROM settings")).getString("answerDetail"));
+    }
+
+    @Test
+    public void upgradeFromVersionTwelvePreservesOldChatsWithoutPinOrAnswerDetail() {
+        try (SQLiteDatabase old = context.openOrCreateDatabase(namespace + "-target.db", Context.MODE_PRIVATE, null)) {
+            old.execSQL("CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, model_key TEXT NOT NULL, "
+                    + "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, reasoning_effort TEXT, custom_instructions TEXT)");
+            addChat(old, LOCAL_CHAT);
+            old.execSQL("UPDATE conversations SET custom_instructions=?", new Object[]{SNAPSHOT});
+            old.setVersion(12);
+        }
+        SQLiteDatabase db = target.getWritableDatabase();
+        assertEquals(SNAPSHOT, value(db, "SELECT custom_instructions FROM conversations WHERE answer_detail IS NULL AND pinned_at IS NULL"));
+    }
+
+    @Test
+    public void backupPreservesEscapedSummaryOnlyOnTheFirstQuestion() throws Exception {
+        assertTrue(root.mkdirs());
+        SQLiteDatabase db = source.getWritableDatabase();
+        addChat(db, SOURCE_CHAT);
+        addMessage(db, SOURCE_CHAT, FIRST_MESSAGE, "user", null);
+        addMessage(db, SOURCE_CHAT, UUID.randomUUID().toString(), "assistant", null);
+        String summary = "甲" + new String(new char[2998]) + "乙";
+        JSONObject handoff = new JSONObject().put("title", "原对话").put("summary", summary);
+        String details = new JSONObject().put("handoff", handoff).toString();
+        assertTrue(details.length() > 8192);
+        db.execSQL("UPDATE messages SET details_json=? WHERE id=?", new Object[]{details, FIRST_MESSAGE});
+        ChatBackup backup = new ChatBackup(source, original, root);
+        SQLiteDatabase restored = target.getWritableDatabase();
+        for (boolean textOnly : new boolean[]{false, true}) {
+            ByteArrayOutputStream archive = new ByteArrayOutputStream();
+            backup.exportTo(archive, textOnly);
+            restore(new ChatBackup(target, destination, root), archive.toByteArray());
+            assertEquals(details, value(restored, "SELECT details_json FROM messages WHERE role='user'"));
+            assertEquals("1", value(restored, "SELECT COUNT(details_json) FROM messages"));
+            restored.execSQL("DELETE FROM conversations WHERE id=?", new Object[]{SOURCE_CHAT});
+        }
+        String later = UUID.randomUUID().toString();
+        addMessage(db, SOURCE_CHAT, later, "user", null);
+        addMessage(db, SOURCE_CHAT, UUID.randomUUID().toString(), "assistant", null);
+        String duplicate = new JSONObject().put("handoff", handoff.put("summary", "重复摘要")).toString();
+        db.execSQL("UPDATE messages SET details_json=? WHERE id=?", new Object[]{duplicate, later});
+        assertThrows(ChatBackup.Failure.class, () -> backup.exportTo(new ByteArrayOutputStream(), false));
     }
 
     @Test
@@ -191,6 +396,7 @@ public class ChatBackupTest {
             zip.closeEntry();
         }
         assertEquals(2, restore(new ChatBackup(target, destination, root), archive.toByteArray()).getInt("messages"));
+        assertEquals("0", value(target.getReadableDatabase(), "SELECT COUNT(answer_detail) + COUNT(pinned_at) FROM conversations"));
         assertEquals("0", value(target.getReadableDatabase(), "SELECT COUNT(details_json) + COUNT(finish_reason) FROM messages"));
         assertEquals("0", value(target.getReadableDatabase(), "SELECT SUM(voice_reply) FROM messages"));
     }

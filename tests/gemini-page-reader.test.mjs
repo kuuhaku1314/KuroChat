@@ -66,11 +66,13 @@ test("Gemini page reading preserves cancellation, quota errors and unknown usage
   await assert.rejects(read(() => assert.fail("unexpected fetch"))(urls, question, cancelled.signal), { name: "AbortError" });
   await assert.rejects(read(async () => { throw new TypeError("network error"); })(urls, question, signal),
     { code: "PAGE_UNAVAILABLE", usage: undefined });
-  for (const [status, code] of [[429, "GEMINI_RATE_LIMITED"], [403, "GEMINI_ACCESS_DENIED"], [503, "GEMINI_UNAVAILABLE"]]) {
+  for (const [status, diagnostic] of [[429, /频率/], [403, /权限/], [503, /暂时/]]) {
     const reader = read(async () => new Response("private", { status }));
     await assert.rejects(reader(urls, question, signal), error => {
       assert.ok(error instanceof ProviderError);
-      assert.equal(error.code, code);
+      assert.equal(error.code, "PAGE_UNAVAILABLE");
+      assert.equal(error.retryable, status !== 403);
+      assert.match(error.message, diagnostic);
       assert.equal(error.usage, status < 500 ? initialUsage : undefined);
       assert.doesNotMatch(error.message, /private/);
       return true;

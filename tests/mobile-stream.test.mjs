@@ -1,9 +1,31 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
+import { imageChunkBytes } from "@kuroneko/protocol/images";
 import { ensureDocument, fetchAndroidRelease, fetchArtifact, resumeChat, streamChat, transcribe } from "../apps/mobile/src/api.ts";
+import { generatedMetadata } from "../apps/mobile/src/generated-jpeg.ts";
+import { readReplyDetails, replyDiagnostics } from "../apps/mobile/src/message-details.ts";
 
 globalThis.__GATEWAY__ = "";
 const body = { requestId: "same-request-id" };
+
+test("an image retry cannot replace the original with a text-only completion or a broken JPEG, even on replay", async ({ mock }) => {
+  const signal = new AbortController().signal;
+  let packets;
+  mock.method(globalThis, "fetch", async () => withEvents(...packets));
+  const progress = { expectImage: true, onDelta() {} };
+  for (const start of [
+    () => streamChat({ ...body, imageMode: "retry" }, "token", signal, progress),
+    () => resumeChat(body.requestId, "token", signal, progress),
+  ]) {
+    packets = [["delta", { text: "未能绘制。" }], ["done", { finishReason: "length" }]];
+    await assert.rejects(start(), { code: "IMAGE_MISSING" });
+    packets = [["image", { index: 0, base64: "/9j/2Q==" }], ["done", { imageBytes: 4 }]];
+    await assert.rejects(start(), { code: "IMAGE_INVALID_RESULT" });
+    packets = [["image", imagePacket], ["done", { imageBytes: imageFixture.length }]];
+    assert.equal((await start()).image.size, imageFixture.length);
+  }
+});
 
 function reply() {
   const start = JSON.stringify({ requestId: body.requestId });
@@ -121,7 +143,7 @@ test("live and resumed image edits retain the exact source before completion and
   const first = await streamChat({ ...body, imageMode: "auto" }, "token", signal, progress);
   const replay = await resumeChat(body.requestId, "token", signal, progress);
   assert.deepEqual([first.webImageEdit, replay.webImageEdit, ...phases], Array(4).fill(recipe));
-  assert.deepEqual(calls, [["/v1/chat/stream?grounding=1&replaceText=1", "POST"], ["/v1/chat/stream/" + body.requestId, "GET"]]);
+  assert.deepEqual(calls, [["/v1/chat/stream?grounding=1&replaceText=1&parts=1", "POST"], ["/v1/chat/stream/" + body.requestId, "GET"]]);
   failure = true;
   await assert.rejects(resumeChat(body.requestId, "token", signal, progress), { code: "WEB_IMAGE_UNAVAILABLE" });
   assert.deepEqual(phases.at(-1), recipe);
@@ -227,4 +249,113 @@ test("attachment and voice requests respect user cancellation before and during 
     await assert.rejects(start(source.signal), error => error === reason);
   }
   assert.equal(fetcher.mock.callCount(), 3);
+});
+
+const imageFixture = Buffer.from([255, 216, 255, 192, 0, 11, 8, 6, 0, 3, 96, 1, 1, 17, 0, 255, 217]);
+const imagePacket = { index: 0, base64: imageFixture.toString("base64") };
+const imageReady = { partIndex: 1, imageBytes: imageFixture.length, webImageEdit: null };
+function withEvents(...packets) {
+  const frames = [["start", body], ...packets].map(([event, data]) => "event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
+  return new Response(frames.join(""), { headers: { "Content-Type": "text/event-stream" } });
+}
+
+test("工具失败时直连和补收都保留已知用量，缺失或无效的值不补零", async ({ mock }) => {
+  const requestId = crypto.randomUUID();
+  const usage = { inputTokens: 1729, outputTokens: 65, cachedInputTokens: 1024 };
+  const signal = new AbortController().signal;
+  const error = { code: "IMAGE_PROMPT_REJECTED", requestId, safeMessage: "未生成图片。" };
+  mock.method(globalThis, "fetch", async () => withEvents(["error", error]));
+  for (const send of [() => streamChat(body, "key", signal, {}), () => resumeChat(body.requestId, "key", signal, {})]) {
+    for (const raw of [{ ...usage, hidden: "private" }, undefined, { inputTokens: -3, outputTokens: 3 }]) {
+      error.usage = raw;
+      await assert.rejects(send(), cause => {
+        const details = replyDiagnostics(undefined, undefined, cause);
+        assert.deepEqual(readReplyDetails(JSON.stringify(details)), {
+          code: error.code, requestId, ...(raw?.hidden ? { usage } : {}),
+        });
+        return true;
+      });
+    }
+  }
+});
+
+test("multi-packet JPEG delivery reuses verified dimensions and digest without rereading the Blob", async ({ mock }) => {
+  const jpeg = Buffer.concat([imageFixture.subarray(0, -2), Buffer.alloc(imageChunkBytes, 193), imageFixture.subarray(-2)]);
+  const meta = { dimensions: { width: 864, height: 1536 }, sha256: createHash("sha256").update(jpeg).digest("hex") };
+  const ready = { ...imageReady, imageBytes: jpeg.length };
+  mock.method(globalThis, "fetch", async () => withEvents(
+    ["image_preview", { ...imagePacket, preview: 0, last: true }],
+    ["image", { index: 0, base64: jpeg.subarray(0, imageChunkBytes).toString("base64") }],
+    ["image", { index: 1, base64: jpeg.subarray(imageChunkBytes).toString("base64") }],
+    ["image_ready", ready], ["done", ready]));
+  const reads = mock.method(Blob.prototype, "arrayBuffer");
+  const hashes = mock.method(crypto.subtle, "digest");
+  let readyImage;
+  const result = await streamChat({ ...body, imageMode: "auto" }, "token", AbortSignal.timeout(2000), {
+    onImagePreview() {},
+    async onImageReady(blob) {
+      readyImage = blob;
+      assert.deepEqual(await generatedMetadata(blob), meta);
+    },
+  });
+  assert.equal(result.image, readyImage);
+  assert.deepEqual(await generatedMetadata(result.image), meta);
+  assert.equal(hashes.mock.callCount(), 1);
+  assert.equal(reads.mock.callCount(), 0);
+  assert.deepEqual(await generatedMetadata(new Blob([jpeg])), meta);
+  assert.equal(reads.mock.callCount(), 1);
+});
+
+test("text, preview and delivered image have stable boundaries across live events and replay", async ({ mock }) => {
+  const log = [];
+  const progress = {
+    onDelta(text, part) { log.push([text, part]); },
+    onImagePreview(frame) { log.push(["preview", frame.size]); },
+    async onImageReady(image, edit) {
+      assert.equal(edit, null);
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()), imageFixture);
+      log.push(["ready", image.size]);
+    },
+  };
+  mock.method(globalThis, "fetch", async url => {
+    const resume = !url.includes("?");
+    if (!resume) assert.match(url, /resume=1&parts=1/);
+    return withEvents(["delta", { partIndex: 0, text: "说明" }],
+      ...resume ? [] : [
+        ["image_preview", { ...imagePacket, preview: 0, index: 2, last: true }],
+        ["image_preview", { ...imagePacket, preview: 1, base64: "____", last: true }],
+        ["image_preview", { ...imagePacket, preview: 2, last: true }],
+      ],
+      ["image", imagePacket], ["image_ready", imageReady], ["delta", { partIndex: 2, text: "点评" }],
+      ["done", { ...imageReady, followupIncomplete: true }]);
+  });
+  const signal = AbortSignal.timeout(2000);
+  const live = await streamChat({ ...body, imageMode: "auto" }, "token", signal, progress, true);
+  assert.equal(live.followupIncomplete, true);
+  assert.equal(live.image.size, imageFixture.length);
+  assert.deepEqual(log, [["说明", 0], ["preview", imageFixture.length], ["ready", imageFixture.length], ["点评", 2]]);
+  log.length = 0;
+  await resumeChat(body.requestId, "token", signal, progress);
+  assert.deepEqual(log, [["说明", 0], ["ready", imageFixture.length], ["点评", 2]]);
+});
+
+test("invalid or repeated deliveries never replace a completed image, even if a later part fails", async ({ mock }) => {
+  let packets;
+  let deliveries = 0;
+  const responses = mock.method(globalThis, "fetch", async () => withEvents(...packets));
+  const progress = { onImageReady() { deliveries++; }, onDelta() {} };
+  const run = () => streamChat({ ...body, imageMode: "auto" }, "token", AbortSignal.timeout(2000), progress);
+  for (packets of [
+    [["image_ready", imageReady]], [["delta", { partIndex: 2, text: "后文" }]],
+    [["image", imagePacket], ["image_ready", { ...imageReady, imageBytes: 1 }]],
+    [["image", { index: 0, base64: "/9j/2Q==" }], ["image_ready", { ...imageReady, imageBytes: 4 }]],
+  ]) await assert.rejects(run(), { code: "IMAGE_INVALID_RESULT" });
+  assert.equal(deliveries, 0);
+  packets = [["image", imagePacket], ["image_ready", imageReady], ["image_ready", imageReady]];
+  await assert.rejects(run(), { code: "IMAGE_INVALID_RESULT" });
+  assert.equal(deliveries, 1);
+  packets = [["image", imagePacket], ["image_ready", imageReady], ["error", { code: "GENERATION_TIMEOUT" }]];
+  await assert.rejects(run(), { code: "GENERATION_TIMEOUT" });
+  assert.equal(deliveries, 2);
+  assert.equal(responses.mock.callCount(), 6);
 });

@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { voiceMaxText } from "@kuroneko/protocol/voice";
-import { voiceScript } from "../apps/mobile/src/voice-script.ts";
+import { voiceInput, voiceScript } from "../apps/mobile/src/voice-script.ts";
+import { replyMarkdown } from "../apps/mobile/src/reply-parts.ts";
+import { quoteSource } from "../apps/mobile/src/reply-quote.ts";
+
+test("text-only image backups keep both paragraphs when copying, quoting and reading aloud", () => {
+  const before = "先画一只猫。";
+  const link = "([example.org](https://example.org/pic))";
+  const text = before + "画好了。" + link;
+  const citations = [{ url: "https://example.org/pic", title: "来源", range: { start: text.length - link.length, end: text.length } }];
+  const reply = { role: "assistant", status: "completed", text, voiceReply: true, citations };
+  assert.deepEqual(voiceInput(reply), { text, citations });
+  const restored = { ...reply, details: { imageAt: before.length } };
+  const speech = voiceInput(restored);
+  assert.equal(replyMarkdown(restored), before + "\n\n画好了。");
+  assert.equal(quoteSource(restored), replyMarkdown(restored));
+  assert.equal(voiceScript(speech.text, speech.citations).text, before + "\n画好了。");
+});
 
 test("narration follows visible Markdown and excludes invisible references before applying the speech budget", () => {
   const url = "https://example.org/details?data=" + "a".repeat(voiceMaxText);

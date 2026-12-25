@@ -8,6 +8,7 @@ import { settle } from "./repository.ts";
 
 const replyLifetime = 7 * 86_400_000;
 const inputChunkLength = 32_768;
+const deltaChunkLength = 8_192;
 const encoder = new TextEncoder();
 const heartbeat = encoder.encode(": keep-alive\n\n");
 const zeroUsage = { inputTokens: 0, outputTokens: 0 };
@@ -117,7 +118,14 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
 
   private append(event: ChatEvent) {
     const frame = replyEvent(event);
+    // Previews are replaceable, and a late subscriber may arrive midway through a frame.
+    // Only persist the final image and its position in the conversation.
+    if (event.event === "image_preview") {
+      this.broadcast(encoder.encode(frame));
+      return;
+    }
     this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
+    if (event.event === "image_ready") this.ctx.storage.kv.put("delivered", event.data);
     this.broadcast(encoder.encode(frame));
   }
 
@@ -126,11 +134,19 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
   }
 
   private async finish(state: State, event: ChatEvent<"done" | "error">) {
+    // A worker restart during the optional visual review must not turn the
+    // delivered image into a failed drawing that asks the user to pay again.
+    if (event.event === "error") {
+      const delivered = this.ctx.storage.kv.get<ChatEvent<"image_ready">["data"]>("delivered");
+      if (delivered) event = { event: "done", data: { finishReason: "stop", followupIncomplete: true,
+        imageBytes: delivered.imageBytes, webImageEdit: delivered.webImageEdit } };
+    }
     const frame = replyEvent(event);
     const expiresAt = state.deviceId ? Date.now() + replyLifetime : state.expiresAt;
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
       this.ctx.storage.kv.put("state", { ...state, phase: "finished", expiresAt });
+      this.ctx.storage.kv.delete("delivered");
       this.removeInput();
     });
     this.broadcast(encoder.encode(frame));
@@ -190,7 +206,15 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     let lastDelta = 0;
     const flushDelta = () => {
       if (!delta) return;
-      this.append(delta);
+      // Some providers deliver the entire answer in one event. Bound each
+      // journal entry and keep both halves of a supplementary character together.
+      const { text } = delta.data;
+      for (let start = 0; start < text.length;) {
+        let end = Math.min(text.length, start + deltaChunkLength);
+        if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+        this.append({ ...delta, data: { ...delta.data, text: text.slice(start, end) } });
+        start = end;
+      }
       delta = undefined;
       lastDelta = Date.now();
     };
@@ -205,7 +229,7 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
           if (delta && (delta.data.itemId !== event.data.itemId || delta.data.partIndex !== event.data.partIndex)) flushDelta();
           if (delta) delta.data.text += event.data.text;
           else delta = { ...event, data: { ...event.data } };
-          if (Date.now() - lastDelta >= 75 || delta.data.text.length >= 8_192) flushDelta();
+          if (Date.now() - lastDelta >= 75 || delta.data.text.length >= deltaChunkLength) flushDelta();
           return;
         }
         flushDelta();

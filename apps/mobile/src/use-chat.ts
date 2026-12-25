@@ -1,6 +1,6 @@
 import { App as NativeApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ChatRequest, GatewayConfig, ReasoningEffort } from "@kuroneko/protocol";
 import { deviceTokenSchema, protocolVersion, titleExcerptLength } from "@kuroneko/protocol";
 import { textContextLimit } from "@kuroneko/protocol/context-budget";
@@ -13,10 +13,10 @@ import { documentFiles } from "./documents";
 import type { ChatDocument, PreparedDocument } from "./documents";
 import { imageFiles } from "./images";
 import type { PreparedImage } from "./images";
-import { storage } from "./storage";
-import type { SubmittedDraft } from "./drafts";
+import { drafts, forgetReplacedMedia, queueReplyCheckpoint, storage } from "./storage";
+import { draftKey, modelForDraft, type SubmittedDraft } from "./drafts";
 import { replyDiagnostics } from "./message-details";
-import { forgetVoiceReply } from "./voice-cache";
+import { hasDeliveredImage, replyContextText } from "./reply-parts";
 import { ReplyTextReveal, finishRevealMs } from "./reply-text-reveal";
 
 type Run = {
@@ -47,17 +47,31 @@ function canResume(error: unknown) {
 
 function failRun(run: Run, error: unknown) {
   const reply = run.reply;
+  delete reply.imagePreview;
   const stopped = error instanceof ApiError && error.code === "GENERATION_STOPPED";
   // A lost DELETE response is ambiguous. Replay the original job before reporting a terminal state.
   const pending = !!reply.resumeRequestId && (run.userStopped && run.submitted || canResume(error));
   if (!pending || stopped) {
     reply.resumeRequestId = undefined;
     reply.cancelRequested = undefined;
+    if (hasDeliveredImage(reply)) {
+      reply.status = "completed";
+      reply.error = null;
+      reply.details = { ...reply.details, followupIncomplete: true };
+      return;
+    }
   }
   const interrupted = ["GENERATION_TIMEOUT", "GENERATION_INTERRUPTED", "GEMINI_INCOMPLETE", "OPENAI_INCOMPLETE", "IMAGE_GENERATION_TIMEOUT", "IMAGE_PROVIDER_FAILED"];
   reply.status = stopped || (run.userStopped && !pending) ? "stopped" :
     !pending && error instanceof ApiError && !interrupted.includes(error.code ?? "") ? "failed" : "interrupted";
   reply.error = run.userStopped || stopped ? null : errorText(error);
+}
+
+function finishDetails(reply: Message, requestId: string, usage?: unknown, error?: unknown, followupIncomplete?: true) {
+  reply.details = {
+    ...replyDiagnostics(requestId, usage, error, reply.details?.continued),
+    ...(hasDeliveredImage(reply) ? { imageAt: reply.details?.imageAt, followupIncomplete } : {}),
+  };
 }
 
 export function errorText(error: unknown) {
@@ -153,10 +167,11 @@ export function useChat() {
     clearTimeout(run.checkpoint);
     run.checkpoint = undefined;
     if (!run.persisted) return run.writes;
-    const snapshot = replySnapshot(run.reply);
-    const user = run.attemptUser;
-    run.writes = run.writes.catch(() => undefined).then(() => storage.checkpoint(snapshot, user));
-    return run.writes;
+    return queueReplyCheckpoint(run, () => {
+      if (selected.current !== run.conversationId) return;
+      setMessages(items => items.map(message => message.id === run.reply.id && message.replacing
+        ? { ...message, replacing: undefined } : message));
+    });
   }, []);
 
   const refreshConfig = useEffectEvent(() => {
@@ -185,12 +200,15 @@ export function useChat() {
     };
   }, [flush]);
 
+  const slotKey = draftKey(activeId);
+  const draftSlot = useSyncExternalStore(drafts.subscribe, () => drafts.get(slotKey));
+  useEffect(() => { if (ready) void drafts.load(slotKey); }, [slotKey, ready]);
   const selectedConversation = conversations.find(({ id }) => id === activeId);
   const customInstructions = selectedConversation?.customInstructions ?? preferences.customInstructions;
   const defaultModel = config?.models.find(({ key }) => key === preferences.defaultModelKey)
     ?? config?.models.find(({ key }) => key === config.defaultModelKey) ?? config?.models[0];
   const model = selectedConversation ? config?.models.find(({ key }) => key === selectedConversation.modelKey)
-    : config?.models.find(({ key }) => key === draftModelKey) ?? defaultModel;
+    : modelForDraft(draftSlot.draft, config?.models ?? [], draftModelKey, defaultModel);
   const searchMode = effectiveSearchMode(model, preferences.searchMode);
   const savedEffort = selectedConversation
     ? selectedConversation.reasoningEffort ?? messages[messages.length - 2]?.reasoningEffort
@@ -306,22 +324,13 @@ export function useChat() {
 
   function finishAttempt(run: Run) {
     const previous = run.reply.replacing;
-    if (!previous || run.reply.resumeRequestId) return;
-    if (run.reply.status === "completed") {
-      delete run.reply.replacing;
-      return;
-    }
+    if (!previous || run.reply.resumeRequestId || run.reply.status === "completed") return;
     const reason = run.reply.error ?? "已停止重新发送。";
     run.attemptUser = previous.user;
     run.reply = retainedReply(previous.reply, run.reply, reason);
     if (selected.current === run.conversationId) {
       setMessages(history => history.map(message => message.id === previous.user.id ? previous.user : message));
     }
-  }
-
-  async function cleanReplacedReply(previous: Message, reply: Message) {
-    void forgetVoiceReply(reply.id).catch(() => undefined);
-    if (previous.image && previous.image.id !== reply.image?.id) await imageFiles.remove(previous.image.id);
   }
 
   const resumePending = useEffectEvent(async () => {
@@ -335,7 +344,7 @@ export function useChat() {
       const saved = history.find(({ id }) => id === pending.id);
       if (!saved?.resumeRequestId || current.current || document.hidden || connection !== connecting.current) return;
       // Before separate attempts were stored, a pending web edit kept its old image in the reply row itself.
-      const legacyEdit = !saved.replacing && saved.webImageEdit && saved.image ? saved : undefined;
+      const legacyEdit = !saved.replacing && saved.webImageEdit && saved.image && !hasDeliveredImage(saved) ? saved : undefined;
       const reply: Message = { ...saved, status: "streaming", error: null };
       const run: Run = {
         conversationId: pending.conversationId, reply, controller: new AbortController(), writes: Promise.resolve(),
@@ -346,46 +355,33 @@ export function useChat() {
       setBusyId(run.conversationId);
       setPhase("generating");
       paint(run, true);
-      let reconstructed = "";
       let accepted = false;
       try {
         const sent = recentStop.current;
         const cancelFirst = saved.cancelRequested && (sent?.requestId !== saved.resumeRequestId || !await sent.acknowledged);
-        const { image: jpeg, citations, webImages, webImageEdit, artifacts, usage, finishReason } = await resumeChat(saved.resumeRequestId, token, run.controller.signal, {
-          onStatus(phase, edit) { updatePhase(run, phase, edit); },
-          onDelta(delta) {
-            reconstructed += delta;
-            if (saved.text.startsWith(reconstructed) && reconstructed.length < saved.text.length) return;
-            reply.text = reconstructed;
-            schedulePaint(run);
-            scheduleCheckpoint(run);
-          },
-        }, cancelFirst);
+        const progress = replyProgress(run, false, saved.text);
+        const { image: jpeg, citations, webImages, webImageEdit, artifacts, usage, finishReason, followupIncomplete } =
+          await resumeChat(saved.resumeRequestId, token, run.controller.signal, progress, cancelFirst);
         checkChatAbort(run.controller.signal);
         if (webImageEdit !== undefined) reply.webImageEdit = webImageEdit;
-        if (jpeg) await saveGeneratedImage(run, jpeg);
+        if (jpeg && !hasDeliveredImage(reply)) await saveGeneratedImage(run, jpeg);
         const previousEdit = jpeg && saved.webImageEdit && saved.replacing?.reply.webImageEdit &&
           saved.replacing.user.text === run.attemptUser?.text ? saved.replacing.reply : legacyEdit;
-        reply.text = reconstructed || previousEdit?.text || "";
-        reply.citations = citations.length ? citations : previousEdit?.citations;
+        reply.text = progress.text;
+        reply.citations = citations.length ? citations : undefined;
         reply.webImages = webImages.length ? webImages : previousEdit?.webImages;
         reply.artifacts = artifacts.length ? artifacts : undefined;
         reply.status = "completed";
         reply.finishReason = finishReason;
-        reply.details = replyDiagnostics(saved.resumeRequestId, usage, undefined, saved.details?.continued);
+        finishDetails(reply, saved.resumeRequestId, usage, undefined, followupIncomplete);
         reply.cancelRequested = undefined;
         reply.resumeRequestId = undefined;
         accepted = true;
-        const conversation = conversations.find(({ id }) => id === run.conversationId);
-        const question = history.find(({ role }) => role === "user");
-        if (!previousEdit && conversation && question && conversation.title === initialTitle(question.text) &&
-            !history.some(wasCompletedReply)) {
-          requestTitle(conversation, question.text, reply.text, token);
-        }
       } catch (error) {
-        reply.details = replyDiagnostics(saved.resumeRequestId, undefined, error, saved.details?.continued);
+        finishDetails(reply, saved.resumeRequestId, undefined, error);
         failRun(run, error);
-        if (legacyEdit && !reply.resumeRequestId) {
+        accepted = reply.status === "completed";
+        if (!accepted && legacyEdit && !reply.resumeRequestId) {
           run.reply = { ...retainedReply(legacyEdit, reply, reply.error ?? "已停止重新生成。"), status: "completed",
             resumeRequestId: undefined, cancelRequested: undefined };
         }
@@ -397,9 +393,18 @@ export function useChat() {
         try {
           await flush(run);
           const previous = saved.replacing?.reply ?? legacyEdit;
-          if (accepted && previous) await cleanReplacedReply(previous, reply);
+          if (legacyEdit && (accepted || hasDeliveredImage(reply))) forgetReplacedMedia(legacyEdit, reply);
+          const conversation = conversations.find(({ id }) => id === run.conversationId);
+          const question = history.find(({ role }) => role === "user");
+          if (accepted && !previous && conversation && question && conversation.title === initialTitle(question.text) &&
+              !history.some(wasCompletedReply)) {
+            requestTitle(conversation, question.text, replyContextText(reply), token);
+          }
         }
-        catch { setNotice("本地保存失败，请检查设备存储。"); }
+        catch {
+          nextResumeAt.current = Date.now() + 5_000;
+          setNotice("本地保存失败，请检查设备存储。");
+        }
         current.current = null;
         setBusyId(null);
         setPhase("");
@@ -446,15 +451,58 @@ export function useChat() {
   }
 
   async function saveGeneratedImage(run: Run, jpeg: Blob) {
-    const { signal } = run.controller;
-    checkChatAbort(signal);
     const generated = await imageFiles.putGenerated(jpeg);
-    if (signal.aborted) {
-      await imageFiles.remove(generated.id);
-      checkChatAbort(signal);
-    }
     run.reply.imageGeneration = true;
     run.reply.image = generated;
+    delete run.reply.imagePreview;
+  }
+
+  function replyProgress(run: Run, liveSearch: boolean, savedText = "") {
+    const reply = run.reply;
+    let text = "";
+    return {
+      expectImage: reply.imageGeneration,
+      get text() { return text; },
+      onStatus(phase: string, edit: Message["webImageEdit"], replaceText?: boolean) {
+        if (phase === "searching" && liveSearch) reply.googleSearch = true;
+        if (replaceText && reply.googleSearch) {
+          text = reply.text = "";
+          run.reveal = new ReplyTextReveal();
+          paint(run, true);
+          void flush(run).catch(() => setNotice("本地保存失败，请检查设备存储。"));
+        }
+        updatePhase(run, phase, edit);
+      },
+      onDelta(delta: string, partIndex: 0 | 2) {
+        if (partIndex === 2 && text.length === reply.details?.imageAt) setPhase("generating");
+        text += delta;
+        // A replay starts at the first event. Avoid shrinking an existing answer as it catches up.
+        if (text.length < savedText.length && savedText.startsWith(text)) return;
+        reply.text = text;
+        schedulePaint(run);
+        scheduleCheckpoint(run);
+      },
+      onImagePreview(frame: Blob) {
+        if (hasDeliveredImage(reply) || run.controller.signal.aborted) return;
+        reply.imagePreview = frame;
+        paint(run, true);
+      },
+      async onImageReady(jpeg: Blob, edit: Message["webImageEdit"]) {
+        if (hasDeliveredImage(reply)) {
+          // Same request, same immutable image. Replay only the remaining commentary.
+          if (reply.details?.imageAt !== text.length || !reply.image || !await imageFiles.matchesGenerated(reply.image, jpeg)) {
+            throw new ApiError("补收的图片与本地记录不符。", 502, "IMAGE_REPLAY_MISMATCH");
+          }
+          return;
+        }
+        await saveGeneratedImage(run, jpeg);
+        if (edit !== undefined) reply.webImageEdit = edit;
+        reply.details = { ...reply.details, imageAt: text.length };
+        // Checkpoint the delivered image before waiting for optional commentary.
+        paint(run, true);
+        await flush(run).catch(() => setNotice("暂时无法保存本地记录，请检查设备存储。"));
+      },
+    };
   }
 
   function requestTitle(conversation: Conversation, question: string, reply: string, token: string) {
@@ -499,6 +547,7 @@ export function useChat() {
     const fileOutput = model.fileOutput && !retryImage;
     const image = webImageEditRetry ? undefined : newImage?.image ?? lastUser?.image;
     const document = webImageEditRetry ? undefined : newDocument?.document ?? lastUser?.document;
+    const handoff = lastUser?.details?.handoff ?? (!selectedConversation ? submission?.value.handoff : undefined);
     if (image && !model.vision) {
       setNotice("请先切换到支持图片的模型，或移除待发送图片。");
       return false;
@@ -510,7 +559,8 @@ export function useChat() {
     let context: ReturnType<typeof buildContext>;
     try {
       context = webImageEditRetry ? buildContext([], "重新执行上次的图片编辑。", model) :
-        buildContext(prior, text, model, { image, document, customInstructions, continueIncomplete: continuing, retryImage, searchMode: requestSearchMode });
+        buildContext(prior, text, model, { image, document, customInstructions, handoff,
+          continueIncomplete: continuing, retryImage, searchMode: requestSearchMode });
     } catch (error) {
       setNotice(errorText(error));
       setContextLimited(error instanceof ContextLimitError);
@@ -523,11 +573,15 @@ export function useChat() {
       modelKey: model.key,
       reasoningEffort,
       customInstructions,
+      // An absent snapshot means automatic detail, even after global preferences change.
+      answerDetail: selectedConversation ? selectedConversation.answerDetail : preferences.answerDetail,
+      pinnedAt: selectedConversation?.pinnedAt,
       createdAt: selectedConversation?.createdAt ?? now,
       updatedAt: now,
     };
     const user: Message = lastUser ? { ...lastUser, text, reasoningEffort }
-      : { id: createId(), role: "user", text, image, document, status: "completed", error: null, createdAt: now, reasoningEffort };
+      : { id: createId(), role: "user", text, image, document, status: "completed", error: null, createdAt: now, reasoningEffort,
+        ...(handoff ? { details: { handoff } } : {}) };
     const firstQuestion = messages.find(({ role }) => role === "user")?.text ?? user.text;
     const canAutoTitle = !webImageEditRetry && model.key !== "mock" && conversation.title === initialTitle(firstQuestion) &&
       !messages.some(wasCompletedReply);
@@ -622,7 +676,7 @@ export function useChat() {
       submission?.accepted(conversation.id);
       setConversations((items) => {
         const previous = items.find(({ id }) => id === conversation.id);
-        const updated = previous ? { ...conversation, title: previous.title } : conversation;
+        const updated = previous ? { ...conversation, title: previous.title, pinnedAt: previous.pinnedAt } : conversation;
         return [updated, ...items.filter(({ id }) => id !== conversation.id)];
       });
       const reopened = onScreen !== selection.current && selected.current === conversation.id;
@@ -652,6 +706,7 @@ export function useChat() {
         reasoningEffort,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || undefined,
         customInstructions: webImageEditRetry ? undefined : conversation.customInstructions || undefined,
+        ...(!webImageEditRetry && conversation.answerDetail ? { answerDetail: conversation.answerDetail } : {}),
         ...(webImageEditRetry ? { webImageEditRetry } : {}),
         ...(model.chatImageGeneration ? { imageMode: retryImage ? "retry" : "auto" } : {}),
         ...(editSource === undefined ? {} : { editSource }),
@@ -660,23 +715,8 @@ export function useChat() {
       };
       checkChatAbort(signal);
       run.submitted = true;
-      const { image: jpeg, citations, webImages, webImageEdit, searchSuggestionsHtml, artifacts, usage, finishReason } = await streamChat(body, token, signal, {
-        onStatus(phase, edit, replaceText) {
-          if (phase === "searching" && model.liveSearch) run.reply.googleSearch = true;
-          if (replaceText && run.reply.googleSearch) {
-            run.reply.text = "";
-            run.reveal = new ReplyTextReveal();
-            paint(run, true);
-            void flush(run).catch(() => setNotice("本地保存失败，请检查设备存储。"));
-          }
-          updatePhase(run, phase, edit);
-        },
-        onDelta(delta) {
-          run.reply.text += delta;
-          schedulePaint(run);
-          scheduleCheckpoint(run);
-        },
-      }, resumable);
+      const { image: jpeg, citations, webImages, webImageEdit, searchSuggestionsHtml, artifacts, usage, finishReason, followupIncomplete } =
+        await streamChat(body, token, signal, replyProgress(run, Boolean(model.liveSearch)), resumable);
       if (webImageEdit !== undefined) run.reply.webImageEdit = webImageEdit;
       if (citations.length) run.reply.citations = citations;
       if (artifacts.length) run.reply.artifacts = artifacts;
@@ -684,20 +724,17 @@ export function useChat() {
         run.reply.googleSearch = true;
         run.reply.searchSuggestionsHtml = searchSuggestionsHtml;
       }
-      if (jpeg) await saveGeneratedImage(run, jpeg);
+      if (jpeg && !hasDeliveredImage(run.reply)) await saveGeneratedImage(run, jpeg);
+      delete run.reply.imagePreview;
       checkChatAbort(signal);
       run.reply.webImages = webImages.length ? webImages : webImageEditRetry ? lastReply?.webImages : undefined;
-      if (webImageEditRetry && jpeg) {
-        run.reply.text ||= lastReply?.text ?? "";
-        run.reply.citations ??= lastReply?.citations;
-      }
       run.reply.status = "completed";
-      run.reply.details = replyDiagnostics(requestId, usage, undefined, continuing);
+      finishDetails(run.reply, requestId, usage, undefined, followupIncomplete);
       run.reply.finishReason = finishReason;
       run.reply.resumeRequestId = undefined;
       accepted = true;
     } catch (error) {
-      run.reply.details = replyDiagnostics(requestId, undefined, error, continuing);
+      finishDetails(run.reply, requestId, undefined, error);
       if (error instanceof ContextLimitError || (error instanceof ApiError && ["CONTEXT_LIMIT", "FILE_CONTEXT_LIMIT"].includes(error.code ?? ""))) {
         setContextLimited(true);
         setNotice(errorText(error));
@@ -706,6 +743,7 @@ export function useChat() {
         if (!run.userStopped) setNotice(errorText(error));
       } else {
         failRun(run, error);
+        accepted = run.reply.status === "completed";
         if (error instanceof ApiError && error.status === 401) {
           await storage.unpair().catch(() => undefined);
           setToken(null);
@@ -720,11 +758,11 @@ export function useChat() {
         try {
           await flush(run);
           if (canAutoTitle && accepted) {
-            requestTitle(conversation, user.text, run.reply.googleSearch ? "" : run.reply.text, token);
+            requestTitle(conversation, user.text, run.reply.googleSearch ? "" : replyContextText(run.reply), token);
           }
-          if (lastReply && accepted) await cleanReplacedReply(lastReply, run.reply);
         } catch {
-          setNotice("本地保存失败，请检查设备存储。");
+          nextResumeAt.current = Date.now() + 5_000;
+          setNotice(run.reply.replacing ? "新回复暂未保存，原问答仍在。请检查设备存储。" : "本地保存失败，请检查设备存储。");
         }
         if (draining) await draining;
       } else {
@@ -739,7 +777,8 @@ export function useChat() {
       setPhase("");
     }
     if (!run.persisted) return false;
-    const completedHere = accepted && !run.userStopped && selection.current === onScreen;
+    // Do not overwrite the original recording if the replacement never committed.
+    const completedHere = accepted && !run.reply.replacing && !run.userStopped && selection.current === onScreen;
     return { conversationId: conversation.id, reply: completedHere ? run.reply : undefined };
   }
 
@@ -797,6 +836,7 @@ export function useChat() {
 
   async function chooseModel(key: string) {
     if (selected.current || current.current || !config?.models.some((entry) => entry.key === key)) return;
+    if (draftSlot.draft.handoff) return drafts.selectHandoffModel(key);
     setDraftModelKey(key);
   }
 
@@ -815,6 +855,11 @@ export function useChat() {
     if (!await storage.rename(id, title, expectedTitle)) return;
     setConversations((items) => items.map((item) =>
       item.id === id && (expectedTitle === undefined || item.title === expectedTitle) ? { ...item, title } : item));
+  }
+
+  async function setPinned(id: string, pinned: boolean) {
+    const pinnedAt = await storage.setPinned(id, pinned);
+    setConversations(items => items.map(item => item.id === id ? { ...item, pinnedAt } : item));
   }
 
   async function remove(id: string) {
@@ -855,7 +900,7 @@ export function useChat() {
     ready, startupError, initialize, token, config, connectionError,
     reconnect: () => { if (token) void connect(token); }, pair, disconnect, renameDevice,
     preferences, savePreferences, model, defaultModel, chooseModel, reasoningEffort, chooseReasoning, searchMode, conversations, activeId, messages, loadingHistory,
-    busyId, phase, notice, contextLimited, contextFull, select, send,
-    editLastQuestion: (text: string) => send(text, true, undefined, false, undefined, true), stop, rename, remove, clear, restoreBackup,
+    busyId, phase, notice, contextLimited, contextFull, select, send, slotKey, draftSlot,
+    editLastQuestion: (text: string) => send(text, true, undefined, false, undefined, true), stop, rename, setPinned, remove, clear, restoreBackup,
   };
 }

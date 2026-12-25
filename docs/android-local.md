@@ -51,7 +51,7 @@ Android 将会话、消息和设置保存在 SQLite 中，将图片和文档原�
 构建调试版并连接设备后，在 `apps/mobile/android` 下运行 Gradle Wrapper。测试覆盖聊天备份导入导出等原生功能。
 
 ```sh
-./gradlew connectedDebugAndroidTest
+./gradlew :app:connectedDebugAndroidTest
 ```
 
-Windows PowerShell 使用 `.\gradlew.bat connectedDebugAndroidTest`。测试应用内更新需要已签名的正式版，发行配置和命令见 [Android 签名与发布](android-release.md)。
+Windows PowerShell 使用 `.\gradlew.bat :app:connectedDebugAndroidTest`。测试应用内更新需要已签名的正式版，发行配置和命令见 [Android 签名与发布](android-release.md)。
