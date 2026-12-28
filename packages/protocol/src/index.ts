@@ -243,7 +243,7 @@ export type DeviceUsage = {
 };
 export type ChatEventData = {
   start: { requestId: string; messageId: string; modelKey: string };
-  status: { phase: "thinking" | "searching" | "generating" | "image" | "reviewing_image" | "reading_web_images" | "checking_time" | "calculating" | "processing_file"; webImageEdit?: WebImageEditRecipe | null; replaceText?: true };
+  status: { phase: "thinking" | "searching" | "generating" | "image" | "reviewing_image" | "reading_web_images" | "checking_time" | "calculating" | "processing_file" | "saving_file"; webImageEdit?: WebImageEditRecipe | null; replaceText?: true };
   delta: { itemId: string; partIndex: number; text: string };
   image: { index: number; base64: string };
   image_preview: { preview: number; index: number; base64: string; last: boolean };

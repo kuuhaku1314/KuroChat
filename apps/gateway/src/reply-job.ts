@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { ChatEvent } from "@kuroneko/protocol";
-import { generationLimitMs, replyEvent, reserveReply, runReply } from "./chat.ts";
+import { deltaChunkLength, deltaFrames, replyEvent, reserveReply, runReply } from "./chat.ts";
+import { queueLimitMs, replyLeaseMs, replyWatchdogMs } from "./reply-limits.ts";
 import type { ReplyInput } from "./chat.ts";
 import { gatewayError } from "./context.ts";
 import type { GatewayEnv } from "./context.ts";
@@ -8,7 +9,6 @@ import { settle } from "./repository.ts";
 
 const replyLifetime = 7 * 86_400_000;
 const inputChunkLength = 32_768;
-const deltaChunkLength = 8_192;
 const encoder = new TextEncoder();
 const heartbeat = encoder.encode(": keep-alive\n\n");
 const zeroUsage = { inputTokens: 0, outputTokens: 0 };
@@ -116,7 +116,12 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     }
   }
 
-  private append(event: ChatEvent) {
+  private append(frame: string) {
+    this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
+    this.broadcast(encoder.encode(frame));
+  }
+
+  private publish(event: ChatEvent) {
     const frame = replyEvent(event);
     // Previews are replaceable, and a late subscriber may arrive midway through a frame.
     // Only persist the final image and its position in the conversation.
@@ -124,16 +129,15 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
       this.broadcast(encoder.encode(frame));
       return;
     }
-    this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
     if (event.event === "image_ready") this.ctx.storage.kv.put("delivered", event.data);
-    this.broadcast(encoder.encode(frame));
+    this.append(frame);
   }
 
   private removeInput() {
     for (const [key] of this.ctx.storage.kv.list({ prefix: "in:" })) this.ctx.storage.kv.delete(key);
   }
 
-  private async finish(state: State, event: ChatEvent<"done" | "error">) {
+  private async finish(state: State, event: ChatEvent<"done" | "error">, finalText?: ChatEvent<"delta">) {
     // A worker restart during the optional visual review must not turn the
     // delivered image into a failed drawing that asks the user to pay again.
     if (event.event === "error") {
@@ -141,15 +145,15 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
       if (delivered) event = { event: "done", data: { finishReason: "stop", followupIncomplete: true,
         imageBytes: delivered.imageBytes, webImageEdit: delivered.webImageEdit } };
     }
-    const frame = replyEvent(event);
+    const frames = [...deltaFrames(finalText), replyEvent(event)];
     const expiresAt = state.deviceId ? Date.now() + replyLifetime : state.expiresAt;
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
+      for (const frame of frames) this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
       this.ctx.storage.kv.put("state", { ...state, phase: "finished", expiresAt });
       this.ctx.storage.kv.delete("delivered");
       this.removeInput();
     });
-    this.broadcast(encoder.encode(frame));
+    for (const frame of frames) this.broadcast(encoder.encode(frame));
     for (const client of this.clients) {
       try { client.close(); }
       catch { /* The HTTP subscriber may have disconnected. */ }
@@ -167,7 +171,7 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     }
     if (state?.deviceId) await settle(this.env.DB, state.deviceId, requestId, state.phase === "queued" || state.imageOnly ? zeroUsage : undefined);
     this.sequence = Array.from(this.ctx.storage.kv.list({ prefix: "out:" })).length;
-    await this.finish(state ?? { phase: "queued", requestId, expiresAt: Date.now() + 180_000 }, {
+    await this.finish(state ?? { phase: "queued", requestId, expiresAt: Date.now() + replyLeaseMs }, {
       event: "error", data: gatewayError(requestId, "GENERATION_STOPPED", "已停止生成。"),
     });
   }
@@ -192,7 +196,7 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
       return;
     }
     // Preserve the quota lease if alarm delivery is delayed past the start window.
-    if (Date.now() > state.expiresAt - replyLifetime + 20_000) {
+    if (Date.now() > state.expiresAt - replyLifetime + queueLimitMs) {
       await settle(this.env.DB, state.deviceId!, state.requestId, zeroUsage);
       await this.finish(state, { event: "error", data: gatewayError(state.requestId, "GENERATION_INTERRUPTED", "生成任务未能及时启动，请重试。", true) });
       return;
@@ -206,25 +210,17 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     let lastDelta = 0;
     const flushDelta = () => {
       if (!delta) return;
-      // Some providers deliver the entire answer in one event. Bound each
-      // journal entry and keep both halves of a supplementary character together.
-      const { text } = delta.data;
-      for (let start = 0; start < text.length;) {
-        let end = Math.min(text.length, start + deltaChunkLength);
-        if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-        this.append({ ...delta, data: { ...delta.data, text: text.slice(start, end) } });
-        start = end;
-      }
+      for (const frame of deltaFrames(delta)) this.append(frame);
       delta = undefined;
       lastDelta = Date.now();
     };
     try {
       await this.ctx.storage.transaction(async (txn) => {
         await txn.put("state", { ...state, phase: "running" });
-        await txn.setAlarm(Date.now() + generationLimitMs + 15_000);
+        await txn.setAlarm(Date.now() + replyWatchdogMs);
       });
       this.removeInput();
-      await runReply(this.env, input, controller, (event) => {
+      await runReply(this.env, input, controller, (event, finalText) => {
         if (event.event === "delta") {
           if (delta && (delta.data.itemId !== event.data.itemId || delta.data.partIndex !== event.data.partIndex)) flushDelta();
           if (delta) delta.data.text += event.data.text;
@@ -233,8 +229,8 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
           return;
         }
         flushDelta();
-        if (event.event === "done" || event.event === "error") return this.finish(state, event);
-        this.append(event);
+        if (event.event === "done" || event.event === "error") return this.finish(state, event, finalText);
+        this.publish(event);
       });
     } finally {
       this.generation = undefined;

@@ -190,6 +190,10 @@ OpenAI 在使用代码执行时建立 1 GB 容器，网关取回输出文件后�
 
 文件产物在私有 R2 桶 `ARTIFACTS` 保存 7 天，每轮最多 3 份，每份最多 4 MiB。下载使用设备凭证，请求 `GET /v1/artifacts/:id`。在同一会话可以继续处理最近的 4 份导出文件。例如先让模型生成一个 CSV，然后要求「从刚才的 CSV 删除第二条数据记录，给我新版」。[产物格式与限额](../packages/protocol/src/artifacts.ts)
 
+一轮对话可包含多次模型调用，生成阶段最长 10 分钟。连续 270 秒未收到模型输出或工具进展时，网关会停止等待。手机连接的保活包不延长这个时间。模型完成后，网关另留 2 分钟取回并保存文件。取回文件时按数据传输进度计时，短暂断连时只重试读取同一份成品，最多重试一次。所有文件写入成功后，网关才发布导出说明和下载卡片。支持补收的会话会将两者一起保存，重连时无需再次执行代码。[计时设置](../apps/gateway/src/reply-limits.ts) · [文件交付](../apps/gateway/src/artifact-delivery.ts)
+
+使用 Vercel 中转时，先部署仓库中的 `deploy/vercel`，再升级网关。中转函数单次调用上限配置为 300 秒。沙箱含有输入文件时，网关先通过[容器文件详情](https://developers.openai.com/api/reference/resources/containers/subresources/files/methods/retrieve/)核对文件来源，只将助手生成的文件作为成品提供下载。
+
 ## OpenAI 图片生成
 
 开启 `OPENAI_IMAGE_ENABLED` 后，App 可直接发送「画一只在键盘上睡觉的黑猫」。默认使用 GPT Image 2.6 Flare。聊天模型根据需求选择方形、竖版、横版、手机壁纸或宽屏，以及低、中、高三档质量。支持流式生成时最多请求两帧预览，模型也可能直接返回成品。预览和较高质量可能增加供应商费用。每次生图或编辑占一次图片额度，调用后取消也会计数。独立联调接口 `POST /v1/images/generate` 仍使用默认方图。[图像生成实现](../apps/gateway/src/openai-image.ts) · [OpenAI 流式生图文档](https://developers.openai.com/api/docs/guides/image-generation#streaming)

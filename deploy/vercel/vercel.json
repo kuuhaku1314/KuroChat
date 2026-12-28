@@ -5,7 +5,7 @@
   "fluid": true,
   "functions": {
     "api/openai-responses.js": {
-      "maxDuration": 180,
+      "maxDuration": 300,
       "supportsCancellation": true
     }
   }

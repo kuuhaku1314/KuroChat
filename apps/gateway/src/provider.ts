@@ -21,10 +21,14 @@ export type InlineArtifact = { name: string; bytes: Uint8Array };
 export type ProviderImageSource = InlineImage | { type: "webImage"; imageUrl: string };
 export type ProviderEvent = ChatEvent<"status" | "delta"> | (ChatEvent<"done"> & {
   imagePlan?: ImagePlan;
+  /** Internal only. Publish this text once all attachments are available to the device. */
+  artifactText?: string;
   imagePrompt?: string; editImage?: boolean; webEditImageNumber?: number; outputFiles?: OutputFile[]; inlineArtifacts?: InlineArtifact[];
 });
 export type ProviderInput = {
   request: ChatRequest;
+  /** Parsed upstream activity, including results deliberately withheld until delivery. */
+  onProgress?(stage?: "python"): void;
   /** Internal, single-pass handoff. Keep tool definitions for cache locality but never dispatch a tool. */
   summaryOutputTokens?: number;
   orderedParts?: boolean;

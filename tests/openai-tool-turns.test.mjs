@@ -218,11 +218,52 @@ test("native search collects evidence before opening an export sandbox and prese
   assert.equal(requests[3].tools[0].type, "code_interpreter");
   assert.match(JSON.stringify(requests[0].input), /私密背景/);
   assert.doesNotMatch(JSON.stringify(requests[3].input), /私密背景/);
-  assert.deepEqual(events.filter(e => e.event === "delta").map(e => e.data.text), ["已导出"]);
+  assert.ok(!events.some(e => e.event === "delta"));
   const last = events.at(-1);
+  assert.equal(last.artifactText, "已导出");
+  assert.ok(!("artifactText" in last.data));
   assert.equal(last.outputFiles[0].name, "result.csv");
   assert.deepEqual(last.data.citations.map(c => c.url), [url]);
   assert.deepEqual(last.data.usage, { inputTokens: 32, outputTokens: 8 });
+});
+
+test("only upstream work renews the reply clock while sandbox text is withheld", async () => {
+  const output = [
+    { type: "code_interpreter_call", container_id: "cntr_test", status: "completed" },
+    { type: "message", content: [{ type: "output_text", annotations: [
+      { type: "container_file_citation", filename: "report.pdf", file_id: "cfile_1", container_id: "cntr_test" },
+    ] }] },
+  ];
+  const frames = [
+    { type: "response.in_progress" }, { type: "response.code_interpreter_call_code.delta", delta: "print(1)" },
+    { type: "response.code_interpreter_call.interpreting" }, { type: "response.output_text.delta", delta: "已导出" },
+    { type: "response.completed", response: { output, usage: { input_tokens: 14, output_tokens: 5 } } },
+  ];
+  const response = new Response(frames.map(e => ": keep-alive\n\ndata: " + JSON.stringify(e) + "\n\n").join(""),
+    { headers: { "content-type": "text/event-stream" } });
+  const { run } = simulate([stream([call("request_python", { file_numbers: [], export_file: true })]), response]);
+  let progress = 0;
+  const events = await run({ onProgress() { progress++; }, openSandbox: async () => "cntr_test" });
+  assert.equal(progress, 5); // initial routing completion plus four work events
+  assert.equal(events.at(-1).artifactText, "已导出");
+  assert.ok(!events.some(e => e.event === "delta"));
+});
+
+test("a sandbox link stays available to the gateway without offering an unusable link to the user", async () => {
+  const file = { type: "container_file_citation", filename: "报告 (2).pdf", file_id: "cfile_1", container_id: "cntr_1" };
+  const web = "[相关资料](https://example.org/mnt/data/reference.pdf?example=sandbox:/mnt/data/test)";
+  const text = "已整理成四页。\n\n📄 **[点击下载报告](sandbox:/mnt/data/报告%20(2).pdf)**\n\n" + web;
+  const { run } = simulate([
+    stream([call("request_python", { file_numbers: [], export_file: true })], "我来整理。"),
+    stream([{ type: "code_interpreter_call", container_id: file.container_id, status: "completed" },
+      { type: "message", content: [{ type: "output_text", text, annotations: [file] }] }], text),
+  ]);
+  const events = await run({ openSandbox: async () => file.container_id });
+  assert.deepEqual(events.filter(e => e.event === "delta").map(e => e.data.text), ["我来整理。"]);
+  const done = events.at(-1);
+  assert.deepEqual(done.outputFiles, [{ name: file.filename, containerId: file.container_id, fileId: file.file_id }]);
+  assert.equal(done.artifactText, "已整理成四页。\n\n📄 **见下方文件卡片**\n\n" + web);
+  assert.doesNotMatch(JSON.stringify(done.data), /sandbox|cfile|已整理/);
 });
 
 test("OpenAI checks the last Python attempt in the selected container before publishing any result", async () => {

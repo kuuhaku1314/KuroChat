@@ -2,7 +2,7 @@ import type { Model } from "@kuroneko/protocol";
 import type { Citation } from "@kuroneko/protocol/citations";
 import {
   AlertCircle, ArrowDown, Calculator, CalendarDays,
-  Clock, Compass, CornerDownRight, Ellipsis, Globe2, Lightbulb, Palette, PenLine, RotateCcw,
+  Clock, Compass, CornerDownRight, Ellipsis, FileText, Globe2, Lightbulb, Palette, PenLine, RotateCcw,
   Sparkles, Volume2,
 } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -42,19 +42,13 @@ function GoogleSearchSuggestions({ html }: { html: string }) {
   />;
 }
 
+const phaseIcons = {
+  think: Sparkles, search: Globe2, image: Palette, time: Clock, calc: Calculator, reply: PenLine, file: FileText,
+};
+
 function PhasePill({ phase }: { phase: string }) {
   const info = phaseMeta[phase] ?? { text: "正在连接助手…", icon: "think" as const };
-  const Icon = info.icon === "search"
-    ? Globe2
-    : info.icon === "image"
-      ? Palette
-      : info.icon === "time"
-        ? Clock
-        : info.icon === "calc"
-          ? Calculator
-          : info.icon === "reply"
-            ? PenLine
-            : Sparkles;
+  const Icon = phaseIcons[info.icon];
   return (
     <div className="phase-pill" role="status">
       <Icon size={14} strokeWidth={2} className="phase-icon" aria-hidden="true" />
@@ -387,7 +381,7 @@ export function ChatContent({
               const readable = showActions && !voiceReply && canReadReply(message);
               const showPhase = streaming && !message.cancelRequested && (message.image
                 ? phase === "reviewing_image" && message.details?.imageAt === message.text.length
-                : !message.text || ["searching", "image", "reading_web_images", "checking_time", "calculating", "processing_file"].includes(phase));
+                : !message.text || ["searching", "image", "reading_web_images", "checking_time", "calculating", "processing_file", "saving_file"].includes(phase));
 
               return (
                 <article className="reply" id={`message-${message.id}`} key={message.id} aria-label="KuroChat 回复">

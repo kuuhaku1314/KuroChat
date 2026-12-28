@@ -135,6 +135,7 @@ test("Vercel streams Responses and forwards files, audio, and images with separa
   assert.equal(requests.mock.callCount(), 16);
   for (const [method, path] of [
     ["POST", "/v1/images/edits"], ["POST", "/v1/containers"],
+    ["GET", "/v1/containers/cntr_fixture/files/cfile_fixture"],
     ["GET", "/v1/containers/cntr_fixture/files/cfile_fixture/content"], ["DELETE", "/v1/containers/cntr_fixture"],
   ]) {
     const response = await relay(`https://api.openai.com${path}`, {

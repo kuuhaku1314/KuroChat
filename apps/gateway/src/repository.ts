@@ -20,9 +20,10 @@ type Reservation = {
   units: number;
   globalUnits: number;
   now: number;
+  leaseMs?: number;
 };
 
-const leaseMs = 180_000;
+const defaultLeaseMs = 180_000;
 export const dailyImagesPerDevice = 100;
 const dailyImagesGlobal = 300;
 const dailyVoicePerDevice = 100;
@@ -122,7 +123,7 @@ export async function reserve(db: D1Database, request: Reservation) {
         AND (SELECT COUNT(*) FROM requests WHERE day_utc = ? AND is_voice = 1) < ?
       ))
     ON CONFLICT (device_id, request_id) DO NOTHING
-  `).bind(requestId, modelKey, day, units, now + leaseMs, now, kind, kind === "image" ? day : null, Number(voice),
+  `).bind(requestId, modelKey, day, units, now + (request.leaseMs ?? defaultLeaseMs), now, kind, kind === "image" ? day : null, Number(voice),
     deviceId, grant, capabilityGrant, now, isTitle, units, day, day, units, globalUnits,
     kind, day, dailyImagesPerDevice, day, dailyImagesGlobal, Number(voice), day, dailyVoicePerDevice, day, dailyVoiceGlobal).run();
   if (inserted.meta.changes) return "reserved";

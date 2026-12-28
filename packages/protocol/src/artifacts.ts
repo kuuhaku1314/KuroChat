@@ -14,6 +14,14 @@ export const artifactLifetimeMs = 7 * 86_400_000;
 export type ArtifactMime = typeof artifactTypes[keyof typeof artifactTypes];
 export type Artifact = { id: string; name: string; mimeType: ArtifactMime; size: number; expiresAt: number };
 
+export const containerFileName = /^cfile_[\da-z_-]+\.[a-z0-9]+$/i;
+
+export function exportName(name: string, number?: number) {
+  if (!containerFileName.test(name)) return name;
+  const description = artifactMime(name)?.startsWith("image/") ? "导出图片" : "导出文件";
+  return description + (number ? " " + number : "") + name.slice(name.lastIndexOf("."));
+}
+
 export function artifactMime(name: string): ArtifactMime | undefined {
   const dot = name.lastIndexOf(".");
   const extension = dot > 0 ? name.slice(dot + 1).toLowerCase() : undefined;

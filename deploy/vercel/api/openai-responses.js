@@ -12,7 +12,7 @@ const postTypes = new Map([
   ["/v1/audio/speech", "application/json"],
 ]);
 const maxPayloadBytes = 4_500_000;
-const containerFileContent = /^\/v1\/containers\/(?:cntr|container)_[A-Za-z0-9_-]{1,120}\/files\/cfile_[A-Za-z0-9_-]{1,120}\/content$/;
+const containerFile = /^\/v1\/containers\/(?:cntr|container)_[A-Za-z0-9_-]{1,120}\/files\/cfile_[A-Za-z0-9_-]{1,120}(?:\/content)?$/;
 const deletableResource = /^\/v1\/(?:files\/file-|containers\/(?:cntr|container)_)[A-Za-z0-9_-]{1,120}$/;
 
 function digest(value) {
@@ -60,7 +60,7 @@ export default {
       const type = contentType?.split(";", 1)[0].trim().toLowerCase();
       if (type !== expectedType || !request.body) return new Response(null, { status: 415 });
       headers.set("Content-Type", contentType);
-    } else if (request.method === "GET" ? !containerFileContent.test(path) : !deletableResource.test(path)) {
+    } else if (request.method === "GET" ? !containerFile.test(path) : !deletableResource.test(path)) {
       return new Response(null, { status: 404 });
     }
     const accept = request.headers.get("Accept");

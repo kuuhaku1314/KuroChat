@@ -111,8 +111,54 @@ test("Gemini can read a page, calculate, run Python and export Markdown without 
   }, { vision: true, search: true, image, codeExecution: true });
   const done = events.at(-1);
   assert.equal(done.inlineArtifacts[0].name, "客流.md");
+  assert.equal(done.artifactText, "平均客流 56。");
+  assert.ok(!events.some(e => e.event === "delta"));
   assert.equal(done.data.citations[0].url, page);
   assert.deepEqual(done.data.usage, { inputTokens: 38, outputTokens: 16 });
+});
+
+test("Gemini defers Markdown confirmations on either side of the file call and leaves regular answers live", async () => {
+  const job = turn("整理成 Markdown", { fileOutput: true });
+  const options = { codeExecution: true };
+  const markdown = "# 文件原文\n\n[报告](/mnt/data/source.pdf)";
+  const save = call("save_markdown", { filename: "文件.md", markdown });
+  const reply = { text: "已整理。[下载](/mnt/data/文件.md)" };
+  for (const parts of [[save], [reply, save], [save, reply]]) {
+    const events = await run(job, () => stream(...parts), options);
+    assert.ok(!events.some(e => e.event === "delta"));
+    const done = events.at(-1);
+    assert.equal(done.artifactText, parts.length === 1 ? "已生成 Markdown 文件。" : "已整理。见下方文件卡片");
+    assert.equal(new TextDecoder().decode(done.inlineArtifacts[0].bytes), markdown);
+    assert.ok(!("artifactText" in done.data));
+  }
+  const plain = await run(job, () => stream({ text: "请提供原文。" }), options);
+  assert.equal(plain.find(e => e.event === "delta").data.text, "请提供原文。");
+  assert.equal(plain.at(-1).artifactText, undefined);
+
+  const invalid = createGeminiProvider("fixture", "gemini-4-hydrogen", async () =>
+    stream(reply, call("save_markdown", { filename: "", markdown })), options);
+  const received = [];
+  await assert.rejects(async () => {
+    for await (const event of invalid.generate(job, AbortSignal.timeout(2000))) received.push(event);
+  }, { code: "GEMINI_MARKDOWN_INVALID" });
+  assert.ok(received.every(event => event.event === "status"));
+});
+
+test("Gemini defers chart text and never duplicates a prefix emitted before the file call", async () => {
+  const job = turn("绘制趋势图", { fileOutput: true });
+  const frames = [[{ text: "我会比较各月的数据。" }], [call("request_python", {})]];
+  const planning = frames.map((parts, index) => "data: " + JSON.stringify({
+    candidates: [{ content: { parts }, ...(index ? { finishReason: "STOP" } : {}) }],
+  }) + "\n\n").join("");
+  const events = await run(job, (_, pass) => !pass
+    ? new Response(planning, { headers: { "Content-Type": "text/event-stream" } })
+    : stream({ codeExecutionResult: { outcome: "OUTCOME_OK" } },
+      { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } },
+      { text: "趋势向上。![趋势图](sandbox:/mnt/data/trend.png)" }), { codeExecution: true });
+  assert.deepEqual(events.filter(e => e.event === "delta").map(e => e.data.text), ["我会比较各月的数据。"]);
+  const done = events.at(-1);
+  assert.equal(done.inlineArtifacts[0].name, "图表-1.png");
+  assert.equal(done.artifactText, "趋势向上。见下方文件卡片");
 });
 
 test("Gemini does not expose failed Python output or bill another attempt when an execution was reported", async () => {

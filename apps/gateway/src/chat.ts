@@ -8,7 +8,8 @@ import { imageContextUnits, maxContextImages } from "@kuroneko/protocol/images";
 import { maxWebImages } from "@kuroneko/protocol/web-images";
 import { stream } from "hono/streaming";
 import { resolveAttachment } from "./attachments.ts";
-import { artifactKey, artifactMetadata, isTextArtifact, readArtifactTexts, saveArtifact } from "./artifacts.ts";
+import { artifactMetadata, isTextArtifact, readArtifactTexts } from "./artifacts.ts";
+import { deliverArtifacts } from "./artifact-delivery.ts";
 import { fail, gatewayError } from "./context.ts";
 import type { GatewayContext, GatewayEnv } from "./context.ts";
 import { validInlineImage } from "./inline-image.ts";
@@ -16,7 +17,7 @@ import { generatedImageSource } from "./generated-image-inspection.ts";
 import { deliverImage } from "./image-reply.ts";
 import { editingSource } from "./image-edit.ts";
 import { modelGrant } from "./model-access.ts";
-import { createSandbox, deleteSandbox, retrieveOutputFile, stageArtifact } from "./openai-artifacts.ts";
+import { createSandbox, deleteSandbox, stageArtifact } from "./openai-artifacts.ts";
 import { createOpenAIFiles } from "./openai-files.ts";
 import { openAIFetch } from "./openai-relay.ts";
 import { webImageCatalog } from "./web-image-catalog.ts";
@@ -26,6 +27,7 @@ import type { ChatProvider, ProviderEvent, ResolvedDocument } from "./provider.t
 import { availableProviders } from "./providers.ts";
 import { googleRefinement } from "./gemini-search-service.ts";
 import { claimChatImage, extendChatReservation, reserve, settle } from "./repository.ts";
+import { deliveryLimitMs, generationIdleMs, generationLimitMs, idleTimer, replyLeaseMs } from "./reply-limits.ts";
 
 const encoder = new TextEncoder();
 const searchReservationUnits = 8_192;
@@ -49,12 +51,12 @@ export type ReplyInput = {
   units: number;
 };
 
-export const generationLimitMs = 150_000;
-const sandboxLimitMs = 120_000;
+// The successful export text and download cards form a single journal commit.
+type EmitReply = (event: ChatEvent, finalText?: ChatEvent<"delta">) => void | Promise<unknown>;
 
 export async function runReply(
   env: GatewayEnv["Bindings"], { deviceId, request, inputBytes, documents, artifacts, orderedParts, searchImageSlots, generatedImageBudget, artifactTextBudget, pageTextBudget, webImageReadLimit, webImageRoundUnits, webImageEditing, replaceGroundingText, units }: ReplyInput,
-  controller: AbortController, emit: (event: ChatEvent) => void | Promise<unknown>, googleHistory?: ChatRequest["googleSearchHistory"],
+  controller: AbortController, emit: EmitReply, googleHistory?: ChatRequest["googleSearchHistory"],
 ) {
   const messageId = crypto.randomUUID();
   const requestId = request.requestId;
@@ -73,11 +75,13 @@ export async function runReply(
   }
   const staged: string[] = [];
   let sandboxId: string | undefined;
-  let sandboxTimeout: ReturnType<typeof setTimeout> | undefined;
+  let hasSandboxInputs = false;
   // Keep chat deadlines distinct from timeouts inside a selected tool.
   let timeoutCode = "GENERATION_TIMEOUT";
   const started = Date.now();
-  const timeout = setTimeout(() => controller.abort(new DOMException("Generation timed out", "TimeoutError")), generationLimitMs);
+  const expire = () => controller.abort(new DOMException("Reply timed out", "TimeoutError"));
+  let timeout = setTimeout(expire, generationLimitMs);
+  const idle = idleTimer(generationIdleMs, expire);
   const { signal } = controller;
   try {
     await emit({ event: "start", data: { requestId, messageId, modelKey: request.modelKey } });
@@ -111,6 +115,10 @@ export async function runReply(
     const reserveImageTurn = (count: number) => extend(attachmentContextUnits + count * imageContextUnits +
       2 * (provider.outputBudget?.(request.reasoningEffort) ?? provider.model.maxOutputTokens));
     const job = { request, messageId, inputBytes, documents: new Map(documents), orderedParts,
+      onProgress(stage?: "python") {
+        if (stage === "python") timeoutCode = "PYTHON_INCOMPLETE";
+        idle.progress();
+      },
       reserveSearchStep: () => extend(attachmentContextUnits + searchReservationUnits +
         2 * (provider.outputBudget?.(request.reasoningEffort) ?? provider.model.maxOutputTokens)),
       pageTool: createPageTool(request, pageTextBudget === undefined ? undefined : provider.pageReader, async count => {
@@ -166,9 +174,11 @@ export async function runReply(
       } : undefined,
       openSandbox: bucket && key ? async (fileIds: string[]) => {
         signal.throwIfAborted();
+        sandboxId = await createSandbox(key, fetcher, fileIds, signal);
+        signal.throwIfAborted();
+        hasSandboxInputs = fileIds.length > 0;
         timeoutCode = "PYTHON_INCOMPLETE";
-        sandboxTimeout = setTimeout(() => controller.abort(new DOMException("File processing timed out", "TimeoutError")), sandboxLimitMs);
-        sandboxId = await createSandbox(key, fetcher, fileIds);
+        idle.progress();
         return sandboxId;
       } : undefined,
     };
@@ -184,40 +194,38 @@ export async function runReply(
       : provider.generate(job, signal);
     let hasText = false;
     for await (const event of events) {
+      idle.progress();
       if (event.event === "delta" && event.data.text.trim()) hasText = true;
       if (event.event === "done") usage = event.data.usage;
       signal.throwIfAborted();
       if (event.event === "done") {
+        let finalText: ChatEvent<"delta"> | undefined;
         if (event.imagePrompt) {
           timeoutCode = "IMAGE_GENERATION_TIMEOUT";
           await deliverImage({
-            provider, request, messageId, emit, signal, ordered: Boolean(orderedParts), hasText, webImageEditing: job.webImageEditing,
+            provider, request, messageId, signal, ordered: Boolean(orderedParts), hasText, webImageEditing: job.webImageEditing,
+            emit(event) { idle.progress(); return emit(event); },
             claim: () => claimChatImage(db, deviceId, requestId, request.modelKey, Date.now(), provider.imageGrant),
             reserveReview: extend,
           }, event);
           usage = event.data.usage;
         }
-        if (bucket && (event.outputFiles?.length || event.inlineArtifacts?.length)) {
+        if (event.outputFiles?.length || event.inlineArtifacts?.length) {
+          if (!bucket) throw new ProviderError("FILE_OUTPUT_FORBIDDEN", "暂时无法保存导出文件。");
+          // Do not race a completed run's timer while fetching its output.
+          // The same controller still allows an explicit user cancellation.
+          idle.stop();
+          clearTimeout(timeout);
           timeoutCode = "ARTIFACT_DELIVERY_FAILED";
-          const saved: Artifact[] = [];
-          try {
-            for (const file of event.outputFiles ?? []) {
-              if (!key) throw new ProviderError("ARTIFACT_TRANSFER_FAILED", "暂时无法保存导出文件，请重试。", true);
-              const bytes = await retrieveOutputFile(key, fetcher, file, signal);
-              saved.push(await saveArtifact(bucket, deviceId, request.conversationId, file.name, bytes));
-            }
-            for (const file of event.inlineArtifacts ?? []) {
-              signal.throwIfAborted();
-              saved.push(await saveArtifact(bucket, deviceId, request.conversationId, file.name, file.bytes));
-            }
-          } catch (error) {
-            await Promise.allSettled(saved.map(({ id }) => bucket.delete(artifactKey(deviceId, id))));
-            if (!signal.aborted && !(error instanceof ProviderError)) {
-              throw new ProviderError("ARTIFACT_DELIVERY_FAILED", "没能保存导出文件，请稍后重试。", true);
-            }
-            throw error;
+          timeout = setTimeout(expire, deliveryLimitMs);
+          await emit({ event: "status", data: { phase: "saving_file" } });
+          event.data.artifacts = await deliverArtifacts({
+            bucket, deviceId, conversationId: request.conversationId, key, fetcher, hasSandboxInputs, signal,
+          }, event);
+          clearTimeout(timeout);
+          if (event.artifactText) {
+            finalText = { event: "delta", data: { itemId: messageId, partIndex: 0, text: event.artifactText } };
           }
-          event.data.artifacts = saved;
         }
         timeoutCode = "GENERATION_TIMEOUT";
         for (const citation of event.data.citations ?? []) {
@@ -226,7 +234,7 @@ export async function runReply(
           if (siteName) citation.siteName = siteName;
         }
         await settleUsage();
-        await emit({ event: "done", data: event.data });
+        await emit({ event: "done", data: event.data }, finalText);
         return;
       }
       await emit(event);
@@ -235,7 +243,10 @@ export async function runReply(
   } catch (cause) {
     if (cause instanceof ProviderError) usage ??= cause.usage;
     const error = signal.reason?.name === "TimeoutError"
-      ? gatewayError(requestId, timeoutCode, "等待结果超时，请重试。", true)
+      ? gatewayError(requestId, timeoutCode, timeoutCode === "ARTIFACT_DELIVERY_FAILED"
+        ? "保存文件超时，未能提供下载。请重新生成文件。"
+        : timeoutCode === "PYTHON_INCOMPLETE" ? "处理超时，未能确认代码执行结果。请重试或分步处理。"
+        : "等待结果超时，请重试。", true)
       : signal.aborted
         ? gatewayError(requestId, "GENERATION_STOPPED", "已停止生成。")
         : cause instanceof ProviderError
@@ -248,7 +259,7 @@ export async function runReply(
     await emit({ event: "error", data: error });
   } finally {
     clearTimeout(timeout);
-    if (sandboxTimeout !== undefined) clearTimeout(sandboxTimeout);
+    idle.stop();
     const key = env.OPENAI_API_KEY?.trim();
     if (key && (staged.length || sandboxId)) {
       const cleanupTransport = openAIFetch(env);
@@ -273,8 +284,8 @@ function legacyStream(c: GatewayContext, input: ReplyInput, googleHistory?: Chat
     signal?.addEventListener("abort", cancel, { once: true });
     if (signal?.aborted) cancel();
     const heartbeat = setInterval(() => { void writer.write(": keep-alive\n\n"); }, 15_000);
-    const task = runReply(c.env, input, controller, (event) => {
-      if (!writer.aborted && !signal?.aborted) return writer.write(replyEvent(event));
+    const task = runReply(c.env, input, controller, (event, finalText) => {
+      if (!writer.aborted && !signal?.aborted) return writer.write(deltaFrames(finalText).join("") + replyEvent(event));
     }, googleHistory).finally(() => {
       clearInterval(heartbeat);
       signal?.removeEventListener("abort", cancel);
@@ -288,11 +299,28 @@ export function replyEvent({ event, data }: ChatEvent) {
   return ["event: " + event, "data: " + JSON.stringify(data), "", ""].join("\n");
 }
 
+export const deltaChunkLength = 8_192;
+
+// Keep SSE events and their journal entries bounded even for a one-shot
+// sandbox answer. Never split a surrogate pair at the boundary.
+export function deltaFrames(delta?: ChatEvent<"delta">) {
+  const frames: string[] = [];
+  if (!delta) return frames;
+  const { text } = delta.data;
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(text.length, start + deltaChunkLength);
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+    frames.push(replyEvent({ ...delta, data: { ...delta.data, text: text.slice(start, end) } }));
+    start = end;
+  }
+  return frames;
+}
+
 export async function reserveReply(env: GatewayEnv["Bindings"], { request, deviceId, units }: ReplyInput) {
   const globalUnits = Number(env.GLOBAL_DAILY_UNITS);
   if (!Number.isSafeInteger(globalUnits) || globalUnits < 1) throw new Error("Invalid gateway quota configuration");
   const now = Date.now();
-  const result = await reserve(env.DB, { requestId: request.requestId, deviceId, modelKey: request.modelKey, units, globalUnits, now });
+  const result = await reserve(env.DB, { requestId: request.requestId, deviceId, modelKey: request.modelKey, units, globalUnits, now, leaseMs: replyLeaseMs });
   if (result === "reserved") return;
   const errors = {
     revoked: [401, "DEVICE_UNAUTHORIZED", "请重新配对设备。"],

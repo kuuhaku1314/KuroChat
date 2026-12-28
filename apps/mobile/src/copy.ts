@@ -31,7 +31,7 @@ export const voiceStyles: Record<VoiceStyle, string> = {
   verse: "活泼",
 };
 
-export const phaseMeta: Record<string, { text: string; icon: "think" | "search" | "image" | "time" | "calc" | "reply" }> = {
+export const phaseMeta: Record<string, { text: string; icon: "think" | "search" | "image" | "time" | "calc" | "reply" | "file" }> = {
   thinking: { text: "正在思考…", icon: "think" },
   searching: { text: "正在联网查找资料…", icon: "search" },
   generating: { text: "正在组织回复…", icon: "reply" },
@@ -41,6 +41,7 @@ export const phaseMeta: Record<string, { text: string; icon: "think" | "search" 
   checking_time: { text: "正在核对当前时间…", icon: "time" },
   calculating: { text: "正在精确计算…", icon: "calc" },
   processing_file: { text: "正在运行 Python…", icon: "calc" },
+  saving_file: { text: "正在保存文件…", icon: "file" },
 };
 
 export const instructionPresets = [

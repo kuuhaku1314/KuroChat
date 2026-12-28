@@ -21,10 +21,11 @@ before(async () => {
     modules: [{ type: "ESModule", path: "worker.mjs", contents: outputFiles[0].text }],
     compatibilityDate: "2026-11-30",
     bindings: { GLOBAL_DAILY_UNITS: "10000000", OPENAI_ENABLED: "true", OPENAI_VISION: "true",
-      OPENAI_IMAGE_ENABLED: "true", OPENAI_API_KEY: "local-test-only" },
+      OPENAI_IMAGE_ENABLED: "true", OPENAI_FILE_OUTPUT_ENABLED: "true", OPENAI_API_KEY: "local-test-only" },
     outboundService: (request) => imageUpstream(request),
     durableObjects: { REPLIES: { className: "ReplyJob", useSQLite: true } },
     d1Databases: { DB: "resume-tests-d1" },
+    r2Buckets: { ARTIFACTS: "resume-tests-artifacts" },
   }));
   db = await worker.getD1Database("DB");
   const directory = new URL("../apps/gateway/migrations/", import.meta.url);
@@ -202,6 +203,109 @@ test("stopping before dispatch releases the token hold, while an unconfirmed cal
     assert.deepEqual(row, beforeDispatch ? { status: "completed", units: 0 } : { status: "unknown", units: 500 });
   }
   assert.equal(generate.mock.callCount(), 1);
+});
+
+test("a pending PDF export survives disconnect and replays its delivery outcome exactly once", { timeout: 20_000 }, async t => {
+  const { token, deviceId } = await pair("文件补收", ["openai"]);
+  const stream = "/v1/chat/stream?resume=1&parts=1";
+  const pdf = Buffer.from("%PDF-1.4\n% test report\n%%EOF\n");
+  const analysis = "测试数据分析结果。".repeat(1500);
+  const notice = "已整理成 PDF 报告。";
+  const container = "/v1/containers/cntr_report";
+  const content = container + "/files/cfile_report/content";
+  for (const success of [true, false]) {
+    await t.test(success ? "downloadable file" : "failed transfer", async subtest => {
+      // The first journal frame boundary falls inside the supplementary character.
+      const text = success ? notice.padEnd(8191, "a") + "🐈" : notice;
+      const caption = text + "\n\n[点击下载](sandbox:/mnt/data/report.pdf)";
+      const input = { ...question(), modelKey: "openai", fileOutput: true, messages: [
+        { role: "user", parts: [{ type: "text", text: "请分析这些测试数据" }] },
+        { role: "assistant", parts: [{ type: "text", text: analysis }] },
+        { role: "user", parts: [{ type: "text", text: "把分析结果整理成 PDF" }] },
+      ] };
+      const route = "/v1/chat/stream/" + input.requestId;
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const deleted = Promise.withResolvers();
+      const calls = [];
+      subtest.after(() => { release.resolve(); imageUpstream = undefined; });
+      imageUpstream = async request => {
+        const path = new URL(request.url).pathname;
+        calls.push(request.method + " " + path);
+        if (path === "/v1/containers") return Response.json({ id: "cntr_report" });
+        if (path === container && request.method === "DELETE") {
+          deleted.resolve();
+          return new Response(null, { status: 204 });
+        }
+        if (path === content) {
+          started.resolve();
+          await release.promise;
+          return success ? new Response(pdf) : new Response(null, { status: 404 });
+        }
+        assert.equal(path, "/v1/responses");
+        const body = await request.json();
+        const sandbox = body.tools.some(tool => tool.type === "code_interpreter");
+        if (!sandbox) assert.ok(JSON.stringify(body.input).includes(analysis));
+        const output = sandbox ? [
+          { type: "code_interpreter_call", status: "completed", container_id: "cntr_report" },
+          { type: "message", content: [{ type: "output_text", text: caption, annotations: [
+            { type: "container_file_citation", container_id: "cntr_report", file_id: "cfile_report", filename: "report.pdf" },
+          ] }] },
+        ] : [{ type: "function_call", name: "request_python", status: "completed", call_id: "call_pdf",
+          arguments: JSON.stringify({ file_numbers: [], export_file: true }) }];
+        const frames = sandbox ? [{ type: "response.output_text.delta", delta: caption }] : [];
+        frames.push({ type: "response.completed", response: { output, usage: { input_tokens: 30, output_tokens: 7 } } });
+        return new Response(frames.map(frame => "data: " + JSON.stringify(frame) + "\n\n").join(""),
+          { headers: { "Content-Type": "text/event-stream" } });
+      };
+
+      const live = await call(stream, token, "POST", input);
+      assert.equal(live.status, 200);
+      const visible = [];
+      for await (const { event, data } of readEvents(live.body)) {
+        assert.ok(event === "start" || event === "status", data);
+        visible.push({ event, data: JSON.parse(data) });
+        if (visible.at(-1).data.phase === "saving_file") {
+          await started.promise;
+          break; // Close the subscriber while the provider's file transfer is blocked.
+        }
+      }
+      assert.equal(visible.at(-1).data.phase, "saving_file");
+      const reconnect = await call(route, token);
+      release.resolve();
+      const replay = await events(reconnect);
+      await deleted.promise;
+      assert.deepEqual(replay.slice(0, visible.length), visible);
+      assert.doesNotMatch(JSON.stringify(replay), /artifactText|cntr_report|cfile_report|sandbox:|点击下载/);
+      const last = replay.at(-1);
+      assert.deepEqual(last.data.usage, { inputTokens: 60, outputTokens: 14 });
+      if (success) {
+        assert.equal(last.event, "done");
+        const deltas = replay.filter(e => e.event === "delta").map(e => e.data.text);
+        assert.ok(deltas.length > 1);
+        assert.ok(deltas.every(part => part.length <= 8192 && part.isWellFormed()));
+        assert.equal(deltas.join(""), text + "\n\n见下方文件卡片");
+        assert.equal(last.data.artifacts.length, 1);
+        const [artifact] = last.data.artifacts;
+        assert.equal(artifact.name, "report.pdf");
+        const file = await call("/v1/artifacts/" + artifact.id, token);
+        assert.equal(file.status, 200);
+        assert.deepEqual(Buffer.from(await file.arrayBuffer()), pdf);
+      } else {
+        assert.equal(last.event, "error");
+        assert.equal(last.data.code, "ARTIFACT_DELIVERY_FAILED");
+        assert.equal(last.data.artifacts, undefined);
+        assert.ok(!replay.some(e => e.event === "delta" || e.event === "done"));
+        assert.ok(!JSON.stringify(replay).includes(text));
+      }
+      assert.deepEqual(await events(await call(route, token)), replay);
+      assert.deepEqual(await events(await call(stream, token, "POST", input)), replay);
+      assert.deepEqual(calls, ["POST /v1/responses", "POST /v1/containers", "POST /v1/responses", "GET " + content, "DELETE " + container]);
+      const row = await db.prepare("SELECT COUNT(*) AS jobs, SUM(actual_units) AS tokens FROM requests WHERE device_id=? AND request_id=?")
+        .bind(deviceId, input.requestId).first();
+      assert.deepEqual(row, { jobs: 1, tokens: 74 });
+    });
+  }
 });
 
 test("an edit survives disconnect and the saved recipe retries the same original exactly once", { timeout: 15_000 }, async (t) => {

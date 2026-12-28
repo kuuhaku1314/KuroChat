@@ -42,7 +42,7 @@ export async function readArtifactTexts(bucket: R2Bucket, deviceId: string, conv
   return files;
 }
 
-export async function readOutputFile(response: Response, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+export async function readOutputFile(response: Response, signal: AbortSignal, onProgress?: () => void): Promise<Uint8Array<ArrayBuffer>> {
   const tooLarge = () => new ProviderError("ARTIFACT_TOO_LARGE", "导出的文件超过 4 MiB，请缩小输出范围后重试。");
   if (Number(response.headers.get("Content-Length")) > maxArtifactBytes) {
     await response.body?.cancel().catch(() => undefined);
@@ -57,6 +57,7 @@ export async function readOutputFile(response: Response, signal: AbortSignal): P
       signal.throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
+      if (value.byteLength) onProgress?.();
       size += value.byteLength;
       if (size > maxArtifactBytes) throw tooLarge();
       chunks.push(value);

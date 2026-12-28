@@ -23,7 +23,7 @@ export const geminiReadFilesFunction = {
 
 export const geminiMarkdownFunction = {
   name: "save_markdown",
-  description: "Save a downloadable Markdown file when the user explicitly requests one and the task needs no Python execution.",
+  description: "Save a downloadable Markdown file when the user explicitly requests one and the task needs no Python execution. Only send the function call. The app confirms the download after saving.",
   parametersJsonSchema: {
     type: "object", additionalProperties: false, required: ["filename", "markdown"],
     properties: {

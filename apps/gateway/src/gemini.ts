@@ -5,6 +5,7 @@ import { maxImagePromptLength } from "@kuroneko/protocol/images";
 import { readWebImages, type WebImage } from "@kuroneko/protocol/web-images";
 import { readEvents } from "@kuroneko/protocol/sse";
 import { assistantPromptFor, pythonToolPrompt } from "./assistant-prompt.ts";
+import { artifactReplyText } from "./artifact-reply.ts";
 import { assistantToolPhases, assistantTools, maxAssistantToolRounds } from "./assistant-tools.ts";
 import { geminiFailure, geminiOrigin, geminiUsage, validateGeminiModelId } from "./gemini-api.ts";
 import type { GeminiMetadata } from "./gemini-api.ts";
@@ -35,6 +36,7 @@ type GeminiPart = {
     { fileData: { fileUri: string; displayName: string } } |
     { inlineData: { data: string; mimeType: string; displayName: string } }
   )[] };
+  executableCode?: { code?: string };
   codeExecutionResult?: { outcome?: string; output?: string };
 };
 type GeminiContent = { role: "user" | "model"; parts: GeminiPart[] };
@@ -159,9 +161,10 @@ function pageAnalysisContents(request: ChatRequest, contents: GeminiContent[], p
   ] }];
 }
 
-type Turn = { parts: GeminiPart[]; text: string; finish: FinishReason; usage?: Usage; grounding?: GroundingMetadata };
+type Turn = { parts: GeminiPart[]; text: string; fileText?: string; finish: FinishReason; usage?: Usage; grounding?: GroundingMetadata };
 
-async function* readTurn(response: Response, messageId: string, deferText: boolean, signal: AbortSignal, maxEventChars = maxProviderEventChars):
+async function* readTurn(response: Response, messageId: string, deferText: boolean, signal: AbortSignal,
+  onProgress?: () => void, maxEventChars = maxProviderEventChars):
   AsyncGenerator<ChatEvent<"status" | "delta">, Turn> {
   if (!response.body || !response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
     await response.body?.cancel();
@@ -172,6 +175,7 @@ async function* readTurn(response: Response, messageId: string, deferText: boole
   let grounding: GroundingMetadata | undefined;
   let finish: FinishReason | undefined;
   let text = "";
+  let fileTextStart: number | undefined;
   for await (const { data } of readEvents(response.body, undefined, maxEventChars)) {
     signal.throwIfAborted();
     let chunk: GeminiResponse;
@@ -184,7 +188,18 @@ async function* readTurn(response: Response, messageId: string, deferText: boole
     }
     const candidate = chunk.candidates?.find(({ index }) => index === undefined || index === 0);
     if (candidate?.groundingMetadata) grounding = { ...grounding, ...candidate.groundingMetadata };
-    for (const part of candidate?.content?.parts ?? []) {
+    const incoming = candidate?.content?.parts ?? [];
+    if (incoming.some(part => part.text || part.functionCall || part.executableCode || part.codeExecutionResult || part.inlineData)) {
+      onProgress?.();
+    }
+    // File calls and their confirmation can arrive in either order in one chunk.
+    // Keep streaming ordinary replies and never replay a previously emitted prefix.
+    if (!deferText && incoming.some(({ functionCall }) =>
+      functionCall?.name === geminiMarkdownFunction.name || functionCall?.name === geminiPythonFunction.name)) {
+      deferText = true;
+      fileTextStart = text.length;
+    }
+    for (const part of incoming) {
       parts.push(part);
       if (part.thought || typeof part.text !== "string" || !part.text) continue;
       if (!deferText) {
@@ -202,7 +217,7 @@ async function* readTurn(response: Response, messageId: string, deferText: boole
   }
   const usage = geminiUsage(metadata);
   if (!finish) throw new ProviderError("GEMINI_INCOMPLETE", "Gemini 连接中断，已保留收到的回复。", true, usage);
-  return { parts, text, finish, usage, grounding };
+  return { parts, text, finish, usage, grounding, fileText: fileTextStart === undefined ? undefined : text.slice(fileTextStart) };
 }
 
 type GeminiOptions = {
@@ -280,7 +295,7 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
         return { title, usage: geminiUsage(result.usageMetadata) };
       },
     },
-    async *generate({ request, messageId, documents, artifacts, readArtifactTexts, pageTool, webImageEditing, webImageReadLimit = 0,
+    async *generate({ request, messageId, onProgress, documents, artifacts, readArtifactTexts, pageTool, webImageEditing, webImageReadLimit = 0,
       orderedParts, reviewingImage, summaryOutputTokens, reserveWebImageRead, reserveSearchImageRead, reserveGeneratedImageRead, replaceGroundingText, refineGoogleSearch }, signal) {
       yield { event: "status", data: { phase: "thinking" } };
       const contents = chatContents(request, documents);
@@ -411,7 +426,7 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
           throw geminiFailure(response.status, usage);
         }
         let result;
-        try { result = yield* readTurn(response, messageId, searchRequested, signal); }
+        try { result = yield* readTurn(response, messageId, searchRequested, signal, onProgress); }
         catch (error) {
           if (error instanceof ProviderError) {
             throw new ProviderError(error.code, error.message, error.retryable, combineUsage(usage, error.usage));
@@ -558,8 +573,9 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
         }
         if (exportAllowed && first.name === geminiMarkdownFunction.name && calls.length === 1) {
           const file = markdownArtifact(first.args?.filename, first.args?.markdown, usage);
-          if (!result.text) yield { event: "delta", data: { itemId: messageId, partIndex: 0, text: "已生成 Markdown 文件。" } };
-          yield { event: "done", data: { finishReason: "stop", usage, ...referencesForReply() }, inlineArtifacts: [file] };
+          const text = result.text.trim() ? result.fileText : "已生成 Markdown 文件。";
+          yield { event: "done", data: { finishReason: "stop", usage, ...referencesForReply() },
+            inlineArtifacts: [file], artifactText: text && artifactReplyText(text) };
           return;
         }
         if (pythonAllowed && first.name === geminiPythonFunction.name && calls.length === 1) {
@@ -567,7 +583,7 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
           const filename = first.args?.markdown_filename;
           if (!exportAllowed && filename) throw new ProviderError("FILE_OUTPUT_FORBIDDEN", "本轮网页阅读没有请求文件导出。", false, usage);
           const exportMarkdown = exportAllowed && typeof filename === "string" && filename.trim() !== "";
-          const sandboxSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+          onProgress?.("python");
           const supportedContents = pageRead && pageTool ? pageAnalysisContents(request, contents, pageTool.definition.name)
             : contents.map(({ role, parts }) => ({ role, parts: parts.map((part) =>
               part.fileData?.mimeType === "application/pdf" ? { text: "[PDF attachment unavailable in Python sandbox]" } : part) }));
@@ -582,17 +598,17 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
             for (let attempt = 0; attempt < 2; attempt++) {
               // Sandbox errors below are merged into the accumulated usage.
               session.beginRound(initialUsage);
-              sandboxSignal.throwIfAborted();
+              signal.throwIfAborted();
               const response = await requestGemini("streamGenerateContent?alt=sse", {
                 systemInstruction: { parts: [{ text: sandboxInstructions }] },
                 contents: supportedContents, generationConfig: generationConfig(request.reasoningEffort),
                 tools: [{ codeExecution: {} }],
-              }, sandboxSignal, true);
+              }, signal, true);
               if (!response.ok) {
                 await response.body?.cancel();
                 throw geminiFailure(response.status, initialUsage);
               }
-              execution = yield* readTurn(response, messageId, true, sandboxSignal, geminiSandboxEventChars);
+              execution = yield* readTurn(response, messageId, true, signal, onProgress, geminiSandboxEventChars);
               usage = combineUsage(usage, execution.usage);
               outcome = execution.parts.findLast((part) => part.codeExecutionResult?.outcome &&
                 part.codeExecutionResult.outcome !== "OUTCOME_UNSPECIFIED")?.codeExecutionResult;
@@ -601,9 +617,6 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
               if (outcome || execution.parts.some(part => part.codeExecutionResult)) break;
             }
           } catch (error) {
-            if (sandboxSignal.reason?.name === "TimeoutError") {
-              throw new ProviderError("PYTHON_INCOMPLETE", "Gemini Python 执行超时，请重试。", true);
-            }
             if (error instanceof ProviderError) {
               throw new ProviderError(error.code, error.message, error.retryable,
                 combineUsage(usage, error.usage));
@@ -631,9 +644,10 @@ export function createGeminiProvider(apiKey: string, modelId: string, fetcher: t
           const text = execution.text || (!inlineArtifacts.length
             ? outcome.output?.trim().slice(0, 12_000) || "Python 已执行完成。"
             : "");
-          if (text) yield { event: "delta", data: { itemId: messageId, partIndex: 0, text } };
+          const reply = [result.fileText, text].filter(Boolean).join("\n\n");
+          if (!inlineArtifacts.length && reply) yield { event: "delta", data: { itemId: messageId, partIndex: 0, text: reply } };
           yield { event: "done", data: { finishReason: execution.finish, usage, ...referencesForReply() },
-            ...(inlineArtifacts.length ? { inlineArtifacts } : {}) };
+            ...(inlineArtifacts.length ? { inlineArtifacts, artifactText: artifactReplyText(reply) } : {}) };
           return;
         }
         const editImage = first.name === editImageFunction.name;

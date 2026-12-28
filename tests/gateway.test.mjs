@@ -10,6 +10,8 @@ import { imageChunkBytes, imageContextUnits } from "@kuroneko/protocol/images";
 import { readEvents } from "@kuroneko/protocol/sse";
 import app from "../apps/gateway/src/app.ts";
 import { responseBudgets } from "../apps/gateway/src/provider.ts";
+import { reserveReply } from "../apps/gateway/src/chat.ts";
+import { generationLimitMs, deliveryLimitMs, generationIdleMs, queueLimitMs, replyLeaseMs, replyWatchdogMs } from "../apps/gateway/src/reply-limits.ts";
 import { dailyUsage, extendChatReservation, issuePairCode, reserve, settle } from "../apps/gateway/src/repository.ts";
 
 let platform;
@@ -721,6 +723,10 @@ test("OpenAI output files survive sandbox deletion and can be reused in the orig
       sandboxDeleted++;
       return Response.json({ id: "cntr_fixture", deleted: true });
     }
+    if (url.endsWith("/files/cfile_result")) {
+      assert.equal(init.method, "GET");
+      return Response.json({ container_id: "cntr_fixture", id: "cfile_result", source: "assistant", bytes: null });
+    }
     if (url.endsWith("/files/cfile_result/content")) {
       fetched.push(url);
       return new Response(bytes, { headers: { "Content-Type": "application/octet-stream" } });
@@ -799,17 +805,20 @@ test("OpenAI output files survive sandbox deletion and can be reused in the orig
   nextUsesSource = false;
   // Miniflare has live HTTP keep-alive timers. Leave their scheduling and cancellation intact.
   const realSetTimeout = globalThis.setTimeout;
-  let expireSandbox;
+  let expireIdle;
   const clock = mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-    if (delay === 120_000) expireSandbox = () => callback(...args);
+    if (delay === generationIdleMs) expireIdle = () => callback(...args);
     return realSetTimeout(callback, delay, ...args);
   });
   const started = new Promise((resolve) => { stalled = resolve; });
   const timed = run();
   await started;
   clock.mock.restore();
-  assert.equal(typeof expireSandbox, "function");
-  expireSandbox();
+  assert.equal(typeof expireIdle, "function");
+  const expiredAt = Date.now() + generationIdleMs;
+  const now = mock.method(Date, "now", () => expiredAt);
+  expireIdle();
+  now.mock.restore();
   const stopped = await timed;
   assert.equal(stopped.event, "error");
   assert.equal(JSON.parse(stopped.data).code, "PYTHON_INCOMPLETE");
@@ -2102,6 +2111,22 @@ test("concurrent devices cannot exceed the shared budget and released units can 
   const later = await call("/v1/chat/stream", { token: devices[denied].token, body: question(), globalUnits });
   assert.equal(later.status, 200);
   assert.equal((await readChat(later)).at(-1).event, "done");
+});
+
+test("the chat lease covers queueing, execution, file delivery and alarm recovery", async () => {
+  const { deviceId } = await pair();
+  const db = platform.env.DB;
+  const request = question();
+  assert.equal(await reserveReply(platform.env, { deviceId, request, units: 100 }), undefined);
+  const { started, lease } = await db.prepare("SELECT created_at AS started, lease_expires_at AS lease FROM requests WHERE request_id=?")
+    .bind(request.requestId).first();
+  assert.equal(lease, started + replyLeaseMs);
+  assert.ok(replyLeaseMs > queueLimitMs + replyWatchdogMs);
+  assert.ok(replyWatchdogMs > generationLimitMs + deliveryLimitMs);
+  assert.ok(generationIdleMs < generationLimitMs);
+  const options = { deviceId, modelKey: "mock", units: 100, globalUnits: 1000, requestId: crypto.randomUUID() };
+  assert.equal(await reserve(db, { ...options, now: started + 181_000 }), "busy");
+  assert.equal(await reserve(db, { ...options, now: lease + 1 }), "reserved");
 });
 
 test("expired generation leases free the slot while their reserved usage remains accounted", async () => {
