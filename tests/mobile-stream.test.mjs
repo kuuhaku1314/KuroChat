@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { imageChunkBytes } from "@kuroneko/protocol/images";
-import { ensureDocument, fetchAndroidRelease, fetchArtifact, resumeChat, streamChat, transcribe } from "../apps/mobile/src/api.ts";
+import { ensureDocument, fetchAndroidRelease, fetchArtifact, fetchUsage, onDeviceUnauthorized, resumeChat, streamChat, transcribe } from "../apps/mobile/src/api.ts";
 import { generatedMetadata } from "../apps/mobile/src/generated-jpeg.ts";
 import { readReplyDetails, replyDiagnostics } from "../apps/mobile/src/message-details.ts";
 
@@ -133,7 +133,7 @@ test("live and resumed image edits retain the exact source before completion and
   mock.method(globalThis, "fetch", async (url, init) => {
     calls.push([url, init.method || "GET"]);
     const end = failure ? event("error", { code: "WEB_IMAGE_UNAVAILABLE", safeMessage: "原图不可用" }) :
-      event("image", { index: 0, base64: "/9j/2Q==" }) + event("done", { imageBytes: 4, webImageEdit: metadata });
+      event("image", imagePacket) + event("done", { imageBytes: imageFixture.length, webImageEdit: metadata });
     return new Response(event("start", body) + event("status", { phase: "image", webImageEdit: metadata }) + end,
       { headers: { "Content-Type": "text/event-stream" } });
   });
@@ -258,6 +258,55 @@ function withEvents(...packets) {
   const frames = [["start", body], ...packets].map(([event, data]) => "event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
   return new Response(frames.join(""), { headers: { "Content-Type": "text/event-stream" } });
 }
+
+test("automatic images without image_ready must still pass JPEG validation on both delivery paths", async ({ mock }) => {
+  let bytes;
+  const signal = new AbortController().signal;
+  mock.method(globalThis, "fetch", async () => withEvents(
+    ["image", { index: 0, base64: bytes.toString("base64") }], ["done", { imageBytes: bytes.length }]));
+  for (const send of [
+    () => streamChat({ ...body, imageMode: "auto" }, "token", signal, {}),
+    () => resumeChat(body.requestId, "token", signal, {}),
+  ]) {
+    const oversized = Buffer.from(imageFixture);
+    oversized.writeUInt16BE(2048, 7);
+    for (const invalid of [oversized, imageFixture.slice(0, -2), Buffer.of(1, 2, 3)]) {
+      bytes = invalid;
+      await assert.rejects(send(), { code: "IMAGE_INVALID_RESULT" });
+    }
+    bytes = imageFixture;
+    const jpeg = (await send()).image;
+    assert.deepEqual((await generatedMetadata(jpeg)).dimensions, { width: 864, height: 1536 });
+  }
+});
+
+test("corrupt SSE frames do not look like a retryable transport failure", async ({ mock }) => {
+  const signal = new AbortController().signal;
+  let payload;
+  mock.method(globalThis, "fetch", async () => new Response(payload,
+    { headers: { "Content-Type": "text/event-stream" } }));
+  for (const malformed of [
+    'event: start\ndata: {"requestId":"different"}\n\n', "data: invalid\n\n",
+    "event: done\ndata: {}\n\n", Uint8Array.of(255),
+  ]) {
+    payload = malformed;
+    await assert.rejects(resumeChat(body.requestId, "token", signal, {}), { code: "INVALID_CHAT_STREAM" });
+  }
+});
+
+test("an old request returning 401 cannot invalidate the new pairing", async ({ mock }) => {
+  mock.method(globalThis, "fetch", async () => new Response(null, { status: 401 }));
+  let revoked = 0;
+  const stop = onDeviceUnauthorized("current", () => revoked++);
+  try {
+    await assert.rejects(fetchUsage("old"), { status: 401 });
+    assert.equal(revoked, 0);
+    await assert.rejects(resumeChat(body.requestId, "current", new AbortController().signal, {}), { status: 401 });
+    assert.equal(revoked, 1);
+  } finally { stop(); }
+  await assert.rejects(fetchUsage("current"), { status: 401 });
+  assert.equal(revoked, 1);
+});
 
 test("工具失败时直连和补收都保留已知用量，缺失或无效的值不补零", async ({ mock }) => {
   const requestId = crypto.randomUUID();

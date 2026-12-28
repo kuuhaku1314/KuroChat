@@ -37,6 +37,16 @@ test("a source list preserves the first title and order for duplicate URLs", () 
   assert.deepEqual(citationSources([first, second, { ...first, title: "再次引用" }]), [first, second]);
 });
 
+test("citations at closing Markdown delimiters stay outside the formatted span", () => {
+  for (const text of ["这是**关键结论**", "运行 `npm test`", "*斜体*", "价格 $x$", "## **加粗标题**"]) {
+    const citations = [annotation(text, text)];
+    const { html, groups } = render(text, citations);
+    assert.deepEqual(groups, [[source]], text);
+    assert.doesNotMatch(html, /<a [^>]+>.*<\/(?:strong|em|code)>/);
+    assert.equal(copyReplyMarkdown(text, citations), text);
+  }
+});
+
 test("citation chips use known site names while retaining independent hosts and full destination URLs", () => {
   const cases = [
     ["en.wikipedia.org", "Wikipedia"],

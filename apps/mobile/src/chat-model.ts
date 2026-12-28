@@ -236,7 +236,10 @@ export function buildContext(
       attach(user, user.id);
       editReference = (completed && assistant.image) || user.image || editReference;
     }
-    append("user", question, user.reasoningEffort, summary);
+    // Legacy imports may have an attachment with no explicit question.
+    // Only live chat needs a non-empty text part. Summaries keep the original
+    // media-only marker instead of attributing an invented request to the user.
+    append("user", question || attachmentPrompt("", Boolean(user.image), Boolean(user.document)), user.reasoningEffort, summary);
     append("assistant", answer);
     if (model.liveSearch && searchMode && searchMode !== "off" && !retryImage &&
         assistant.status === "completed" && assistant.searchSuggestionsHtml && assistant.text.trim()) {

@@ -19,6 +19,7 @@ const imageParameters = new Set(["model", "size", "quality", "complexity", "outp
 function imageFailure(error: UpstreamError | undefined, webImage: boolean, status?: number) {
   if (!error) return;
   const { code, param } = error;
+  if (code === "rate_limit_exceeded") return new ProviderError("IMAGE_RATE_LIMITED", "生图请求过于频繁，请稍后重试。", true);
   if (code === "moderation_blocked" || code === "content_policy_violation") return imageContentRejected();
   if (webImage) {
     const invalidReference = typeof param === "string" && /^images(?:\[0\]|\.0)\.image_url$/.test(param) &&
@@ -112,14 +113,14 @@ export async function generateOpenAIImage(
     if (response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       return readImageStream(response, source ? "image_edit" : "image_generation", size, signal, source?.type === "webImage", preview);
     }
-    return readImageResult<{ data?: Array<{ b64_json?: string }> }>(response, ({ data }) => data?.[0]?.b64_json, maxImagePayload, size);
+    return readImageResult<{ data?: Array<{ b64_json?: string }> }>(response, ({ data }) => data?.[0]?.b64_json, maxImagePayload, size, signal);
   }
   if ([400, 403, 415, 422].includes(response.status) || source?.type === "webImage" && response.status === 404) {
     const error = await readUpstreamError(response);
     const failure = imageFailure(error, source?.type === "webImage", response.status);
     if (failure) throw failure;
   } else {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => undefined);
   }
   if (response.status === 401 || response.status === 403 || response.status === 404) {
     throw new ProviderError("IMAGE_ACCESS_DENIED", "OpenAI 项目当前无法使用该生图模型，请检查权限。");

@@ -76,7 +76,7 @@ export async function transcribe(c: GatewayContext) {
   if (!service) return fail(c, 403, "VOICE_FORBIDDEN", "这台设备未开通语音输入。");
   const id = voiceRequestIdSchema.safeParse(c.req.query("id"));
   if (!id.success) return fail(c, 400, "INVALID_VOICE_REQUEST", "录音编号有误，请重试。");
-  if (c.req.header("Content-Type")?.split(";")[0].toLowerCase() !== "audio/wav") {
+  if (c.req.header("Content-Type")?.split(";")[0].trim().toLowerCase() !== "audio/wav") {
     return fail(c, 415, "INVALID_RECORDING", "录音格式有误，请重新录制。");
   }
   const wav = await c.req.arrayBuffer();

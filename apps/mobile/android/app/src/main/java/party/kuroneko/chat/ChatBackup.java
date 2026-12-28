@@ -4,6 +4,9 @@ import android.content.ContentValues;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.util.JsonReader;
+import android.util.JsonToken;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -12,6 +15,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.StringReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -119,11 +124,15 @@ final class ChatBackup {
 
     synchronized JSONObject prepareImport(InputStream source) throws Exception {
         clearPreview();
-        if (!staging.mkdir()) throw new Failure("无法准备备份暂存空间。");
+        if (!staging.isDirectory() && !staging.mkdirs()) throw new Failure("无法准备备份暂存空间。");
         File archive = new File(staging, "backup.zip");
         try {
             try (OutputStream out = new BufferedOutputStream(new FileOutputStream(archive))) {
-                copy(source, out, MAX_PACKED);
+                for (int expected : new int[]{'P', 'K', 3, 4}) {
+                    if (source.read() != expected) throw invalid();
+                    out.write(expected);
+                }
+                copy(source, out, MAX_PACKED - 4);
             }
             try (ZipFile zip = new ZipFile(archive)) {
                 Manifest manifest = readManifest(zip);
@@ -160,11 +169,12 @@ final class ChatBackup {
     }
 
     private static Manifest readManifest(ZipFile zip) throws Exception {
+        if (zip.size() > 2 * MAX_ROWS + 1) throw tooLarge();
         ZipEntry index = zip.getEntry(MANIFEST);
         if (index == null || index.getSize() < 1 || index.getSize() > MAX_MANIFEST) throw invalid();
         ByteArrayOutputStream json = new ByteArrayOutputStream();
         unpack(zip, index, json);
-        Manifest manifest = new Manifest(new JSONObject(json.toString("UTF-8")));
+        Manifest manifest = new Manifest(new JSONObject(checkedJson(json.toString("UTF-8"))));
         verifyEntries(zip, manifest, index.getSize());
         return manifest;
     }
@@ -187,16 +197,17 @@ final class ChatBackup {
         SQLiteDatabase db = database.getWritableDatabase();
         Set<String> newChats = newConversationIds(manifest);
 
-        // Read and validate every entry before changing existing database or history.
+        // verifyEntries already checked all paths and sizes. Only materialize
+        // files that will be imported, and validate them before changing history.
         Map<String, File> staged = new HashMap<>();
         for (Asset asset : manifest.assets.values()) {
+            if (!newChats.contains(asset.conversationId)) continue;
             File target = new File(staging, Integer.toString(staged.size()) + ".data");
             try (OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
                 unpack(zip, zip.getEntry(asset.path), out);
             }
             asset.checkContent(target);
-            if (newChats.contains(asset.conversationId)) staged.put(asset.path, target);
-            else target.delete();
+            staged.put(asset.path, target);
         }
 
         List<File> moved = new ArrayList<>();
@@ -333,19 +344,29 @@ final class ChatBackup {
                 if (!row.has("voice_reply")) row.put("voice_reply", 0);
                 if (number(row, "voice_reply", 1) != 0 && user) throw invalid();
                 String citations = optionalText(row, "citations_json", 131_072);
-                if (citations != null) new JSONArray(citations);
+                if (citations != null) {
+                    JSONArray entries = new JSONArray(checkedJson(citations));
+                    for (int j = entries.length() - 1; j >= 0; j--) {
+                        if (!validReference(entries.optJSONObject(j))) entries.remove(j);
+                    }
+                    row.put("citations_json", entries.length() == 0 ? JSONObject.NULL : entries.toString());
+                }
                 // A first question can carry up to 3,000 UTF-16 units of summary,
                 // which may expand up to sixfold when JSON-escaped.
                 boolean firstQuestion = user && startedChats.add(chat);
                 String details = row.has("details_json") ? optionalText(row, "details_json", firstQuestion ? 24 * 1024 : 8192) : null;
                 if (details == null) row.put("details_json", JSONObject.NULL);
-                JSONObject metadata = details == null ? new JSONObject() : new JSONObject(details);
+                JSONObject metadata = details == null ? new JSONObject() : new JSONObject(checkedJson(details));
                 if (metadata.has("handoff")) {
                     JSONObject handoff = metadata.optJSONObject("handoff");
                     if (!firstQuestion || handoff == null) throw invalid();
                     String title = text(handoff, "title", 80);
                     if (title.trim().isEmpty() || !title.matches("[^\\p{Cc}\\p{Zl}\\p{Zp}]+")
                             || text(handoff, "summary", 3_000).trim().isEmpty()) throw invalid();
+                }
+                if (details != null) {
+                    metadata = cleanDetails(metadata, true);
+                    row.put("details_json", metadata.length() == 0 ? JSONObject.NULL : metadata.toString());
                 }
                 String finish = row.has("finish_reason") ? optionalText(row, "finish_reason", 8) : null;
                 if (finish == null) row.put("finish_reason", JSONObject.NULL);
@@ -357,8 +378,8 @@ final class ChatBackup {
                 String document = optionalText(row, "document_json", 4096);
                 if ((image != null && document != null) || (!user && document != null) || (user && generated != 0)
                         || (!user && image != null && generated != 1)) throw invalid();
-                if (image != null) add(assets(row, "image_json", new JSONObject(image)));
-                if (document != null) add(assets(row, "document_json", new JSONObject(document)));
+                if (image != null) add(assets(row, "image_json", new JSONObject(checkedJson(image))));
+                if (document != null) add(assets(row, "document_json", new JSONObject(checkedJson(document))));
             }
             if (nextUser.containsValue(false)) throw invalid();
         }
@@ -433,6 +454,12 @@ final class ChatBackup {
                     for (byte expected : "%PDF-".getBytes(StandardCharsets.US_ASCII)) if (input.read() != expected) throw invalid();
                 }
             }
+            if (mime.startsWith("text/")) {
+                try (InputStreamReader reader = new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8.newDecoder())) {
+                    char[] buffer = new char[8192];
+                    while (reader.read(buffer) != -1) { /* Validate without keeping a second copy. */ }
+                }
+            }
             if (hash != null) {
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 try (InputStream input = new FileInputStream(file)) {
@@ -460,7 +487,7 @@ final class ChatBackup {
         // Only a recorded image_ready boundary proves delivery. Legacy images acquire
         // a default position later, during manifest validation, never for this check.
         if (row.isNull("details_json")) return;
-        JSONObject details = new JSONObject(row.getString("details_json"));
+        JSONObject details = new JSONObject(checkedJson(row.getString("details_json")));
         if (!validImageBoundary(details, row.getString("text"))) return;
         row.put("status", "completed");
         row.put("error", JSONObject.NULL);
@@ -501,8 +528,82 @@ final class ChatBackup {
 
     private static JSONObject preferences(SQLiteDatabase db) throws Exception {
         try (Cursor cursor = db.rawQuery("SELECT value FROM settings WHERE key='preferences'", null)) {
-            return cursor.moveToFirst() ? new JSONObject(cursor.getString(0)) : new JSONObject();
+            return cursor.moveToFirst() ? new JSONObject(checkedJson(cursor.getString(0))) : new JSONObject();
         }
+    }
+
+    // Bound the tree before Android's recursive JSONObject parser runs.
+    // Some columns are themselves JSON encoded inside the manifest.
+    static String checkedJson(String source) throws IOException {
+        int depth = 0, tokens = 0;
+        try (JsonReader reader = new JsonReader(new StringReader(source))) {
+            while (reader.peek() != JsonToken.END_DOCUMENT) {
+                if (++tokens > 1_200_000) throw tooLarge();
+                switch (reader.peek()) {
+                    case BEGIN_ARRAY: reader.beginArray(); depth++; break;
+                    case BEGIN_OBJECT: reader.beginObject(); depth++; break;
+                    case END_ARRAY: reader.endArray(); depth--; break;
+                    case END_OBJECT: reader.endObject(); depth--; break;
+                    case NAME: reader.nextName(); break;
+                    default: reader.skipValue();
+                }
+                if (depth > 32) throw invalid();
+            }
+        }
+        return source;
+    }
+
+    private static boolean webLink(JSONObject entry, String key, boolean image) {
+        Object value = entry.opt(key);
+        if (!(value instanceof String) || ((String) value).length() > (image ? 4096 : 2048)) return false;
+        Uri url = Uri.parse((String) value);
+        return ("https".equals(url.getScheme()) || !image && "http".equals(url.getScheme()))
+                && url.getUserInfo() == null && url.getHost() != null && !url.getHost().isEmpty();
+    }
+
+    private static boolean validReference(JSONObject entry) {
+        if (entry == null) return false;
+        if (entry.has("webImageEdit")) {
+            if (entry.isNull("webImageEdit")) return true;
+            JSONObject edit = entry.optJSONObject("webImageEdit");
+            entry = edit == null ? null : edit.optJSONObject("image");
+            if (entry == null) return false;
+        } else if (entry.has("url")) {
+            return webLink(entry, "url", false);
+        }
+        return webLink(entry, "imageUrl", true) && webLink(entry, "sourceUrl", true)
+                && (!entry.has("thumbnailUrl") || webLink(entry, "thumbnailUrl", true));
+    }
+
+    private static JSONObject cleanDetails(JSONObject input, boolean top) throws Exception {
+        JSONObject result = new JSONObject();
+        if (input.opt("requestId") instanceof String && input.getString("requestId").matches(UUID_PATTERN)) {
+            result.put("requestId", input.getString("requestId"));
+        }
+        if (input.opt("code") instanceof String && input.getString("code").matches("[A-Z][A-Z0-9_]{0,63}")) {
+            result.put("code", input.getString("code"));
+        }
+        JSONObject usage = input.optJSONObject("usage");
+        if (usage != null) {
+            JSONObject clean = new JSONObject();
+            for (String name : new String[]{"inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteInputTokens"}) {
+                Object value = usage.opt(name);
+                if ((value instanceof Integer || value instanceof Long) && usage.getLong(name) >= 0) clean.put(name, value);
+            }
+            if (clean.has("inputTokens") && clean.has("outputTokens")) result.put("usage", clean);
+        }
+        if (!top) return result;
+        JSONObject attempt = input.optJSONObject("failedAttempt");
+        if (attempt != null) result.put("failedAttempt", cleanDetails(attempt, false));
+        JSONObject handoff = input.optJSONObject("handoff");
+        if (handoff != null) result.put("handoff", new JSONObject()
+                .put("title", handoff.getString("title")).put("summary", handoff.getString("summary")));
+        for (String name : new String[]{"continued", "googleSearch", "followupIncomplete"}) {
+            if (Boolean.TRUE.equals(input.opt(name))) result.put(name, true);
+        }
+        Object at = input.opt("imageAt");
+        if ((at instanceof Integer || at instanceof Long) && input.getLong("imageAt") >= 0) result.put("imageAt", at);
+        return result;
     }
 
     private static String id(JSONObject object, String key) throws Exception {

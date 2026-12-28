@@ -34,13 +34,16 @@ export function webSearchImages(output: OutputItem[]) {
 }
 
 export function stripCitationMarkers() {
-  let insideMarker = false;
+  let insideMarker = 0;
   return (delta: string) => {
     let text = "";
     for (const character of delta) {
-      if (character === "\uE200") insideMarker = true;
-      else if (character === "\uE201") insideMarker = false;
-      else if (!insideMarker) text += character;
+      if (character === "\uE200") insideMarker = 1;
+      else if (character === "\uE201") insideMarker = 0;
+      else if (!insideMarker || character === "\n" || insideMarker >= 256) {
+        insideMarker = 0;
+        text += character;
+      } else insideMarker++;
     }
     return text;
   };
@@ -48,9 +51,14 @@ export function stripCitationMarkers() {
 
 export function verifiedMarkdownCitations(text: string, pages: Citation[]) {
   const urls = new Set(pages.map(({ url }) => url));
-  const links = Array.from(text.matchAll(/\[([^\]\r\n]{1,160})\]\(<?(https?:\/\/[^\s>)]+)>?\)/gi),
-    ([, title, url]) => ({ title, url }));
-  return readCitations(links).filter(({ url }) => urls.has(url));
+  const citations: Citation[] = [];
+  for (const [, title, url] of text.matchAll(/\[([^\]\r\n]{1,160})\]\(<?(https?:\/\/(?:[^\s><()]|\([^\s><()]*\))+)>?\)/gi)) {
+    const [citation] = readCitations([{ title, url }]);
+    if (!citation || !urls.delete(citation.url)) continue;
+    citations.push(citation);
+    if (!urls.size || citations.length >= maxCitations) break;
+  }
+  return citations;
 }
 
 type TextSpan = { start: number; length: number; contiguous: boolean };

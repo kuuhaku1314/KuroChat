@@ -3,6 +3,7 @@ import { maxArtifactBytes } from "@kuroneko/protocol/artifacts";
 import { geminiCharts } from "../apps/gateway/src/gemini-artifacts.ts";
 import test from "node:test";
 import { createGeminiProvider } from "../apps/gateway/src/gemini.ts";
+import { geminiGrounding, mergeGrounding } from "../apps/gateway/src/gemini-grounding.ts";
 import { ProviderError } from "../apps/gateway/src/provider.ts";
 
 const input = {
@@ -31,6 +32,29 @@ const inspect = (numbers) => ({ thoughtSignature: "keep-the-signature",
   functionCall: { id: "inspect-2", name: "inspect_web_images", args: { image_numbers: numbers } } });
 const turn = part => stream({ candidates: [{ content: { parts: [part] }, finishReason: "STOP" }],
   usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 3 } });
+
+test("Gemini bounds cumulative SSE data and part counts independently from a single packet", async () => {
+  const response = text => ({ candidates: [{ content: { parts: [{ thought: true, text }] } }] });
+  for (const packets of [Array(5).fill(response("x".repeat(900_000))),
+    [{ candidates: [{ content: { parts: Array(32_769).fill({ text: "a" }) } }] }]]) {
+    const provider = createGeminiProvider(fixtureKey, modelId, async () => stream(...packets));
+    await assert.rejects(Array.fromAsync(provider.generate(input, AbortSignal.timeout(3000))), { code: "GEMINI_INVALID_STREAM" });
+  }
+});
+
+test("Gemini source ranges remain stable across thought parts, repeated excerpts and incremental metadata", () => {
+  const parts = [{ thought: true, text: "hidden" }, { text: "甲🌙中文" }, { text: "乙🌙中文" }];
+  const support = partIndex => ({ segment: { partIndex, text: "中文", startIndex: 7, endIndex: 13 }, groundingChunkIndices: [0] });
+  const frame = n => ({ groundingSupports: [support(n)], groundingChunks: [{ web: { uri: "https://example.org/" + n } }] });
+  const first = mergeGrounding(undefined, frame(1));
+  const metadata = mergeGrounding(mergeGrounding(first, frame(2)), frame(2));
+  const { citations } = geminiGrounding(metadata, "甲🌙中文乙🌙中文", 1, parts);
+  assert.deepEqual(citations.map(c => [c.url, c.range]), [
+    ["https://example.org/1", { start: 4, end: 6 }], ["https://example.org/2", { start: 9, end: 11 }],
+  ]);
+  const chunks = [...Array(32).fill({ web: { uri: "bad" } }), { web: { uri: "https://example.org/valid" } }];
+  assert.equal(geminiGrounding({ groundingChunks: chunks }, "text", 0).citations[0].url, "https://example.org/valid");
+});
 
 test("Gemini inspects only the selected web image, preserves signatures and retries one failed URL with its thumbnail", async () => {
   const requests = [];

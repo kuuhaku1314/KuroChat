@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { after, before, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { getPlatformProxy } from "wrangler";
+import { after, before, beforeEach, test } from "node:test";
+import { gatewayFixture, resetDatabase } from "./gateway-fixture.mjs";
 import { googleSearchTurnNote, maxSummaryInputBytes, maxSummaryLength, summaryRequestSchema, summaryResponseSchema } from "@kuroneko/protocol";
 import { defaultTextContextUnits, maxChatMessages, maxCustomInstructionsLength } from "@kuroneko/protocol/context-budget";
 import app from "../apps/gateway/src/app.ts";
@@ -21,11 +19,12 @@ const bindings = {
 };
 
 before(async () => {
-  const configPath = fileURLToPath(new URL("../apps/gateway/wrangler.jsonc", import.meta.url));
-  platform = await getPlatformProxy({ configPath, persist: false, remoteBindings: false });
+  platform = await gatewayFixture();
   db = platform.env.DB;
-  const sql = await readFile(new URL("../apps/gateway/migrations/0001_gateway.sql", import.meta.url), "utf8");
-  await db.batch(sql.split(";").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+});
+beforeEach(async () => {
+  await Promise.all(tasks);
+  await resetDatabase(db);
 });
 after(async () => {
   await Promise.all(tasks);
@@ -66,7 +65,8 @@ test("summary limits count UTF-8 text independently of JSON, preferences, turn c
   const turns = [{ question: "写", answer }];
   assert.ok(summaryRequestSchema.safeParse(request({ turns, customInstructions: "额外偏好" })).success);
   assert.ok(!summaryRequestSchema.safeParse(request({ turns: [...turns, { question: "!" }] })).success);
-  const full = Array.from({ length: maxChatMessages / 2 }, () => ({ question: "Q" }));
+  assert.ok(!summaryRequestSchema.safeParse(request({ turns: [{ question: "Q" }, { question: "Next" }] })).success);
+  const full = Array.from({ length: maxChatMessages / 2 }, () => ({ question: "Q", answer: "A" }));
   assert.ok(summaryRequestSchema.safeParse(request({ turns: full })).success);
   assert.ok(!summaryRequestSchema.safeParse(request({ turns: [...full, ...full.slice(0, 1)] })).success);
   const summary = "🐈".repeat(maxSummaryLength / 2);
@@ -180,6 +180,7 @@ for (const modelKey of ["openai-terra", gemini]) {
     const row = await db.prepare("SELECT * FROM requests WHERE device_id = ? AND request_id = ?").bind(deviceId, body.requestId).first();
     assert.equal(row.model_key, modelKey);
     assert.equal(row.actual_units, 140);
+    assert.equal(row.lease_expires_at - row.created_at, 90_000);
     assert.ok(!JSON.stringify(row).includes(injection));
   });
 }

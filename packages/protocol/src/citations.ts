@@ -11,12 +11,14 @@ export function groundingSourceHost(url: string, title: string): string | undefi
 export function readCitations(value: unknown): Citation[] {
   if (!Array.isArray(value)) return [];
   const citations: Citation[] = [];
-  for (const item of value.slice(0, maxCitations)) {
+  for (const item of value) {
+    if (citations.length >= maxCitations) break;
     if (typeof item?.url !== "string" || !/^https?:\/\//i.test(item.url) || item.url.length > 2_048) continue;
     try {
       const url = new URL(item.url);
       if (!url.hostname || url.username || url.password || url.href.length > 2_048) continue;
-      const title = typeof item.title === "string" ? item.title.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200) : "";
+      const title = typeof item.title === "string" ? item.title.replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ")
+        .trim().slice(0, 200).replace(/[\uD800-\uDBFF]$/, "") : "";
       const name = typeof item.siteName === "string" ? item.siteName.replace(/[\s\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu, " ").trim() : "";
       const siteName = Array.from(name).slice(0, 80).join("").trimEnd();
       const { start, end } = item.range ?? {};

@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseEnv, stripVTControlCharacters } from "node:util";
 
@@ -31,8 +32,10 @@ function deploymentNames(name) {
 }
 
 function runWrangler(args, capture = false) {
-  const cli = join(project, "node_modules/wrangler/bin/wrangler.js");
-  const result = spawnSync(process.execPath, [cli, ...args], {
+  const require = createRequire(import.meta.url);
+  const manifest = require.resolve("wrangler/package.json");
+  const cli = resolve(dirname(manifest), require(manifest).bin.wrangler);
+  const result = spawnSync(process.execPath, ["--use-env-proxy", cli, ...args], {
     cwd: join(project, gateway), windowsHide: true, encoding: "utf8",
     stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit",
     env: { ...process.env, NO_COLOR: "1" },
@@ -57,6 +60,11 @@ function labelledRows(output) {
     const [, field, value] = match;
     if (field === "name") rows.push({ name: value });
     else if (rows.length) rows.at(-1)[field] = value;
+  }
+  // These two R2 commands do not currently offer a JSON format. Unknown
+  // output must not be mistaken for a fresh account with no buckets/rules.
+  if (!rows.length && output.trim() && !/(?:Listing buckets\.\.\.\s*$|There are no lifecycle rules for bucket)/.test(output)) {
+    throw new Error("无法确认 Wrangler 返回的 R2 列表，已停止创建资源。");
   }
   return rows;
 }
@@ -107,6 +115,8 @@ function initialize(root, names, args, databaseId, preview = false) {
   for (const r2 of config.r2_buckets) r2.bucket_name = { ARTIFACTS: names.artifacts, APP_RELEASES: names.releases }[r2.binding];
   Object.assign(config.vars, {
     OPENAI_ENABLED: String(openai), GEMINI_ENABLED: String(gemini), WEB_SEARCH_PROVIDER: openai ? "openai" : "gemini",
+    OPENAI_IMAGE_ENABLED: String(openai), OPENAI_FILE_OUTPUT_ENABLED: String(openai), OPENAI_VISION: String(openai),
+    GEMINI_IMAGE_ENABLED: String(gemini), GEMINI_CODE_EXECUTION_ENABLED: String(gemini),
     VOICE_PROVIDER: openai ? "openai" : "gemini",
     PAGE_READER_PROVIDER: gemini ? "gemini" : "openai",
   });
@@ -135,6 +145,29 @@ function initialize(root, names, args, databaseId, preview = false) {
   }
 }
 
+function checkProviderSecrets(vars, secrets) {
+  // Explicit tool overrides may require a second API key even if that
+  // provider does not serve any chat models.
+  const selections = [vars.IMAGE_PROVIDER, vars.IMAGE_SEARCH_PROVIDER, vars.PAGE_READER_PROVIDER,
+    vars.WEB_SEARCH_PROVIDER, vars.TITLE_PROVIDER, vars.TRANSCRIPTION_PROVIDER || vars.VOICE_PROVIDER,
+    vars.SPEECH_PROVIDER || vars.VOICE_PROVIDER].map(value => value?.trim().replace(/^shared-/, ""));
+  for (const provider of ["OPENAI", "GEMINI"]) {
+    const key = provider + "_API_KEY";
+    if ((vars[provider + "_ENABLED"] === "true" || selections.includes(provider.toLowerCase())) && !secrets[key]?.trim()) {
+      throw new Error("请先在 apps/gateway/" + privateSecrets + " 填写 " + key + "。");
+    }
+  }
+  if (vars.OPENAI_TEXT_RELAY_ORIGIN?.trim()) {
+    const relay = URL.parse(vars.OPENAI_TEXT_RELAY_ORIGIN.trim());
+    if (!relay || relay.protocol !== "https:" || relay.username || relay.password || relay.pathname !== "/" || relay.search || relay.hash) {
+      throw new Error("OPENAI_TEXT_RELAY_ORIGIN 需要 HTTPS 源地址。");
+    }
+    if (!/^[A-Za-z0-9_-]{32,}$/.test(secrets.OPENAI_TEXT_RELAY_TOKEN?.trim() ?? "")) {
+      throw new Error("请先在 apps/gateway/" + privateSecrets + " 填写有效的 OPENAI_TEXT_RELAY_TOKEN。");
+    }
+  }
+}
+
 export function selfhost(argv, { root = project, run = runWrangler, log = console.log } = {}) {
   const [command, ...rest] = argv;
   if (!command || argv.includes("--help") || argv.includes("-h")) { log(help); return; }
@@ -155,12 +188,7 @@ export function selfhost(argv, { root = project, run = runWrangler, log = consol
       "，绑定 " + (config.routes ?? []).map((route) => route.pattern ?? route).join(", "));
     if (!values.apply) { log("添加 --apply 初始化生产数据库并部署网关。"); return; }
     const secrets = parseEnv(readFileSync(join(directory, privateSecrets), "utf8"));
-    for (const provider of ["OPENAI", "GEMINI"]) {
-      const key = provider + "_API_KEY";
-      if (config.vars?.[provider + "_ENABLED"] === "true" && !secrets[key]?.trim()) {
-        throw new Error("请先在 apps/gateway/" + privateSecrets + " 填写 " + key + "。");
-      }
-    }
+    checkProviderSecrets(config.vars ?? {}, secrets);
     run(["d1", "migrations", "apply", "DB", "--remote", "--config", privateConfig]);
     run(["deploy", "--config", privateConfig, "--secrets-file", privateSecrets]);
     return;
@@ -182,6 +210,7 @@ export function selfhost(argv, { root = project, run = runWrangler, log = consol
     log("本地配置计划：使用 https://" + values.domain + " 和 " + values.provider +
       " 生成 Worker、密钥占位文件和 Android 配置。添加 --apply 执行。");
   } else {
+    if (process.platform === "win32") log("Windows 会继承目录权限，请确认只有授权用户可读取本机密钥文件。");
     log("已生成 Worker 配置、供应商密钥占位文件、Android 网关地址和发行版本配置。请在 apps/gateway/" + privateSecrets + " 填入选定的 Key。");
   }
 }

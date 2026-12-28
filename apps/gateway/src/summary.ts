@@ -91,7 +91,7 @@ export async function generateSummary(c: GatewayContext) {
   // One text pass, including the shared system prompt and tool definitions. No tool rounds or reply storage.
   const units = inputBytes + request.messages.length * messageContextUnits
     + customInstructionsContextUnits(request.customInstructions) + outputTokens + 8192;
-  const rejection = await reserveReply(c.env, { deviceId: device.id, request, units, inputBytes, documents: [] });
+  const rejection = await reserveReply(c.env, { deviceId: device.id, request, units, inputBytes, documents: [] }, 90_000);
   if (rejection) return rejection;
 
   const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(60_000)]);

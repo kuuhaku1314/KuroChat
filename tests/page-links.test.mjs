@@ -31,6 +31,8 @@ test("link parsing respects punctuation, balanced parentheses, query parameters 
     ["https://example.org/", "https://example.org/~"]);
   assert.equal(hasUnsafePageLink(text), false);
   assert.equal(hasUnsafePageLink("2026 年电影推荐"), false);
+  assert.deepEqual(pageLinks([user("-https://example.org/guide")]), ["https://example.org/guide"]);
+  assert.ok(hasUnsafePageLink("+https://example.org/?access_token=private"));
 });
 
 test("unsafe URLs disable the whole set without renumbering pages or reviving an earlier link", () => {

@@ -1,21 +1,18 @@
 import { Browser } from "@capacitor/browser";
 import { Capacitor } from "@capacitor/core";
 import type { ReactNode } from "react";
-
-async function openLink(url: string) {
-  const dest = new URL(url);
-  if (Capacitor.isNativePlatform()) await Browser.open({ url: dest.href });
-  else window.open(dest.href, "_blank", "noopener,noreferrer");
-}
+import { publicUrl } from "@kuroneko/protocol/public-url";
 
 export function ExternalLink({ href, children, className, title }: {
   href?: string; children: ReactNode; className?: string; title?: string;
 }) {
-  return href && /^https?:\/\//i.test(href)
-    ? <a href={href} className={className} title={title}
+  const url = href && publicUrl(href, { keepHash: true, maxLength: 4096 });
+  return url
+    ? <a href={url} className={className} title={title} target="_blank"
       rel="noopener noreferrer" onClick={(event) => {
+        if (!Capacitor.isNativePlatform()) return;
         event.preventDefault();
-        void openLink(href).catch(() => undefined);
+        void Browser.open({ url }).catch(() => undefined);
       }}>{children}</a>
     : <span>{children}</span>;
 }

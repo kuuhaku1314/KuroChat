@@ -10,15 +10,20 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(KuronekoStoragePlugin.class);
         registerPlugin(KuroChatUpdaterPlugin.class);
         registerPlugin(KuroChatSharePlugin.class);
-        if (state != null && state.getBoolean("receivedShare") && Intent.ACTION_SEND.equals(getIntent().getAction())) {
+        if (state != null && Intent.ACTION_SEND.equals(getIntent().getAction())) {
             setIntent(new Intent(Intent.ACTION_MAIN));
         }
         super.onCreate(state);
     }
 
     @Override
-    public void onSaveInstanceState(Bundle state) {
-        super.onSaveInstanceState(state);
-        state.putBoolean("receivedShare", Intent.ACTION_SEND.equals(getIntent().getAction()));
+    protected void onNewIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) {
+            super.onNewIntent(intent);
+            return;
+        }
+        Intent main = new Intent(Intent.ACTION_MAIN);
+        super.onNewIntent(KuroChatSharePlugin.isFreshShare(intent) ? intent : main);
+        setIntent(main);
     }
 }

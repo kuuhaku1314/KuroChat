@@ -1,5 +1,5 @@
 import type { Usage } from "@kuroneko/protocol";
-import { maxArtifactBytes, maxArtifactsPerReply } from "@kuroneko/protocol/artifacts";
+import { maxArtifactBytes, maxArtifactsPerReply, validArtifactName } from "@kuroneko/protocol/artifacts";
 import { ProviderError } from "./provider.ts";
 import type { InlineArtifact } from "./provider.ts";
 
@@ -44,9 +44,15 @@ const encoder = new TextEncoder();
 const maxBase64Chars = 4 * Math.ceil(maxArtifactBytes / 3);
 export const geminiSandboxEventChars = maxBase64Chars * maxArtifactsPerReply + 65_536;
 
+export function assertMarkdownName(filename: unknown, usage?: Usage): asserts filename is string {
+  if (!validArtifactName(filename) || !/\.md$/i.test(filename)) {
+    throw new ProviderError("GEMINI_MARKDOWN_INVALID", "请指定有效的 Markdown 文件名。", true, usage);
+  }
+}
+
 export function markdownArtifact(filename: unknown, markdown: unknown, usage?: Usage): InlineArtifact {
-  if (typeof filename !== "string" || filename.length > 120 || !/^[^\\/\p{Cc}]+\.md$/iu.test(filename) ||
-      typeof markdown !== "string" || !markdown.trim()) {
+  assertMarkdownName(filename, usage);
+  if (typeof markdown !== "string" || !markdown.trim()) {
     throw new ProviderError("GEMINI_MARKDOWN_INVALID", "Gemini 没有返回完整的 Markdown 文件，请重试。", true, usage);
   }
   const bytes = encoder.encode(markdown);

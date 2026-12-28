@@ -1,4 +1,4 @@
-import { artifactMime, maxArtifactsPerReply } from "@kuroneko/protocol/artifacts";
+import { artifactMime, maxArtifactsPerReply, validArtifactName } from "@kuroneko/protocol/artifacts";
 import { artifactKey, readOutputFile } from "./artifacts.ts";
 import type { OutputItem } from "./openai-citations.ts";
 import { openAIHeaders } from "./openai-headers.ts";
@@ -23,7 +23,7 @@ export function outputFiles(items: OutputItem[], sandboxId: string): OutputFile[
         if (type !== "container_file_citation" || container_id !== sandboxId || !containerId.test(container_id) ||
             !file_id || !containerFileId.test(file_id) || typeof filename !== "string") continue;
         const name = filename.split(/[\\/]/).at(-1)?.replace(/\p{Cc}/gu, "").trim();
-        if (!name || name.length > 120 || !name.includes(".") || !artifactMime(name)) continue;
+        if (!validArtifactName(name) || !artifactMime(name)) continue;
         results.set(file_id, { containerId: container_id, fileId: file_id, name });
         // Input citations are removed after checking their source. They must
         // not consume the three slots reserved for deliverable files.

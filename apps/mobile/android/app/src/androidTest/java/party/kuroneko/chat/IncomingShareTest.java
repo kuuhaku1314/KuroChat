@@ -20,6 +20,32 @@ public class IncomingShareTest {
     private final Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
 
     @Test
+    public void ignoresRecentsAndNormalizesSupportedFormats() {
+        Intent send = new Intent(Intent.ACTION_SEND);
+        assertTrue(KuroChatSharePlugin.isFreshShare(send));
+        assertFalse(KuroChatSharePlugin.isFreshShare(send.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)));
+        assertEquals("csv", KuroChatSharePlugin.extension("text/plain; charset=utf-8", "table.csv"));
+        assertEquals("md", KuroChatSharePlugin.extension("text/markdown", "notes"));
+        assertEquals("png", KuroChatSharePlugin.extension("image/*", "photo.PNG"));
+        assertEquals("", KuroChatSharePlugin.extension("text/plain", "photo.jpg"));
+        assertEquals("", KuroChatSharePlugin.extension("image/jpeg", "report.pdf"));
+    }
+
+    @Test
+    public void checksPdfAndImageTypesBeforeOfferingTheFile() throws Exception {
+        File file = File.createTempFile("share-", ".tmp", context.getCacheDir());
+        try {
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+                out.write("%PDF-1.4".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            }
+            KuroChatSharePlugin.checkType(file, "application/pdf");
+            assertThrows(IOException.class, () -> KuroChatSharePlugin.checkType(file, "image/jpeg"));
+        } finally {
+            file.delete();
+        }
+    }
+
+    @Test
     public void acceptsSingleTextAndRejectsMultipleItemsAndFileUris() throws Exception {
         JSObject item = new JSObject();
         File unused = new File(context.getCacheDir(), "unused-share");
@@ -36,6 +62,8 @@ public class IncomingShareTest {
         assertThrows(IOException.class, () -> KuroChatSharePlugin.receive(context, intent, item, unused));
         intent.putExtra(Intent.EXTRA_STREAM, Uri.parse("content://" + context.getPackageName() + ".updates/release.apk"));
         assertThrows(IOException.class, () -> KuroChatSharePlugin.receive(context, intent, item, unused));
+        intent.putExtra(Intent.EXTRA_STREAM, Uri.parse("content://0@" + context.getPackageName() + ".updates/release.apk"));
+        assertThrows(IOException.class, () -> KuroChatSharePlugin.receive(context, intent, item, unused));
     }
 
     @Test @SdkSuppress(minSdkVersion = 29)
@@ -47,6 +75,8 @@ public class IncomingShareTest {
         try {
             Files.write(input.toPath(), csv);
             uri = DownloadFiles.publish(context.getContentResolver(), input, input.getName(), "text/csv");
+            String reportedType = context.getContentResolver().getType(uri);
+            assertEquals(reportedType, "csv", KuroChatSharePlugin.extension(reportedType, input.getName()));
             Intent intent = new Intent(Intent.ACTION_SEND).setType("text/csv").putExtra(Intent.EXTRA_TEXT, "整理表格");
             intent.setClipData(ClipData.newRawUri("", uri));
             JSObject item = new JSObject();
@@ -55,6 +85,7 @@ public class IncomingShareTest {
             uri = null;
             assertEquals("整理表格", item.getString("text"));
             assertEquals(input.getName(), item.getString("name"));
+            assertEquals("text/csv", item.getString("mime"));
             assertArrayEquals(csv, Files.readAllBytes(copy.toPath()));
         } finally {
             if (uri != null) context.getContentResolver().delete(uri, null, null);

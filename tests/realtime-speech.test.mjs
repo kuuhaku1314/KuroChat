@@ -17,6 +17,22 @@ class SpeechSocket extends EventTarget {
   close() { this.closed = true; }
 }
 
+test("closed realtime sockets and oversized speech frames terminate promptly", async () => {
+  for (const state of [1, 2, 3]) {
+    const socket = new SpeechSocket();
+    socket.readyState = state;
+    const stream = realtimeSpeechStream(socket, script, new AbortController().signal);
+    if (state === 1) {
+      socket.message("session.updated");
+      socket.message("response.output_audio.delta", { delta: "A".repeat(786_436) });
+    }
+    const frames = await Array.fromAsync(readEvents(stream));
+    assert.deepEqual(frames.map(frame => frame.event), ["error"]);
+    assert.equal(JSON.parse(frames[0].data), state === 1 ? "invalid_result" : "disconnected");
+    assert.ok(socket.closed);
+  }
+});
+
 test("a one-turn Realtime session reads the provided script and closes on completion or cancellation", async () => {
   const socket = new SpeechSocket();
   const abort = new AbortController();
@@ -99,6 +115,7 @@ test("spoken values and meaning cannot be silently changed when transcript forma
     ["第 12 项", "第 1、2 项"], ["运行 GPT-6.1", "运行 GPT-6.2"],
     ["上午09:05", "上午九点五十分"], ["1002 元", "一千二元"],
     ["总计 $23", "总计 €23"], ["x-2", "x2"],
+    ["总计 -$100", "总计 $100"], ["亏损 -¥500", "亏损 ¥500"],
     ["Use 12 MB", "Use twelve GB"], ["可以关闭。", "不可以关闭。"],
     ["请发给 Alice。", "请发给 Alex。"], ["先保存，再退出。", "先保存。"],
   ]) {

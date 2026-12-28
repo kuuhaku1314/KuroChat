@@ -36,6 +36,17 @@ export function validateGeminiModelId(id: string) {
   return id;
 }
 
+// Reserve room for a short visible answer even on models whose thinking
+// tokens share the output cap. Keep older models' native defaults.
+export const supportsMinimalThinking = (model: string) =>
+  /^gemini-(?:3-flash|3\.1-flash-lite|3\.5-flash-lite|3\.6-flash)(?:-|$)/.test(model);
+
+export function geminiAuxiliaryConfig(model: string) {
+  if (!/^gemini-[34][.-]/.test(model)) return { maxOutputTokens: 2048 };
+  const minimal = supportsMinimalThinking(model);
+  return { maxOutputTokens: minimal ? 2048 : 4096, thinkingConfig: { thinkingLevel: minimal ? "MINIMAL" : "LOW" } };
+}
+
 export function geminiFailure(status: number, usage?: Usage) {
   if (status === 401 || status === 403) {
     return new ProviderError("GEMINI_ACCESS_DENIED", "Gemini 暂时拒绝访问，请联系管理员检查 API 权限和地区设置。", false, usage);

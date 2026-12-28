@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { ChatEvent } from "@kuroneko/protocol";
 import { deltaChunkLength, deltaFrames, replyEvent, reserveReply, runReply } from "./chat.ts";
-import { queueLimitMs, replyLeaseMs, replyWatchdogMs } from "./reply-limits.ts";
+import { queueLimitMs, replyWatchdogMs } from "./reply-limits.ts";
 import type { ReplyInput } from "./chat.ts";
 import { gatewayError } from "./context.ts";
 import type { GatewayEnv } from "./context.ts";
@@ -12,6 +12,9 @@ const inputChunkLength = 32_768;
 const encoder = new TextEncoder();
 const heartbeat = encoder.encode(": keep-alive\n\n");
 const zeroUsage = { inputTokens: 0, outputTokens: 0 };
+const maxFollowers = 6;
+const preCancelLifetime = 60_000;
+type Client = ReadableStreamDefaultController<Uint8Array>;
 type State = {
   phase: "queued" | "running" | "finished";
   requestId: string;
@@ -26,7 +29,8 @@ function chunkKey(prefix: string, index: number) {
 }
 
 export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
-  private clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  private clients = new Map<Client, number>();
+  private finished = false;
   private pulse?: ReturnType<typeof setInterval>;
   private sequence = 0;
   private generation?: AbortController;
@@ -47,14 +51,22 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
         if (rejected) return rejected;
       }
     }
-    const state = this.ctx.storage.kv.get<State>("state");
+    let state = this.ctx.storage.kv.get<State>("state");
     if (!state || state.expiresAt <= Date.now()) {
       return Response.json(gatewayError(requestId, "REPLY_UNAVAILABLE", "服务端的暂存回复已过期或不存在。"), { status: 404 });
     }
     if (request.method === "POST" && state.requestDigest && state.requestDigest !== digest) {
       return Response.json(gatewayError(requestId, "REQUEST_ID_CONFLICT", "请求编号已用于其他消息，请重新发送。"), { status: 409 });
     }
-    return this.follow(state.phase === "finished");
+    if (state.phase !== "finished" && !this.generation &&
+        (state.phase === "running" || Date.now() > state.expiresAt - replyLifetime + queueLimitMs)) {
+      // A reconnect after eviction must not wait for the watchdog, or replay
+      // the original paid model call. Serialize recovery with cancellation.
+      await this.ctx.blockConcurrencyWhile(() => this.recover());
+      state = this.ctx.storage.kv.get<State>("state");
+      if (!state) return Response.json(gatewayError(requestId, "REPLY_UNAVAILABLE", "暂存回复已过期。"), { status: 404 });
+    }
+    return this.follow(state);
   }
 
   private async accept(input: ReplyInput, requestDigest: string) {
@@ -85,40 +97,74 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     }
   }
 
-  private follow(finished: boolean) {
-    let client: ReadableStreamDefaultController<Uint8Array>;
+  private loadSequence() {
+    const [[last] = []] = this.ctx.storage.kv.list({ prefix: "out:", reverse: true, limit: 1 });
+    this.sequence = last ? Number(last.slice(4)) + 1 : 0;
+  }
+
+  private follow(state: State) {
+    if (this.clients.size >= maxFollowers) {
+      return Response.json(gatewayError(state.requestId, "TOO_MANY_FOLLOWERS", "此回复正在多个连接中接收，请稍后重试。", true),
+        { status: 429, headers: { "Retry-After": "5" } });
+    }
+    this.finished = state.phase === "finished";
+    if (!this.sequence) this.loadSequence();
+    let client: Client;
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
         client = controller;
-        for (const [, frame] of this.ctx.storage.kv.list<string>({ prefix: "out:" })) controller.enqueue(encoder.encode(frame));
-        if (finished) controller.close();
-        else {
-          this.clients.add(controller);
-          this.pulse ??= setInterval(() => this.broadcast(heartbeat), 15_000);
-        }
+        this.clients.set(controller, 0);
+        if (!this.finished) this.pulse ??= setInterval(() => this.transient(heartbeat), 15_000);
       },
+      pull: controller => this.pump(controller),
       cancel: () => this.removeClient(client),
     });
     return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform" } });
   }
 
-  private removeClient(client: ReadableStreamDefaultController<Uint8Array>) {
+  private removeClient(client: Client) {
     this.clients.delete(client);
     if (this.clients.size) return;
     if (this.pulse !== undefined) clearInterval(this.pulse);
     this.pulse = undefined;
   }
 
-  private broadcast(frame: Uint8Array) {
-    for (const client of this.clients) {
+  // Each subscriber has a cursor into the same journal. A slow phone never
+  // buffers a second copy of the entire reply and can skip temporary previews.
+  private pump(client: Client, latest?: string) {
+    let next = this.clients.get(client);
+    if (next === undefined) return;
+    try {
+      if (next < this.sequence && (client.desiredSize ?? 0) > 0) {
+        const frame = next === this.sequence - 1 && latest !== undefined
+          ? latest : this.ctx.storage.kv.get<string>(chunkKey("out:", next));
+        if (!frame) throw new Error("Reply frame unavailable");
+        // enqueue may synchronously request the next frame in workerd.
+        this.clients.set(client, ++next);
+        client.enqueue(encoder.encode(frame));
+      }
+      if (this.finished && next === this.sequence && this.clients.has(client)) {
+        client.close();
+        this.removeClient(client);
+      }
+    } catch (error) {
+      this.removeClient(client);
+      client.error(error);
+    }
+  }
+
+  private transient(frame: Uint8Array) {
+    for (const [client, next] of this.clients) {
+      if (next !== this.sequence || (client.desiredSize ?? 0) <= 0) continue;
       try { client.enqueue(frame); }
       catch { this.removeClient(client); }
     }
   }
 
   private append(frame: string) {
-    this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
-    this.broadcast(encoder.encode(frame));
+    this.ctx.storage.kv.put(chunkKey("out:", this.sequence), frame);
+    this.sequence++;
+    for (const client of this.clients.keys()) this.pump(client, frame);
   }
 
   private publish(event: ChatEvent) {
@@ -126,7 +172,7 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     // Previews are replaceable, and a late subscriber may arrive midway through a frame.
     // Only persist the final image and its position in the conversation.
     if (event.event === "image_preview") {
-      this.broadcast(encoder.encode(frame));
+      this.transient(encoder.encode(frame));
       return;
     }
     if (event.event === "image_ready") this.ctx.storage.kv.put("delivered", event.data);
@@ -147,18 +193,20 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     }
     const frames = [...deltaFrames(finalText), replyEvent(event)];
     const expiresAt = state.deviceId ? Date.now() + replyLifetime : state.expiresAt;
-    this.ctx.storage.transactionSync(() => {
-      for (const frame of frames) this.ctx.storage.kv.put(chunkKey("out:", this.sequence++), frame);
+    const committed = this.ctx.storage.transactionSync(() => {
+      if (this.ctx.storage.kv.get<State>("state")?.phase === "finished") return false;
+      frames.forEach((frame, index) => this.ctx.storage.kv.put(chunkKey("out:", this.sequence + index), frame));
       this.ctx.storage.kv.put("state", { ...state, phase: "finished", expiresAt });
       this.ctx.storage.kv.delete("delivered");
       this.removeInput();
+      return true;
     });
-    for (const frame of frames) this.broadcast(encoder.encode(frame));
-    for (const client of this.clients) {
-      try { client.close(); }
-      catch { /* The HTTP subscriber may have disconnected. */ }
-      finally { this.removeClient(client); }
-    }
+    if (!committed) return;
+    this.sequence += frames.length;
+    this.finished = true;
+    if (this.pulse !== undefined) clearInterval(this.pulse);
+    this.pulse = undefined;
+    for (const client of this.clients.keys()) this.pump(client);
     await this.ctx.storage.setAlarm(expiresAt);
   }
 
@@ -170,10 +218,21 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
       return;
     }
     if (state?.deviceId) await settle(this.env.DB, state.deviceId, requestId, state.phase === "queued" || state.imageOnly ? zeroUsage : undefined);
-    this.sequence = Array.from(this.ctx.storage.kv.list({ prefix: "out:" })).length;
-    await this.finish(state ?? { phase: "queued", requestId, expiresAt: Date.now() + replyLeaseMs }, {
+    this.loadSequence();
+    await this.finish(state ?? { phase: "queued", requestId, expiresAt: Date.now() + preCancelLifetime }, {
       event: "error", data: gatewayError(requestId, "GENERATION_STOPPED", "已停止生成。"),
     });
+  }
+
+  private async recover() {
+    const state = this.ctx.storage.kv.get<State>("state");
+    if (!state || state.phase === "finished" || this.generation) return;
+    const queued = state.phase === "queued";
+    if (queued && Date.now() <= state.expiresAt - replyLifetime + queueLimitMs) return;
+    await settle(this.env.DB, state.deviceId!, state.requestId, queued || state.imageOnly ? zeroUsage : undefined);
+    this.loadSequence();
+    const message = queued ? "生成任务未能及时启动，请重试。" : "服务端生成中断，已保留收到的内容。";
+    await this.finish(state, { event: "error", data: gatewayError(state.requestId, "GENERATION_INTERRUPTED", message, true) });
   }
 
   async alarm() {
@@ -181,25 +240,20 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     if (!state) return;
     if (state.expiresAt <= Date.now()) {
       await this.ctx.storage.deleteAll();
+      this.sequence = 0;
+      this.finished = false;
       return;
     }
     if (state.phase === "finished") {
       await this.ctx.storage.setAlarm(state.expiresAt);
       return;
     }
-    if (this.generation) return;
-    if (state.phase === "running") {
-      // A restart can interrupt an in-flight model call. Keep its journal without sending another paid request.
-      await settle(this.env.DB, state.deviceId!, state.requestId, state.imageOnly ? zeroUsage : undefined);
-      this.sequence = Array.from(this.ctx.storage.kv.list({ prefix: "out:" })).length;
-      await this.finish(state, { event: "error", data: gatewayError(state.requestId, "GENERATION_INTERRUPTED", "服务端生成中断，已保留收到的内容。", true) });
+    if (this.generation) {
+      await this.ctx.storage.setAlarm(Date.now() + 30_000);
       return;
     }
-    // Preserve the quota lease if alarm delivery is delayed past the start window.
-    if (Date.now() > state.expiresAt - replyLifetime + queueLimitMs) {
-      await settle(this.env.DB, state.deviceId!, state.requestId, zeroUsage);
-      await this.finish(state, { event: "error", data: gatewayError(state.requestId, "GENERATION_INTERRUPTED", "生成任务未能及时启动，请重试。", true) });
-      return;
+    if (state.phase === "running" || Date.now() > state.expiresAt - replyLifetime + queueLimitMs) {
+      return this.ctx.blockConcurrencyWhile(() => this.recover());
     }
 
     const encoded = Array.from(this.ctx.storage.kv.list<string>({ prefix: "in:" }), ([, chunk]) => chunk).join("");
@@ -208,7 +262,10 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
     this.generation = controller;
     let delta: ChatEvent<"delta"> | undefined;
     let lastDelta = 0;
+    let delayed: ReturnType<typeof setTimeout> | undefined;
     const flushDelta = () => {
+      if (delayed !== undefined) clearTimeout(delayed);
+      delayed = undefined;
       if (!delta) return;
       for (const frame of deltaFrames(delta)) this.append(frame);
       delta = undefined;
@@ -219,13 +276,14 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
         await txn.put("state", { ...state, phase: "running" });
         await txn.setAlarm(Date.now() + replyWatchdogMs);
       });
-      this.removeInput();
+      this.ctx.storage.transactionSync(() => this.removeInput());
       await runReply(this.env, input, controller, (event, finalText) => {
         if (event.event === "delta") {
           if (delta && (delta.data.itemId !== event.data.itemId || delta.data.partIndex !== event.data.partIndex)) flushDelta();
           if (delta) delta.data.text += event.data.text;
           else delta = { ...event, data: { ...event.data } };
           if (Date.now() - lastDelta >= 75 || delta.data.text.length >= deltaChunkLength) flushDelta();
+          else delayed ??= setTimeout(flushDelta, 75 - (Date.now() - lastDelta));
           return;
         }
         flushDelta();
@@ -233,6 +291,7 @@ export class ReplyJob extends DurableObject<GatewayEnv["Bindings"]> {
         this.publish(event);
       });
     } finally {
+      if (delayed !== undefined) clearTimeout(delayed);
       this.generation = undefined;
     }
   }

@@ -4,7 +4,7 @@ import {
   AlertCircle, ArrowUp, ChevronDown, ClipboardPaste, Globe2,
   Lightbulb, LoaderCircle, Mic, Plus, Settings, ShieldCheck, Square, SquarePen, WifiOff, X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ClipboardEvent, DragEvent, FormEvent, ReactNode } from "react";
 import type { DeviceUsage } from "@kuroneko/protocol";
 import type { Citation } from "@kuroneko/protocol/citations";
@@ -70,11 +70,30 @@ function includesOverlay(current: Overlay | null, panel: Overlay) {
   return current === "manage" && panel === "history";
 }
 
+function watchNetwork(refresh: () => void) {
+  window.addEventListener("online", refresh);
+  window.addEventListener("offline", refresh);
+  return () => {
+    window.removeEventListener("online", refresh);
+    window.removeEventListener("offline", refresh);
+  };
+}
+
+// Transcript actions use the latest draft and voice state, without changing
+// every child callback as the user types or the recording clock advances.
+function useTranscriptAction<Args extends unknown[]>(action: (...args: Args) => void) {
+  const current = useRef(action);
+  useLayoutEffect(() => { current.current = action; });
+  return useCallback((...args: Args) => current.current(...args), []);
+}
+
 function Pairing({ pair, exportLocal }: { pair(code: string): Promise<void>; exportLocal?: () => void }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [pasted, setPasted] = useState(false);
+  const pasteTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(pasteTimer.current), []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -98,7 +117,8 @@ function Pairing({ pair, exportLocal }: { pair(code: string): Promise<void>; exp
       if (text.trim()) {
         setCode(text.trim().slice(0, 64));
         setPasted(true);
-        setTimeout(() => setPasted(false), 1800);
+        clearTimeout(pasteTimer.current);
+        pasteTimer.current = setTimeout(() => setPasted(false), 1800);
       } else {
         setError("剪贴板里还没有配对码，请先复制后再粘贴。");
       }
@@ -163,15 +183,21 @@ function Pairing({ pair, exportLocal }: { pair(code: string): Promise<void>; exp
 export default function App() {
   const chat = useChat();
   const updates = useAppUpdate();
-  const [{ overlay, exiting }, updateOverlay] = useState<{ overlay: Overlay | null; exiting: Overlay | null }>({
-    overlay: null, exiting: null,
+  const online = useSyncExternalStore(watchNetwork, () => navigator.onLine);
+  const [{ overlay, exiting, instances }, updateOverlay] = useState<{
+    overlay: Overlay | null; exiting: Overlay | null; instances: Partial<Record<Overlay, number>>;
+  }>({
+    overlay: null, exiting: null, instances: {},
   });
   const setOverlay = useCallback((next: Overlay | null) => {
     const animate = !document.hidden && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     updateOverlay((previous) => {
       const current = previous.overlay;
       if (current === next) return previous;
-      return { overlay: next, exiting: animate && current && !includesOverlay(next, current) ? current : null };
+      const instances = next && !includesOverlay(current, next)
+        ? { ...previous.instances, [next]: (previous.instances[next] ?? 0) + 1 }
+        : previous.instances;
+      return { overlay: next, exiting: animate && current && !includesOverlay(next, current) ? current : null, instances };
     });
   }, []);
   useEffect(() => {
@@ -184,7 +210,7 @@ export default function App() {
   function renderPanel(name: Overlay, children: ReactNode) {
     const active = includesOverlay(overlay, name);
     if (!active && !includesOverlay(exiting, name)) return null;
-    return <PanelClosing value={!active}>{children}</PanelClosing>;
+    return <PanelClosing key={name + (instances[name] ?? 0)} value={!active}>{children}</PanelClosing>;
   }
 
   const [managed, setManaged] = useState<Conversation | null>(null);
@@ -218,7 +244,7 @@ export default function App() {
   const [usageError, setUsageError] = useState("");
   const [recordSeconds, setRecordSeconds] = useState(0);
 
-  const voice = useVoice(chat.token, chat.activeId, chat.model?.key, (text) => {
+  const voice = useVoice(chat.token, chat.activeId, chat.model, (text) => {
     setDraft((previous) => ({
       ...previous,
       text: [previous.text.trimEnd(), text].filter(Boolean).join("\n"),
@@ -242,6 +268,7 @@ export default function App() {
   const stopSpeech = voice.stopSpeech;
   const input = useRef<HTMLTextAreaElement>(null);
   const focusQuote = useRef<Draft | null>(null);
+  const focusAttachment = useRef<PreparedImage | PreparedDocument | null>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
   const draftRevision = useRef(0);
   const currentDraft = useRef({ attachmentDraft, slotKey });
@@ -251,6 +278,9 @@ export default function App() {
   const overlayRef = useRef(overlay);
   overlayRef.current = overlay;
   const backupRunning = useRef(false);
+  const actionRunning = useRef(false);
+  const formRunning = useRef(false);
+  const setFormBusy = useCallback((busy: boolean) => { formRunning.current = busy; }, []);
   const [messageTarget, setMessageTarget] = useState<{ conversationId: string; messageId: string } | null>(null);
 
   useEffect(() => {
@@ -288,8 +318,9 @@ export default function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     const listener = NativeApp.addListener("backButton", () => {
-      if (backupRunning.current) return;
-      if (overlayRef.current === "instructions" || overlayRef.current === "backup" || overlayRef.current === "device-name") setOverlay("settings");
+      if (backupRunning.current || actionRunning.current || formRunning.current) return;
+      if (overlayRef.current === "instructions" || overlayRef.current === "backup" ||
+          overlayRef.current === "update" || overlayRef.current === "device-name") setOverlay("settings");
       else if (overlayRef.current === "delete") setOverlay("manage");
       else if (overlayRef.current === "manage") setOverlay("history");
       else if (overlayRef.current === "clear" || overlayRef.current === "disconnect") setOverlay("settings");
@@ -302,25 +333,36 @@ export default function App() {
     return () => { void listener.then((handle) => handle.remove()); };
   }, [setOverlay]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const field = input.current;
     if (!field) return;
-    field.style.height = "auto";
-    field.style.height = `${Math.min(156, field.scrollHeight)}px`;
-  }, [draft.text, chat.token]);
+    const resize = () => {
+      field.style.height = "auto";
+      field.style.height = `${Math.min(156, field.scrollHeight)}px`;
+    };
+    resize();
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [draft.text, chat.token, chat.ready, chat.preferences.font, updates.starting, updates.release]);
 
-  function act(action: () => Promise<unknown>, next: Overlay | null = null) {
+  async function act(action: () => Promise<unknown>, next: Overlay | null = null) {
+    if (actionRunning.current) return;
+    actionRunning.current = true;
     setActionError("");
-    void action().then(() => setOverlay(next)).catch((error) => {
+    try {
+      await action();
+      if (overlayRef.current === overlay) setOverlay(next);
+    } catch (error) {
       setActionError(errorText(error));
-      setOverlay(null);
-    });
+      if (overlayRef.current === overlay) setOverlay(null);
+    } finally { actionRunning.current = false; }
   }
 
   function resetComposerMedia() {
     voice.cancelRecording();
     voice.stopSpeech();
     ++draftRevision.current;
+    focusAttachment.current = null;
     setAttachmentDraft(null);
     setPreparing(false);
   }
@@ -332,7 +374,7 @@ export default function App() {
   }
 
   async function prepareForModel(file: File) {
-    const mime = documentMime(file.name);
+    const mime = documentMime(file.name, file.type);
     if (mime && !chat.model?.files) throw new Error("当前助手暂不支持读取文件，可以切换到支持文件的助手。");
     if (!mime && !chat.model?.vision) throw new Error("当前助手暂不支持图片，请选择 PDF、TXT、CSV 或 Markdown 文件。");
     return mime ? prepareDocument(file, mime) : prepareImage(file);
@@ -363,7 +405,10 @@ export default function App() {
     setActionError("");
     try {
       const attachment = await prepareForModel(file);
-      if (draftRevision.current === revision) setAttachmentDraft(attachment);
+      if (draftRevision.current === revision) {
+        setAttachmentDraft(attachment);
+        return attachment;
+      }
     } catch (error) {
       if (draftRevision.current === revision) setActionError(errorText(error));
     } finally {
@@ -375,7 +420,7 @@ export default function App() {
     const files = event.clipboardData?.files;
     if (canSend && accepts && files && files.length > 0) {
       const file = files[0];
-      if (file.type.startsWith("image/") || documentMime(file.name)) {
+      if (file.type.startsWith("image/") || documentMime(file.name, file.type)) {
         event.preventDefault();
         void chooseAttachment(file);
         return;
@@ -389,7 +434,7 @@ export default function App() {
     }
   }
 
-  async function selectImageForDraft(image: ChatImage, generated?: boolean) {
+  async function selectImageForDraft(image: ChatImage, generated?: boolean, edit = false) {
     const revision = draftRevision.current;
     setOverlay(null);
     if (attachmentDraft) { setActionError("请先发送或移除草稿中的附件，再选择这张图片。"); return; }
@@ -397,8 +442,12 @@ export default function App() {
     try {
       const blob = await imageFiles.exportBlob(image, !generated);
       if (revision !== draftRevision.current) return;
-      await chooseAttachment(new File([blob], image.name, { type: blob.type }));
-      if (revision === draftRevision.current) input.current?.focus();
+      const attachment = await chooseAttachment(new File([blob], image.name, { type: blob.type }));
+      if (!attachment || revision !== draftRevision.current) return;
+      focusAttachment.current = attachment;
+      if (edit && !drafts.get(slotKey).draft.text.trim()) {
+        setDraft(previous => previous.text.trim() ? previous : { ...previous, fromVoice: false, text: "请修改这张图片，" });
+      }
     } catch {
       if (revision === draftRevision.current) {
         setPreparing(false);
@@ -511,7 +560,7 @@ export default function App() {
     if (overlayRef.current !== "handoff" || currentDraft.current.slotKey !== slotKey) return;
     setMessageTarget(null);
     setActionError("");
-    ++draftRevision.current;
+    resetComposerMedia();
     await chat.select(null);
     setOverlay(null);
   }
@@ -535,15 +584,16 @@ export default function App() {
   }
   useEffect(() => {
     // A closing modal keeps the composer inert until the exit animation finishes.
-    if (!focusQuote.current || overlay === "reply-details" || exiting === "reply-details") return;
-    const expected = focusQuote.current;
+    if ((!focusQuote.current && !focusAttachment.current) || exiting) return;
+    const expected = focusQuote.current ? draft === focusQuote.current : attachmentDraft === focusAttachment.current;
     focusQuote.current = null;
+    focusAttachment.current = null;
     const field = input.current;
-    if (overlay || draft !== expected || !field || field.disabled) return;
+    if (overlay || !expected || !field || field.disabled) return;
     field.focus({ preventScroll: true });
     field.setSelectionRange(field.value.length, field.value.length);
     field.scrollTop = field.scrollHeight;
-  }, [overlay, exiting, draft]);
+  }, [overlay, exiting, draft, attachmentDraft]);
   const canRecord = !chat.busyId && !chat.loadingHistory && !chat.contextFull && !preparing && !speechLoading && !awaitingReply;
   const hasDraft = Boolean(draft.text.trim() || attachmentDraft);
   const accepts = [
@@ -564,6 +614,17 @@ export default function App() {
   const composerPlaceholder = chat.contextFull
     ? "这段对话已满，请开启新对话继续"
     : "询问 KuroChat";
+
+  const transcript = {
+    suggest: useTranscriptAction(suggest),
+    openModels: useTranscriptAction(() => { if (chat.config && !chat.busyId && !voice.capture) setOverlay("models"); }),
+    regenerate: useTranscriptAction((prompt: string) => void sendMessage(prompt, true)),
+    stopReply: useTranscriptAction(chat.stop),
+    editLastQuestion: useTranscriptAction((text: string) => { voice.stopSpeech(); void chat.editLastQuestion(text); }),
+    continueReply: useTranscriptAction(() => void sendMessage("请接着上一条回复继续写。", false, undefined, false, true)),
+    readVoice: useTranscriptAction(readVoice),
+    replay: useTranscriptAction(voice.replay),
+  };
 
   if (updates.starting || updates.release) {
     return (
@@ -632,7 +693,7 @@ export default function App() {
               type="button"
               className="model-pill"
               aria-label={chat.activeId ? "查看当前对话助手与思考深度" : "切换聊天助手"}
-              disabled={Boolean(chat.busyId) || !chat.config || !draftSlot.ready || (!chat.model && !needsHandoffModel)}
+              disabled={Boolean(chat.busyId || voice.capture) || !chat.config || !draftSlot.ready || (!chat.model && !needsHandoffModel)}
               onClick={() => setOverlay(chat.activeId ? "info" : "models")}
             >
               <span className="model-pill-name">{chat.model?.label ?? (needsHandoffModel ? "请选择助手" : "KuroChat")}</span>
@@ -702,23 +763,16 @@ export default function App() {
         searchReady={searchEnabled}
         playback={voice.playback}
         receipts={voice.receipts}
-        replay={voice.replay}
-        canSynthesizeVoice={Boolean(chat.token && speechProvider(chat.model) && !voice.capture && navigator.onLine)}
-        readVoice={readVoice}
+        canSynthesizeVoice={Boolean(chat.token && speechProvider(chat.model) && !voice.capture && online)}
         stopPlayback={voice.stopSpeech}
-        suggest={suggest}
         openImage={openImage}
         openDetails={openDetails}
         openSources={openSources}
-        openModels={() => { if (chat.config && !chat.busyId) setOverlay("models"); }}
-        regenerate={(prompt) => void sendMessage(prompt, true)}
-        stopReply={chat.stop}
-        editLastQuestion={text => { voice.stopSpeech(); void chat.editLastQuestion(text); }}
-        continueReply={() => void sendMessage("请接着上一条回复继续写。", false, undefined, false, true)}
+        {...transcript}
       />
 
       <div className="composer-area">
-        <IncomingShare receive={receiveShare} disabled={!draftSlot.ready || chat.loadingHistory || chat.contextFull || preparing ||
+        <IncomingShare receive={receiveShare} disabled={!draftSlot.ready || !chat.model || chat.loadingHistory || chat.contextFull || preparing ||
           overlay === "handoff" || overlay === "edit-handoff" || Boolean(voice.capture || chat.busyId)}
           hasAttachment={Boolean(attachmentDraft)} />
         {error && (
@@ -879,7 +933,7 @@ export default function App() {
                   aria-pressed={searchEnabled}
                   title={searchEnabled ? "已开启联网搜索，点击关闭" : "点击开启联网搜索"}
                   aria-label={searchEnabled ? "关闭联网搜索" : "开启联网搜索"}
-                  disabled={Boolean(chat.busyId) || chat.contextFull}
+                  disabled={Boolean(chat.busyId || voice.capture) || chat.contextFull}
                   onClick={() => {
                     const next = searchEnabled ? "off" : "auto";
                     void chat.savePreferences({ ...chat.preferences, searchMode: next }).catch((error) => setActionError(errorText(error)));
@@ -896,7 +950,7 @@ export default function App() {
                   type="button"
                   title={`思考深度：${effortMeta[chat.reasoningEffort].label}`}
                   aria-label={`思考深度：${effortMeta[chat.reasoningEffort].label}`}
-                  disabled={Boolean(chat.busyId) || chat.contextFull}
+                  disabled={Boolean(chat.busyId || voice.capture) || chat.contextFull}
                   onClick={() => setOverlay("reasoning")}
                 >
                   <Lightbulb size={15} strokeWidth={1.9} />
@@ -970,7 +1024,7 @@ export default function App() {
         />,
       )}
       {conversation && chat.model && renderPanel("handoff",
-        <HandoffPanel source={{
+        <HandoffPanel onBusyChange={setFormBusy} source={{
           token: chat.token, conversation, label: chat.model.label, messages: chat.messages,
           draftText: draft.text, openDraft: () => select(null),
           session: { conversationId: conversation.id, modelKey: conversation.modelKey, searchMode: chat.searchMode,
@@ -979,7 +1033,7 @@ export default function App() {
         }} close={close} save={continueWithSummary} />,
       )}
       {handoff && renderPanel("edit-handoff",
-        <HandoffPanel draft={handoff} close={close} save={editHandoff} />,
+        <HandoffPanel onBusyChange={setFormBusy} draft={handoff} close={close} save={editHandoff} />,
       )}
       {chat.model && chat.model.reasoningEfforts.length > 1 && renderPanel("reasoning",
         <ReasoningPanel
@@ -1013,7 +1067,6 @@ export default function App() {
             play: voice.preview,
             stop: voice.stopSpeech,
             playback: voice.playback?.id === voicePreviewId ? voice.playback : null,
-            error: actionError,
           }}
           save={(preferences) => {
             if (preferences.voice !== chat.preferences.voice || preferences.voiceAutoplay !== chat.preferences.voiceAutoplay) voice.stopSpeech();
@@ -1028,7 +1081,7 @@ export default function App() {
         />,
       )}
       {updates.supported && renderPanel("update",
-        <Panel title="应用更新" subtitle={updates.version ? `当前版本 ${updates.version}` : undefined} close={close}>
+        <Panel title="应用更新" subtitle={updates.version ? `当前版本 ${updates.version}` : undefined} close={() => setOverlay("settings")}>
           <div className="update-panel">
             {updates.status && <p role="status">{updates.status}</p>}
             <button type="button" className="text-link-button" disabled={updates.checking}
@@ -1037,10 +1090,12 @@ export default function App() {
         </Panel>,
       )}
       {chat.config && renderPanel("device-name",
-        <DeviceNamePanel value={chat.config.device.label} close={() => setOverlay("settings")} save={chat.renameDevice} />,
+        <DeviceNamePanel onBusyChange={setFormBusy} value={chat.config.device.label}
+          close={() => setOverlay("settings")} save={chat.renameDevice} />,
       )}
       {renderPanel("instructions",
         <InstructionsPanel
+          onBusyChange={setFormBusy}
           value={chat.preferences.customInstructions}
           detail={chat.preferences.answerDetail}
           close={() => setOverlay("settings")}
@@ -1057,6 +1112,7 @@ export default function App() {
       )}
       {managed && renderPanel("manage",
         <ManagePanel
+          key={managed.id}
           item={managed}
           busy={chat.busyId === managed.id}
           close={() => setOverlay("history")}
@@ -1104,7 +1160,7 @@ export default function App() {
           ask={chat.model?.vision && canSend && !viewImage.jpeg
             ? () => void selectImageForDraft(viewImage.image, viewImage.generated) : undefined}
           edit={chat.model?.imageEditing && canSend && !viewImage.jpeg
-            ? () => void selectImageForDraft(viewImage.image, viewImage.generated) : undefined} />,
+            ? () => void selectImageForDraft(viewImage.image, viewImage.generated, true) : undefined} />,
       )}
     </main>
   );

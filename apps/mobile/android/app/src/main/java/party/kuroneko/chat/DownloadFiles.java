@@ -11,6 +11,7 @@ import android.provider.MediaStore;
 import androidx.annotation.RequiresApi;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -30,10 +31,21 @@ final class DownloadFiles {
         return intent;
     }
 
+    static OutputStream openOutput(ContentResolver resolver, Uri destination) throws IOException {
+        OutputStream output;
+        try {
+            output = resolver.openOutputStream(destination, "wt");
+        } catch (IllegalArgumentException | UnsupportedOperationException | FileNotFoundException unsupported) {
+            // Some document providers only support the base write mode.
+            output = resolver.openOutputStream(destination, "w");
+        }
+        if (output == null) throw new IOException();
+        return output;
+    }
+
     static void copyTo(ContentResolver resolver, File source, Uri destination) throws IOException {
         try (InputStream input = new FileInputStream(source);
-             OutputStream output = resolver.openOutputStream(destination, "w")) {
-            if (output == null) throw new IOException();
+             OutputStream output = openOutput(resolver, destination)) {
             byte[] buffer = new byte[64 * 1024];
             for (int count; (count = input.read(buffer)) != -1; ) output.write(buffer, 0, count);
         }

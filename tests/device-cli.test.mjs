@@ -9,11 +9,13 @@ import { fileURLToPath } from "node:url";
 import { hashCredential } from "../apps/gateway/src/identity.ts";
 import { pairProduction } from "../apps/gateway/scripts/pair-production.mjs";
 import { deviceCommand } from "../apps/gateway/scripts/devices.mjs";
+import { migrations } from "./gateway-fixture.mjs";
 
 function gatewayDatabase(t) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  db.exec(readFileSync(new URL("../apps/gateway/migrations/0001_gateway.sql", import.meta.url), "utf8"));
+  db.exec("PRAGMA foreign_keys = ON");
+  for (const sql of migrations) db.exec(sql);
   return db;
 }
 

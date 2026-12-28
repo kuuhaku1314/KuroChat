@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { publicUrl } from "./public-url.ts";
 import { imageAspects, imageQualities, maxImagePromptLength, type ImageOptions } from "./images.ts";
 
 export type WebImage = { imageUrl: string; sourceUrl: string; thumbnailUrl?: string; caption?: string };
@@ -13,15 +14,7 @@ export const webImageReferenceSchema = z.strictObject({
 });
 
 function imageLink(value: unknown): string | undefined {
-  if (typeof value !== "string" || value.length > 4096 || !/^https:\/\//i.test(value)) return;
-  try {
-    const url = new URL(value);
-    const host = url.hostname.toLowerCase().replace(/\.$/, "");
-    if (url.protocol !== "https:" || url.username || url.password || url.port || url.href.length > 4096) return;
-    // Accept DNS hostnames only. A search result should never open a literal IP or a local network name.
-    if (!host.includes(".") || !/\.[a-z][a-z0-9-]*$/.test(host) || /\.(?:localhost|local|internal|lan|home|arpa)$/.test(host)) return;
-    return url.href;
-  } catch { return; }
+  return typeof value === "string" ? publicUrl(value, { httpsOnly: true, keepHash: true, maxLength: 4096 }) : undefined;
 }
 
 export function readWebImages(value: unknown): WebImage[] {
@@ -32,7 +25,8 @@ export function readWebImages(value: unknown): WebImage[] {
     const sourceUrl = imageLink(item?.sourceUrl);
     if (!imageUrl || !sourceUrl || results.some(image => image.imageUrl === imageUrl)) continue;
     const thumbnailUrl = imageLink(item.thumbnailUrl);
-    const caption = typeof item.caption === "string" ? item.caption.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 240) : "";
+    const caption = typeof item.caption === "string" ? item.caption.replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ")
+      .trim().slice(0, 240).replace(/[\uD800-\uDBFF]$/, "") : "";
     results.push({ imageUrl, sourceUrl, ...(thumbnailUrl ? { thumbnailUrl } : {}), ...(caption ? { caption } : {}) });
     if (results.length === maxWebImages) break;
   }

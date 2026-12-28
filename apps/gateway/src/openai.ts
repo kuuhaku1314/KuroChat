@@ -321,7 +321,7 @@ export function createOpenAIProvider(
     files,
     outputBudget,
     additionalReservation(request, initialUnits, webImageReadLimit = 0) {
-      const rounds = request.imageMode === "retry" ? 0 : maxAssistantToolRounds + Number(request.searchMode === "auto" || (request.searchMode === "on" && request.imageSearch === true)) + Number(Boolean(request.fileOutput))
+      const rounds = request.imageMode === "retry" ? 0 : maxAssistantToolRounds + Number(request.searchMode === "auto" || request.searchMode === "on") + Number(Boolean(request.fileOutput))
         + Number(webImageReadLimit > 0);
       return continuationReservation(rounds, initialUnits, request.fileOutput ? Math.max(4096, outputBudget(request.reasoningEffort)) : outputBudget(request.reasoningEffort));
     },
@@ -340,9 +340,9 @@ export function createOpenAIProvider(
       const webRequestTool = webSearchService ? { ...searchRequestTool, parameters: searchQueryParameters }
         : orderedParts ? plannedSearchTool(Boolean(canRunPython), image) : searchRequestTool;
       const refineSearch = groundedSearch && (automaticSearch || forcedSearch) ? job.refineGoogleSearch : undefined;
-      const inspectSearch = Boolean(orderedParts && vision && job.reserveSearchImageRead && imageSearchService);
+      const inspectSearch = Boolean(orderedParts && vision && job.reserveSearchImageRead && job.searchImageSlots !== 0 && imageSearchService);
       const imageRequestTool = imageSearchService ? { ...imageSearchRequestTool,
-        parameters: inspectSearch ? imageSearchParameters : searchQueryParameters } : imageSearchRequestTool;
+        parameters: inspectSearch ? imageSearchParameters(job.searchImageSlots) : searchQueryParameters } : imageSearchRequestTool;
       const webImageRefs = retryImage ? [] : readWebImages(request.webImageReferences);
       const requestedLimit = job.webImageReadLimit ?? 0;
       const readLimit = vision && Number.isSafeInteger(requestedLimit) ? Math.max(0, Math.min(requestedLimit, webImageRefs.length)) : 0;
@@ -399,8 +399,10 @@ export function createOpenAIProvider(
         const canRequestSearch = webEnabled && (automaticSearch || forcedSearch && !forceNativeWeb) && !searchRequested && !searchUsed;
         const canStartSearch = !pagesRead && !inspection && !inspectingGenerated && !sandboxId && !searchUsed;
         const searchAvailable = canStartSearch && (forceNativeWeb || searchRequested);
+        const dedicatedSearch = searchAvailable && (orderedParts || searchRequested);
         const searchContinuation = searchUsed && !pagesRead;
         const availableTools = tools.filter((tool) => tool.type === "web_search" ? searchAvailable
+          : searchContinuation ? localTools && assistantTools.some(t => t.name === tool.name)
           : pagesRead ? orderedParts && (tool.name === pythonTool.name && session.allowPageAnalysis ||
             tool.name === imageTool.name && session.allowPageImage || localTools && assistantTools.some(t => t.name === tool.name))
           : tool.name === pageTool?.definition.name ? !searchRequested && !searchUsed
@@ -414,7 +416,7 @@ export function createOpenAIProvider(
         const requiredFunctions = forceNativeWeb ? undefined : selection?.functions;
         const mode = searchAvailable ? "required" : "auto";
         const toolChoice = inspection || inspectingGenerated || reviewingImage || pagesRead && !orderedParts ? "none"
-          : imageSearchMode || orderedParts && searchAvailable ? { type: "web_search" } : sandboxId ? "required" : retryImage && canEdit
+          : imageSearchMode || dedicatedSearch ? { type: "web_search" } : sandboxId ? "required" : retryImage && canEdit
           ? { type: "allowed_tools", mode: "required", tools: [imageTool, editImageTool].map(({ type, name }) => ({ type, name })) }
           : retryImage ? { type: "function", name: imageTool.name }
           : requiredFunctions ? { type: "allowed_tools", mode: "required", tools: requiredFunctions }
@@ -441,13 +443,15 @@ export function createOpenAIProvider(
           : undefined;
         const body = JSON.stringify({
           model: modelId,
-          reasoning: { effort: baseEffort },
+          // The isolated page sandbox does not replay configuration_update items.
+          reasoning: { effort: sandboxId && pagesRead && request.reasoningEffort && request.reasoningEffort !== "default"
+            ? request.reasoningEffort : baseEffort },
           ...(request.answerDetail && !reviewingImage && !research
             ? { text: { verbosity: request.answerDetail === "brief" ? "low" : "high" } } : {}),
           // Require standalone evidence before giving the model its next tool.
           // Otherwise search may go straight to Python without returning any of the facts.
           tools: sandboxId ? [{ type: "code_interpreter", container: sandboxId }]
-            : orderedParts && searchAvailable ? [nativeSearch] : tools,
+            : dedicatedSearch ? [nativeSearch] : tools,
           tool_choice: summaryOutputTokens ? "none" : toolChoice,
           ...(searchAvailable ? { max_tool_calls: 1 } : {}),
           ...(instructions ? { instructions } : {}),
@@ -488,7 +492,7 @@ export function createOpenAIProvider(
           throw httpFailure(response.status, usage);
         }
         if (!response.body || !response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
-          await response.body?.cancel();
+          await response.body?.cancel().catch(() => undefined);
           throw new ProviderError("OPENAI_INVALID_STREAM", "OpenAI 返回了无法识别的流式响应。", true);
         }
         const citations = searchAvailable || searchContinuation ? openAICitations(visibleLength) : undefined;
@@ -521,7 +525,7 @@ export function createOpenAIProvider(
           if ((chunk.type === "response.output_text.delta" || chunk.type === "response.refusal.delta")
               && typeof chunk.delta === "string" && chunk.delta) {
             if (chunk.type === "response.refusal.delta") refused = true;
-            if (requiredFunctions) continue; // A required selection cannot answer directly.
+            if (requiredFunctions || retryImage) continue; // A required selection cannot answer directly.
             if (research) { continuationText += chunk.delta; continue; }
             const text = cleanDelta ? cleanDelta(chunk.delta) : chunk.delta;
             if (!text) continue;
@@ -543,7 +547,10 @@ export function createOpenAIProvider(
             result = chunk.response ?? {};
             break;
           }
-          if (chunk.type === "response.incomplete") break;
+          if (chunk.type === "response.incomplete") {
+            throw new ProviderError("OPENAI_INCOMPLETE", "OpenAI 回复未完成，已收到的文字会保留。", true,
+              combineUsage(usage, readOpenAIUsage(chunk.response?.usage)));
+          }
           if (chunk.type === "response.failed" || chunk.type === "error") {
             const error = chunk.response?.error ?? chunk;
             usage = combineUsage(usage, readOpenAIUsage(chunk.response?.usage));
@@ -581,13 +588,19 @@ export function createOpenAIProvider(
           // searching. A dedicated native search turn must actually complete one.
           const legacyChoice = !orderedParts && choseFunction && !searchRequested && !imageSearchMode &&
             !searchUsed && !output.some(item => item.type === "web_search_call");
-          if ((orderedParts && choseFunction) || (!legacyChoice && !searches.length)) {
+          if ((dedicatedSearch && choseFunction) || (!legacyChoice && !searches.length)) {
             throw new ProviderError("SEARCH_INCOMPLETE", "未能完成网页检索，请重试。", true, usage);
           }
           if (searches.length) {
             searchUsed = true;
             consultedPages = webSearchPages(searches);
           }
+        }
+        // A legacy forced search can also request local arithmetic or time.
+        // Never grant web output access to paid tools, files or prior images.
+        if (searchUsed && !pagesRead && output.some(item => item.type === "function_call" &&
+            !assistantTools.some(tool => tool.name === item.name))) {
+          throw new ProviderError("SEARCH_INCOMPLETE", "未能完成网页检索，请重试。", true, usage);
         }
         const files = sandboxId && needsExport ? outputFiles(output, sandboxId) : [];
         if (sandboxId) {
@@ -610,7 +623,7 @@ export function createOpenAIProvider(
         }
         if (research) {
           const evidence = passSources.length ? passSources : consultedPages;
-          if (!evidence.length || !continuationText.trim() || outputLimit) {
+          if (!evidence.length || !continuationText.trim() || outputLimit || refused) {
             throw new ProviderError("SEARCH_INCOMPLETE", "没有取得可核实的搜索资料，已停止后续操作。", true, usage);
           }
           session.acceptSearch(research.next, evidence);
@@ -720,7 +733,7 @@ export function createOpenAIProvider(
           let args: unknown;
           try { if (call.arguments && call.arguments.length <= 8_192) args = JSON.parse(call.arguments); }
           catch { /* Report malformed search arguments without calling a provider. */ }
-          const searchAndRead = imageQuery && inspectSearch ? parseImageSearch(args) : undefined;
+          const searchAndRead = imageQuery && inspectSearch ? parseImageSearch(args, job.searchImageSlots) : undefined;
           const query = searchAndRead?.query ?? searchQuery(args);
           const run = refinement ? refinement(args) : delegated && query ?
             (signal: AbortSignal) => delegated(query, imageQuery ? "images" : "web", signal) : undefined;
@@ -798,6 +811,7 @@ export function createOpenAIProvider(
             sandboxId = await openSandbox(processing);
             signal.throwIfAborted();
           } catch (error) {
+            signal.throwIfAborted();
             if (error instanceof ProviderError) throw new ProviderError(error.code, error.message, error.retryable, usage);
             if (processing.length < selected.length) {
               throw new ProviderError("ARTIFACT_TRANSFER_FAILED", "暂时无法读取导出文件，请重试。", true, usage);

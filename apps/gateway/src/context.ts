@@ -11,6 +11,7 @@ export type GatewayEnv = {
     RESUMABLE_CHAT?: string;
     GLOBAL_DAILY_UNITS: string;
     MOCK_ENABLED?: string;
+    DEV_WEB_ENABLED?: string;
     WEB_SEARCH_PROVIDER?: string;
     PAGE_READER_PROVIDER?: string;
     PAGE_READER_MODEL?: string;

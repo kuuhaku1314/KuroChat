@@ -46,15 +46,39 @@ export async function issuePairCode(db: D1Database, label: string, now = Date.no
   return { code, expiresAt };
 }
 
-export async function allowPairAttempt(db: D1Database, source: string, now: number) {
-  const hash = await hashCredential("pair:" + source);
+// Only retain the current and previous short windows. The namespace keeps
+// pairing separate from a cancellation which overtakes the original POST.
+async function shortWindow(db: D1Database, source: string, now: number) {
+  const hash = await hashCredential(source);
   const start = now - now % minuteMs;
-  const result = await db.prepare(`
+  const [, result] = await db.batch([
+    db.prepare("DELETE FROM pair_attempts WHERE window_start < ?").bind(start - minuteMs),
+    db.prepare(`
     INSERT INTO pair_attempts (source_hash, window_start, attempts) VALUES (?, ?, 1)
     ON CONFLICT (source_hash, window_start) DO UPDATE SET attempts = attempts + 1
     WHERE attempts < 8
-  `).bind(hash, start).run();
+  `).bind(hash, start),
+  ]);
   return result.meta.changes > 0 ? 0 : Math.ceil((start + minuteMs - now) / 1_000);
+}
+
+export function allowPairAttempt(db: D1Database, source: string, now: number) {
+  if (source.includes(":")) {
+    try {
+      const address = new URL("http://[" + source + "]").hostname.slice(1, -1);
+      const [left, right] = address.split("::");
+      const front = left ? left.split(":") : [];
+      const back = right ? right.split(":") : [];
+      source = [...front, ...Array(8 - front.length - back.length).fill("0"), ...back].slice(0, 4).join(":") + "::/64";
+    } catch { source = "unavailable"; }
+  }
+  return shortWindow(db, "pair:" + source, now);
+}
+
+export async function allowEarlyCancellation(db: D1Database, deviceId: string, requestId: string) {
+  const existing = await db.prepare("SELECT 1 FROM requests WHERE device_id=? AND request_id=?")
+    .bind(deviceId, requestId).first();
+  return existing ? 0 : shortWindow(db, "cancel:" + deviceId, Date.now());
 }
 
 export async function redeemPairCode(db: D1Database, code: string, now: number) {

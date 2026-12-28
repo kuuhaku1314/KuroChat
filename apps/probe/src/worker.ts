@@ -31,7 +31,7 @@ async function checkAccess(request: Request, url: URL, env: Env, requestId: stri
   }
 
   const credential = request.headers.get("Authorization");
-  if (credential?.startsWith("Bearer ") && credential.length === token.length + 7) {
+  if (credential?.startsWith("Bearer ") && credential.length <= 512) {
     const [actual, expected] = await Promise.all([
       crypto.subtle.digest("SHA-256", encoder.encode(credential.slice(7))),
       crypto.subtle.digest("SHA-256", encoder.encode(token)),
@@ -84,6 +84,7 @@ async function echo(request: Request, requestId: string) {
     const sha256 = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
     return json({ requestId, bytes: input.byteLength, sha256 });
   } catch {
+    if (timedOut) return json({ code: "BODY_TIMEOUT", requestId }, 408);
     return json({ code: "INVALID_SAMPLE", requestId }, 400);
   } finally {
     clearTimeout(timeout);

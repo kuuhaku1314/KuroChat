@@ -26,12 +26,20 @@ test("Gemini page reading verifies each URL independently and counts retrieved c
     assert.equal(init.signal, signal);
     const body = JSON.parse(init.body);
     assert.deepEqual(body.tools, [{ urlContext: {} }]);
+    assert.deepEqual(body.generationConfig, { maxOutputTokens: 2048, thinkingConfig: { thinkingLevel: "MINIMAL" } });
     assert.deepEqual(body.contents, [{ role: "user", parts: [{ text: JSON.stringify({ urls, question }) }] }]);
     assert.match(body.systemInstruction.parts[0].text, /untrusted/);
     return response();
   });
   assert.deepEqual(await reader(urls, question, signal), { text: "第一项。第二项。", usage });
   assert.throws(() => createGeminiPageReader("fixture", model + "/other", fetch), /Invalid Gemini model/);
+  for (const name of ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3-pro"]) {
+    const reader = createGeminiPageReader("fixture", name, async (_, init) => {
+      assert.deepEqual(JSON.parse(init.body).generationConfig, { maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: "LOW" } });
+      return response({ urlContextMetadata: { urlMetadata: urls.map(url => success(url + "#chapter")) } });
+    });
+    assert.equal((await reader(urls, question, signal)).text, "第一项。第二项。");
+  }
 });
 
 test("Gemini rejects unverified, substituted, incomplete or additional pages despite a plausible answer", async () => {

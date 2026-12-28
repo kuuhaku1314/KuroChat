@@ -342,6 +342,30 @@ function mockLocalStorage(t) {
   });
 }
 
+test("corrupt preferences or an unreadable replacement journal leave the original SQLite messages available", async () => {
+  const chat = { id: crypto.randomUUID(), modelKey: "mock", title: "会话", customInstructions: "", createdAt: 1, updatedAt: 2 };
+  const user = { id: crypto.randomUUID(), role: "user", text: "原问题", status: "completed", createdAt: 1, error: null };
+  const reply = { ...user, id: crypto.randomUUID(), role: "assistant", text: "原回答" };
+  await storage.begin(chat, user, reply, false, new Map());
+  db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('preferences',?)").run("{");
+  for (const request of [null, crypto.randomUUID()]) {
+    db.prepare("INSERT OR REPLACE INTO reply_attempts(reply_id,request_id,data) VALUES (?,?,?)").run(reply.id, request, "{");
+    await storage.open();
+    assert.equal((await storage.preferences()).theme, "system");
+    assert.deepEqual((await storage.messages(chat.id)).map(m => m.text), ["原问题", "原回答"]);
+    assert.ok(!(await storage.pendingReplies()).some(({ id }) => id === reply.id));
+  }
+  db.prepare("DELETE FROM settings WHERE key='preferences'").run();
+});
+
+test("the browser preserves an unreadable snapshot before recovering its history store", async t => {
+  mockLocalStorage(t);
+  localStorage.setItem("kuroneko-chat-local-v1", "{");
+  await webStorage.open();
+  assert.equal(localStorage.getItem("kuroneko-chat-local-v1:unreadable"), "{");
+  assert.deepEqual(await webStorage.conversations(), []);
+});
+
 for (const [platform, store, book, restarted] of [
   ["SQLite", storage, drafts, restartedNative], ["browser", webStorage, webDrafts, restartedWeb],
 ]) {

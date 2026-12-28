@@ -26,7 +26,8 @@ const previews = new WeakMap<Conversation, SummaryResponse>();
 const destinationKey = draftKey(null);
 const destination = () => drafts.get(destinationKey);
 
-export function HandoffPanel({ source, draft, close, save }: {
+export function HandoffPanel({ source, draft, close, save, onBusyChange }: {
+  onBusyChange?(busy: boolean): void;
   source?: Source;
   draft?: Handoff;
   close(): void;
@@ -64,6 +65,7 @@ export function HandoffPanel({ source, draft, close, save }: {
     if (controller.current) return;
     const operation = new AbortController();
     controller.current = operation;
+    if (preview) onBusyChange?.(true);
     setBusy(true);
     setError("");
     try {
@@ -90,13 +92,14 @@ export function HandoffPanel({ source, draft, close, save }: {
       if (!operation.signal.aborted) setError(errorText(cause));
     } finally {
       controller.current = null;
+      if (preview) onBusyChange?.(false);
       if (!operation.signal.aborted) setBusy(false);
     }
   }
 
   return (
     <Panel title={draft ? "编辑摘要" : preview ? "确认对话摘要" : "带摘要开启新对话"}
-      subtitle={title} close={() => { if (!preview) controller.current?.abort(); if (!preview || !busy) close(); }}>
+      subtitle={title} close={() => { if (!preview) controller.current?.abort(); if (!preview || !controller.current) close(); }}>
       <div className="handoff-panel">
         {preview ? <>
           <p>摘要会随新对话的第一条消息发送。可以先核对或修改。</p>

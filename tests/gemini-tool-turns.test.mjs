@@ -64,7 +64,8 @@ test("Gemini image reviews receive the actual pixels, cap output and never offer
   const result = await run(job, body => {
     assert.deepEqual(body.contents[0].parts[1].inlineData, { data: "/9j/2Q==", mimeType: "image/jpeg" });
     assert.equal(body.tools, undefined);
-    assert.equal(body.generationConfig.maxOutputTokens, 1024);
+    assert.equal(body.generationConfig.maxOutputTokens, 4096);
+    assert.equal(body.generationConfig.thinkingConfig.thinkingLevel, "LOW");
     assert.match(body.systemInstruction.parts[0].text, /actual finished image/);
     return stream({ text: "左侧留白。" });
   }, options);
@@ -111,7 +112,7 @@ test("Gemini can read a page, calculate, run Python and export Markdown without 
   }, { vision: true, search: true, image, codeExecution: true });
   const done = events.at(-1);
   assert.equal(done.inlineArtifacts[0].name, "客流.md");
-  assert.equal(done.artifactText, "平均客流 56。");
+  assert.equal(done.artifactText, "已生成 Markdown 文件。");
   assert.ok(!events.some(e => e.event === "delta"));
   assert.equal(done.data.citations[0].url, page);
   assert.deepEqual(done.data.usage, { inputTokens: 38, outputTokens: 16 });
@@ -159,6 +160,26 @@ test("Gemini defers chart text and never duplicates a prefix emitted before the 
   const done = events.at(-1);
   assert.equal(done.inlineArtifacts[0].name, "图表-1.png");
   assert.equal(done.artifactText, "趋势向上。见下方文件卡片");
+});
+
+test("Gemini verifies file names before opening a sandbox and passes previous tool results as data", async () => {
+  const job = turn("计算一下并生成 Markdown", { fileOutput: true });
+  for (const args of [{ markdown_filename: "report.pdf" }, { markdown_filename: "a\u202e.md" }]) {
+    await assert.rejects(run(job, (_, pass) => {
+      assert.equal(pass, 0);
+      return stream(call("request_python", args));
+    }, { codeExecution: true }), { code: "GEMINI_MARKDOWN_INVALID" });
+  }
+  const events = await run(job, (body, pass) => {
+    if (!pass) return stream(call("calculate", { expression: "4*7" }));
+    if (pass === 1) return stream(call("request_python", { markdown_filename: "结果.md" }));
+    const serialized = JSON.stringify(body.contents);
+    assert.doesNotMatch(serialized, /functionCall|functionResponse|thoughtSignature/);
+    assert.match(serialized, /28/);
+    return stream({ codeExecutionResult: { outcome: "OUTCOME_OK" } }, { text: "结果为28。" });
+  }, { codeExecution: true });
+  assert.equal(events.at(-1).artifactText, "已生成 Markdown 文件。");
+  assert.equal(new TextDecoder().decode(events.at(-1).inlineArtifacts[0].bytes), "结果为28。");
 });
 
 test("Gemini does not expose failed Python output or bill another attempt when an execution was reported", async () => {
@@ -323,4 +344,26 @@ test("Gemini can search and inspect selected pixels in one request, preserving t
   }, options);
   assert.equal(partial.at(-1).data.webImages.length, 2);
   assert.deepEqual(reservations, [1, 1]);
+});
+
+test("Gemini limits image inspection to the remaining slots and only retries available thumbnails", async () => {
+  const pictures = [
+    { imageUrl: "https://example.org/1.jpg", sourceUrl: page },
+    { imageUrl: "https://example.org/2.jpg", thumbnailUrl: "https://example.org/2-thumb.jpg", sourceUrl: page },
+  ];
+  const job = { ...turn("查两张图并比较", { imageSearch: true }), reserveSearchImageRead: async () => true };
+  const search = call("request_web_image_search", { query: "图片", inspect_numbers: [1, 2] });
+  await assert.rejects(run({ ...job, searchImageSlots: 1 }, body => {
+    const options = tools(body).find(tool => tool.name === search.functionCall.name).parametersJsonSchema;
+    assert.equal(options.properties.inspect_numbers.maxItems, 1);
+    return stream(search);
+  }, { vision: true, imageSearchService: assert.fail }), { code: "GEMINI_TOOL_INVALID" });
+  await run({ ...job, searchImageSlots: 2 }, (body, pass) => {
+    if (!pass) return stream(search);
+    if (pass === 1) return Response.json({ error: { message: "Failed to fetch image" } }, { status: 400 });
+    const reply = body.contents.at(-1).parts[0].functionResponse;
+    assert.deepEqual(reply.response.unavailable_numbers, [1]);
+    assert.deepEqual(reply.parts.map(p => p.fileData.fileUri), [pictures[1].thumbnailUrl]);
+    return stream({ text: "只有第二张可用。" });
+  }, { vision: true, imageSearchService: async () => ({ webImages: pictures, citations: [], text: "图片", finishReason: "stop" }) });
 });

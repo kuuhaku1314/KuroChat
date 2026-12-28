@@ -50,6 +50,14 @@ public class DownloadFilesTest {
                 assertArrayEquals(contents, copy);
                 assertEquals(-1, input.read());
             }
+            Files.write(source.toPath(), new byte[]{1, 2});
+            DownloadFiles.copyTo(resolver, source, saved);
+            try (InputStream input = resolver.openInputStream(saved)) {
+                assertNotNull(input);
+                assertEquals(1, input.read());
+                assertEquals(2, input.read());
+                assertEquals(-1, input.read());
+            }
         } finally {
             if (saved != null) resolver.delete(saved, null, null);
             source.delete();

@@ -29,7 +29,7 @@ export function createOpenAITitle(apiKey: string, fetcher: typeof fetch): NonNul
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      const usage = [400, 401, 403, 404].includes(response.status) ? { inputTokens: 0, outputTokens: 0 } : undefined;
+      const usage = [400, 401, 403, 404, 413, 422, 429].includes(response.status) ? { inputTokens: 0, outputTokens: 0 } : undefined;
       throw new ProviderError("TITLE_FAILED", "暂时无法生成标题。", true, usage);
     }
     const result = await response.json() as TitleResult;

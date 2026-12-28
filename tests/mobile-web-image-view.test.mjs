@@ -181,9 +181,9 @@ test("source-only replies offer the complete source list with other message acti
       { title: "Cat", url: "https://example.com/cat" },
       { title: "Moon", url: "https://example.com/moon" },
       { title: "Cat again", url: "https://example.com/cat" },
-      { title: "Sky", url: "https://sky.test/sky" },
-      { title: "Sun", url: "https://sun.test/sun" },
-      { title: "Earth", url: "https://earth.test/earth" },
+      { title: "Sky", url: "https://sky.example.org/sky" },
+      { title: "Sun", url: "https://sun.example.org/sun" },
+      { title: "Earth", url: "https://earth.example.org/earth" },
     ],
   };
   const stream = { ...reply, id: "stream", status: "streaming", text: "**partial**", citations: [] };
@@ -205,8 +205,8 @@ test("the sources sheet lists every page in order, including different pages fro
     { title: "Cat", url: "https://example.com/cat", siteName: "Field Notes" },
     { title: "Moon", url: "https://example.com/moon" },
     { title: "Sky", url: "https://developer.mozilla.org/en-US/docs/Web" },
-    { title: "Sun", url: "https://sun.test/sun" },
-    { title: "Earth", url: "https://earth.test/earth" },
+    { title: "Sun", url: "https://sun.example.org/sun" },
+    { title: "Earth", url: "https://earth.example.org/earth" },
   ];
   const html = render(SourcesPanel, { sources, close() {} });
   assert.match(html, /<dialog[^>]+class="dialog sheet handle-only"[^>]+aria-label="参考来源"/);

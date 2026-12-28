@@ -401,6 +401,38 @@ public class ChatBackupTest {
         assertEquals("0", value(target.getReadableDatabase(), "SELECT SUM(voice_reply) FROM messages"));
     }
 
+    @Test
+    public void rejectsInvalidArchiveHeaderAndExcessiveNestingBeforeImport() throws Exception {
+        ChatBackup backup = new ChatBackup(target, destination, root);
+        ByteArrayInputStream wrong = new ByteArrayInputStream(new byte[128]);
+        assertThrows(ChatBackup.Failure.class, () -> backup.prepareImport(wrong));
+        assertTrue(wrong.available() > 0);
+        String nested = new String(new char[33]).replace('\0', '[') + new String(new char[33]).replace('\0', ']');
+        assertThrows(ChatBackup.Failure.class, () -> ChatBackup.checkedJson(nested));
+        String valid = new JSONObject().put("text", nested).toString();
+        assertEquals(valid, ChatBackup.checkedJson(valid));
+    }
+
+    @Test
+    public void restoresKnownDiagnosticsAndWebReferencesWithoutUnknownFields() throws Exception {
+        exportFixture(SNAPSHOT);
+        SQLiteDatabase db = source.getWritableDatabase();
+        String details = new JSONObject().put("code", "TEST_CODE").put("extra", "ignored").toString();
+        String references = new JSONArray().put(new JSONObject().put("url", "https://example.org/article"))
+                .put(new JSONObject().put("url", "file:///unavailable")).toString();
+        db.execSQL("UPDATE messages SET details_json=?,citations_json=? WHERE role='assistant'", new Object[]{details, references});
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new ChatBackup(source, original, root).exportTo(archive, false);
+        restore(new ChatBackup(target, destination, root), archive.toByteArray());
+        SQLiteDatabase restored = target.getReadableDatabase();
+        JSONObject saved = new JSONObject(value(restored, "SELECT details_json FROM messages WHERE role='assistant'"));
+        assertEquals("TEST_CODE", saved.getString("code"));
+        assertEquals(1, saved.length());
+        JSONArray citations = new JSONArray(value(restored, "SELECT citations_json FROM messages WHERE role='assistant'"));
+        assertEquals(1, citations.length());
+        assertEquals("https://example.org/article", citations.getJSONObject(0).getString("url"));
+    }
+
     private static JSONObject restore(ChatBackup backup, byte[] bytes) throws Exception {
         String id = backup.prepareImport(new ByteArrayInputStream(bytes)).getString("previewId");
         return backup.confirmImport(id);

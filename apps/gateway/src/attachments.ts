@@ -5,13 +5,17 @@ import { fail } from "./context.ts";
 import { modelGrant } from "./model-access.ts";
 import { ProviderError } from "./provider.ts";
 import { availableProviders } from "./providers.ts";
+import { createGeminiFiles } from "./gemini-files.ts";
+import { createOpenAIFiles } from "./openai-files.ts";
+import { openAIFetch } from "./openai-relay.ts";
+import { reserve, settle } from "./repository.ts";
 
 type Attachment = {
   providerId: string | null; mimeType: DocumentMime; size: number; inputTokens: number; expiresAt: number; leaseUntil: number;
   modelKey: string;
 };
 const leaseMs = 120_000;
-const activeGlobal = 64;
+const concurrentUploads = 64;
 
 function getAttachment(db: D1Database, deviceId: string, id: string) {
   return db.prepare(`
@@ -78,30 +82,58 @@ export async function uploadAttachment(c: GatewayContext) {
       AND EXISTS (SELECT 1 FROM json_each(d.models_json) WHERE value=?)
       AND NOT EXISTS (SELECT 1 FROM attachments WHERE device_id=d.id AND lease_until>?)
       AND (SELECT COUNT(*) FROM attachments WHERE device_id=d.id AND expires_at>?) < ?
-      AND (SELECT COUNT(*) FROM attachments WHERE expires_at>? OR lease_until>?) < ?
-  `).bind(id, mimeType, size, lease, now + leaseMs, modelKey, device.id, grant, now, now, maxDocumentsPerDevice, now, now, activeGlobal).run();
+      AND (SELECT COUNT(*) FROM attachments WHERE lease_until>?) < ?
+  `).bind(id, mimeType, size, lease, now + leaseMs, modelKey, device.id, grant, now, now, maxDocumentsPerDevice, now, concurrentUploads).run();
   if (!claimed.meta.changes) return fail(c, 429, "ATTACHMENT_LIMIT", "正在处理另一个附件，或已达到文件数量上限。", true);
 
-  let uploaded;
-  try {
-    const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(90_000)]);
-    uploaded = await files.upload(body, mimeType, size, signal);
-    const ready = await db.prepare(`
-      UPDATE attachments SET provider_id=?,input_tokens=?,expires_at=?,lease_token=NULL,lease_until=0
-      WHERE device_id=? AND id=? AND lease_token=?
-    `).bind(uploaded.providerId, uploaded.inputTokens, uploaded.expiresAt, device.id, id, lease).run();
-    if (!ready.meta.changes) throw new Error("Attachment lease expired");
-    return c.json({ attachmentId: id, expiresAt: uploaded.expiresAt, inputTokens: uploaded.inputTokens }, 201);
-  } catch (error) {
-    if (uploaded) await files.remove(uploaded.providerId, AbortSignal.timeout(5_000)).catch(() => undefined);
-    await db.prepare("DELETE FROM attachments WHERE device_id=? AND id=? AND lease_token=?").bind(device.id, id, lease).run();
-    if (error instanceof ProviderError) {
-      const status = error.code === "FILE_CONTEXT_LIMIT" ? 413
-        : error.code === "FILE_UNREADABLE" || error.code === "INVALID_DOCUMENT" ? 400 : 502;
-      return fail(c, status, error.code, error.message, error.retryable);
+  const finishUpload = async () => {
+    const requestId = "upload:" + lease;
+    const release = () => db.prepare("DELETE FROM attachments WHERE device_id=? AND id=? AND lease_token=?")
+      .bind(device.id, id, lease).run();
+    let reserved = false;
+    let uploaded;
+    try {
+      const result = await reserve(db, { deviceId: device.id, requestId, modelKey, units: 1, leaseMs,
+        globalUnits: Number(c.env.GLOBAL_DAILY_UNITS), now });
+      if (result !== "reserved") {
+        await release();
+        if (result === "busy") return fail(c, 409, "ATTACHMENT_BUSY", "另一个请求正在处理，请稍后重试。", true);
+        if (result === "revoked" || result === "forbidden") return fail(c, 403, "FILES_FORBIDDEN", "设备未开通文件问答。");
+        return fail(c, 429, "DAILY_QUOTA", "今日额度已达上限。");
+      }
+      reserved = true;
+      const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(90_000)]);
+      uploaded = await files.upload(body, mimeType, size, signal);
+      const ready = await db.prepare(`
+        UPDATE attachments SET provider_id=?,input_tokens=?,expires_at=?,lease_token=NULL,lease_until=0
+        WHERE device_id=? AND id=? AND lease_token=?
+      `).bind(uploaded.providerId, uploaded.inputTokens, uploaded.expiresAt, device.id, id, lease).run();
+      if (!ready.meta.changes) throw new Error("Attachment lease expired");
+      return c.json({ attachmentId: id, expiresAt: uploaded.expiresAt, inputTokens: uploaded.inputTokens }, 201);
+    } catch (error) {
+      if (uploaded) await files.remove(uploaded.providerId, AbortSignal.timeout(5_000)).catch(() => undefined);
+      await release();
+      if (error instanceof ProviderError) {
+        const status = error.code === "FILE_CONTEXT_LIMIT" ? 413
+          : error.code === "FILE_UNREADABLE" || error.code === "INVALID_DOCUMENT" ? 400 : 502;
+        return fail(c, status, error.code, error.message, error.retryable);
+      }
+      return fail(c, 502, "FILE_UPLOAD_FAILED", "附件上传未完成，请重试。", true);
+    } finally {
+      // Counting a new upload consumes a request, not the document's tokens.
+      if (reserved) await settle(db, device.id, requestId, { inputTokens: 0, outputTokens: 0 })
+        .catch(() => console.error(JSON.stringify({ requestId, code: "FILE_SETTLEMENT_FAILED" })));
     }
-    return fail(c, 502, "FILE_UPLOAD_FAILED", "附件上传未完成，请重试。", true);
-  }
+  };
+  const result = finishUpload();
+  c.executionCtx.waitUntil(result.then(() => undefined));
+  return result;
+}
+
+function deletionService(c: GatewayContext, modelKey: string) {
+  const grant = modelGrant(modelKey);
+  if (grant === "gemini" && c.env.GEMINI_API_KEY?.trim()) return createGeminiFiles(c.env.GEMINI_API_KEY.trim(), modelKey, fetch);
+  if (grant === "openai" && c.env.OPENAI_API_KEY?.trim()) return createOpenAIFiles(c.env.OPENAI_API_KEY.trim(), modelKey, openAIFetch(c.env));
 }
 
 export async function removeAttachment(c: GatewayContext) {
@@ -118,20 +150,25 @@ export async function removeAttachment(c: GatewayContext) {
       .bind(deviceId, id, now, now).run();
     return c.body(null, 204);
   }
-  const files = providerFor(c, current.modelKey)?.files;
-  if (!files) return fail(c, 502, "FILE_DELETE_FAILED", "暂时无法删除服务器上的附件。", true);
+  const files = deletionService(c, current.modelKey);
+  if (!files) return fail(c, 502, "FILE_DELETE_FAILED", "供应商暂不可用，附件将在到期后清理。", true);
   const lease = crypto.randomUUID();
   const claimed = await db.prepare(`
     UPDATE attachments SET lease_token=?,lease_until=? WHERE device_id=? AND id=? AND provider_id=? AND lease_until<=?
   `).bind(lease, now + leaseMs, deviceId, id, current.providerId, now).run();
   if (!claimed.meta.changes) return fail(c, 409, "ATTACHMENT_BUSY", "附件正在处理中，请稍后重试。", true);
-  try {
-    await files.remove(current.providerId, AbortSignal.timeout(10_000));
-    await db.prepare("DELETE FROM attachments WHERE device_id=? AND id=? AND lease_token=?").bind(deviceId, id, lease).run();
-    return c.body(null, 204);
-  } catch {
-    await db.prepare("UPDATE attachments SET lease_token=NULL,lease_until=0 WHERE device_id=? AND id=? AND lease_token=?")
-      .bind(deviceId, id, lease).run();
-    return fail(c, 502, "FILE_DELETE_FAILED", "暂时无法删除服务器上的附件。", true);
-  }
+  const providerId = current.providerId;
+  const removal = (async () => {
+    try {
+      await files.remove(providerId, AbortSignal.timeout(10_000));
+      await db.prepare("DELETE FROM attachments WHERE device_id=? AND id=? AND lease_token=?").bind(deviceId, id, lease).run();
+      return c.body(null, 204);
+    } catch {
+      await db.prepare("UPDATE attachments SET lease_token=NULL,lease_until=0 WHERE device_id=? AND id=? AND lease_token=?")
+        .bind(deviceId, id, lease).run();
+      return fail(c, 502, "FILE_DELETE_FAILED", "暂时无法删除服务器上的附件。", true);
+    }
+  })();
+  c.executionCtx.waitUntil(removal.then(() => undefined));
+  return removal;
 }

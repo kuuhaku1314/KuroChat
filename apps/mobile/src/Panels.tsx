@@ -42,7 +42,7 @@ export function Panel({ title, subtitle, headerExtra, side = "sheet", handleOnly
   const closing = useContext(PanelClosing);
   useLayoutEffect(() => {
     const element = ref.current;
-    element?.showModal();
+    if (element && !element.open) element.showModal();
     return () => { element?.close(); };
   }, []);
   return (
@@ -183,6 +183,7 @@ export function HistoryPanel({ conversations, activeId, device, connected, selec
                       onPointerDown={(event) => {
                         cancelPress();
                         longPressed.current = false;
+                        if (!event.isPrimary || event.button !== 0) return;
                         const button = event.currentTarget;
                         press.current = {
                           x: event.clientX,
@@ -298,8 +299,9 @@ export function SettingsPanel({
   clear(): void;
   disconnect(): void;
   renameDevice(): void;
-  voicePreview: { play(voice: Voice): void; stop(): void; playback: Playback | null; error: string };
+  voicePreview: { play(voice: Voice): void; stop(): void; playback: Playback | null };
 }) {
+  const [previewError, setPreviewError] = useState("");
   const activeSearch = effectiveSearchMode(model, preferences.searchMode);
   const speech = model ? speechProvider(model) : models.map(speechProvider).find(provider => provider !== undefined);
   const hasVoice = models.some(item => transcriptionProvider(item) || speechProvider(item));
@@ -494,15 +496,18 @@ export function SettingsPanel({
                           {label}{selected && <Check size={14} aria-hidden="true" />}
                         </button>
                         <button type="button" className="preview-voice-btn" disabled={busy}
-                          aria-label={playing ? `停止试听${label}` : `试听${label}`} onClick={() => voicePreview.play(tone)}>
+                          aria-label={playing ? `停止试听${label}` : `试听${label}`} onClick={() => {
+                            setPreviewError("");
+                            voicePreview.play(tone);
+                          }}>
                           {playing ? <Square size={13} /> : <Play size={14} />}
                         </button>
                       </div>
                     );
                   })}
                 </div>
-                {voicePreview.playback && <VoicePreviewAudio playback={voicePreview.playback} stop={voicePreview.stop} />}
-                {voicePreview.error && <p className="form-error" role="alert">{voicePreview.error}</p>}
+                {voicePreview.playback && <VoicePreviewAudio playback={voicePreview.playback} stop={voicePreview.stop} onError={setPreviewError} />}
+                {previewError && <p className="form-error" role="alert">{previewError}</p>}
               </div>
 
               {canAutoRead && (
@@ -619,31 +624,52 @@ export function SettingsPanel({
   );
 }
 
-export function DeviceNamePanel({ value, close, save }: {
+function usePanelTask(close: () => void, onBusyChange?: (busy: boolean) => void) {
+  const active = useRef(false);
+  const mounted = useRef(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  async function run(task: () => Promise<void>, closeAfter = false) {
+    if (active.current) return;
+    active.current = true;
+    setSaving(true);
+    onBusyChange?.(true);
+    setError("");
+    try {
+      await task();
+      if (closeAfter && mounted.current) close();
+    } catch (cause) {
+      if (mounted.current) setError(errorText(cause));
+    } finally {
+      active.current = false;
+      onBusyChange?.(false);
+      if (mounted.current) setSaving(false);
+    }
+  }
+  return { saving, error, setError, run, dismiss: () => { if (!active.current) close(); } };
+}
+
+export function DeviceNamePanel({ value, close, save, onBusyChange }: {
   value: string;
+  onBusyChange?(busy: boolean): void;
   close(): void;
   save(label: string): Promise<void>;
 }) {
   const [name, setName] = useState(value);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const { saving, error, setError, run, dismiss } = usePanelTask(close, onBusyChange);
   const parsed = deviceNameSchema.safeParse({ label: name });
   const canSave = parsed.success && parsed.data.label !== value;
 
   return (
-    <Panel title="修改用户名" close={close}>
+    <Panel title="修改用户名" close={dismiss}>
       <form className="manage-form" onSubmit={async (event) => {
         event.preventDefault();
         if (saving || !parsed.success || !canSave) return;
-        setSaving(true);
-        setError("");
-        try {
-          await save(parsed.data.label);
-          close();
-        } catch (cause) {
-          setError(errorText(cause));
-          setSaving(false);
-        }
+        await run(() => save(parsed.data.label), true);
       }}>
         <label htmlFor="device-name" className="field-label">用户名</label>
         <input id="device-name" value={name} maxLength={maxDeviceNameLength * 2} disabled={saving}
@@ -660,16 +686,16 @@ export function DeviceNamePanel({ value, close, save }: {
 
 const detailLabels = { auto: "自动", brief: "简洁", detailed: "详细" } as const;
 
-export function InstructionsPanel({ value, detail, close, save }: {
+export function InstructionsPanel({ value, detail, close, save, onBusyChange }: {
   value: string;
+  onBusyChange?(busy: boolean): void;
   detail?: AnswerDetail;
   close(): void;
   save(text: string, detail?: AnswerDetail): Promise<void>;
 }) {
   const [text, setText] = useState(value);
   const [answerDetail, setAnswerDetail] = useState(detail);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const { saving, error, setError, run, dismiss } = usePanelTask(close, onBusyChange);
   const changed = text.trim() !== value || answerDetail !== detail;
 
   function toggleStyle(line: string) {
@@ -686,19 +712,11 @@ export function InstructionsPanel({ value, detail, close, save }: {
   }
 
   return (
-    <Panel title="回答偏好" subtitle="仅对新对话生效" close={close}>
+    <Panel title="回答偏好" subtitle="仅对新对话生效" close={dismiss}>
       <form className="instructions-form" onSubmit={async (event) => {
         event.preventDefault();
         if (saving || !changed) return;
-        setSaving(true);
-        setError("");
-        try {
-          await save(text.trim(), answerDetail);
-          close();
-        } catch {
-          setError("保存失败，请再试一次。");
-          setSaving(false);
-        }
+        await run(() => save(text.trim(), answerDetail), true);
       }}>
         <div className="preset-block">
           <span className="field-label">回答详略</span>
@@ -757,6 +775,7 @@ export function BackupPanel({ close, setBusy, save, restore }: {
   const [operation, setOperation] = useState<Operation | null>(null);
   const [preview, setPreview] = useState<BackupPreview | null>(null);
   const staged = useRef<string | null>(null);
+  const running = useRef(false);
   const mounted = useRef(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -772,7 +791,8 @@ export function BackupPanel({ close, setBusy, save, restore }: {
   }, []);
 
   async function run(kind: Operation) {
-    if (operation) return;
+    if (running.current) return;
+    running.current = true;
     setBusy(true);
     setOperation(kind);
     setNotice("");
@@ -798,13 +818,14 @@ export function BackupPanel({ close, setBusy, save, restore }: {
       setError(cause instanceof Error ? cause.message : "备份操作未完成，请稍后重试。");
     } finally {
       if (kind === "import") { discardPreview(); setPreview(null); }
+      running.current = false;
       setOperation(null);
       setBusy(false);
     }
   }
 
   return (
-    <Panel title="聊天记录备份" subtitle="打包保存在自己的手机文件夹中" close={() => { if (!operation) close(); }}>
+    <Panel title="聊天记录备份" subtitle="备份文件未加密，请保存在私密位置" close={() => { if (!running.current) close(); }}>
       <div className="backup-cards">
         {!preview && <div className="backup-card">
           <div className="backup-card-head">
@@ -988,30 +1009,33 @@ export function ManagePanel({ item, busy, close, rename, togglePin, remove }: {
   item: Conversation;
   busy: boolean;
   close(): void;
-  rename(title: string): void;
-  togglePin(): void;
+  rename(title: string): Promise<void>;
+  togglePin(): Promise<void>;
   remove(): void;
 }) {
   const [title, setTitle] = useState(item.title);
+  const { saving, error, run, dismiss } = usePanelTask(close);
+  const locked = busy || saving;
 
   return (
-    <Panel title="管理对话" close={close}>
+    <Panel title="管理对话" close={dismiss}>
       <form className="manage-form" onSubmit={(event) => {
         event.preventDefault();
-        if (title.trim()) rename(title.trim());
+        if (!locked && title.trim() && title.trim() !== item.title) void run(() => rename(title.trim()));
       }}>
         <label htmlFor="rename-input" className="field-label">对话标题</label>
-        <input id="rename-input" value={title} maxLength={80}
+        <input id="rename-input" value={title} maxLength={80} disabled={locked}
           onChange={(event) => setTitle(event.target.value)} placeholder="给这段对话起个好记的名字" />
-        <button className="primary-button" type="submit" disabled={busy || !title.trim() || title.trim() === item.title}>
+        {error && <p role="alert">{error}</p>}
+        <button className="primary-button" type="submit" disabled={locked || !title.trim() || title.trim() === item.title}>
           保存标题
         </button>
         <div className="setting-divider" />
-        <button className="secondary-button" type="button" disabled={busy} onClick={togglePin}>
+        <button className="secondary-button" type="button" disabled={locked} onClick={() => void run(togglePin)}>
           {item.pinnedAt ? <PinOff size={16} /> : <Pin size={16} />}
           <span>{item.pinnedAt ? "取消置顶" : "置顶这条对话"}</span>
         </button>
-        <button className="danger-outline-button" type="button" disabled={busy} onClick={(event) => {
+        <button className="danger-outline-button" type="button" disabled={locked} onClick={(event) => {
           event.currentTarget.focus({ preventScroll: true });
           remove();
         }}>
@@ -1029,10 +1053,11 @@ export function ConfirmPanel({ title, description, cancelLabel = "取消", confi
   cancelLabel?: string;
   confirmLabel?: string;
   close(): void;
-  confirm(): void;
+  confirm(): Promise<void>;
 }) {
+  const { saving, error, run, dismiss } = usePanelTask(close);
   return (
-    <Panel title={title} close={close}>
+    <Panel title={title} close={dismiss}>
       <div className="confirm-body">
         <div className="confirm-badge" aria-hidden="true">
           <AlertTriangle size={22} strokeWidth={2} />
@@ -1040,9 +1065,10 @@ export function ConfirmPanel({ title, description, cancelLabel = "取消", confi
         <p className="confirm-description">{description}</p>
       </div>
       <div className="confirm-actions">
-        <button className="secondary-button" type="button" onClick={close}>{cancelLabel}</button>
-        <button className="danger-button" type="button" onClick={confirm}>{confirmLabel}</button>
+        <button className="secondary-button" type="button" disabled={saving} onClick={dismiss}>{cancelLabel}</button>
+        <button className="danger-button" type="button" disabled={saving} onClick={() => void run(confirm)}>{confirmLabel}</button>
       </div>
+      {error && <p role="alert">{error}</p>}
     </Panel>
   );
 }
@@ -1061,7 +1087,7 @@ export function ImageLightbox({ image, jpeg, generated = false, close, edit, ask
 
   useLayoutEffect(() => {
     const element = ref.current;
-    element?.showModal();
+    if (element && !element.open) element.showModal();
     return () => { element?.close(); };
   }, []);
 

@@ -196,6 +196,29 @@ test("a completed native search releases buffered text once and only exposes ima
   assert.deepEqual(events.at(-1).data.webImages, [image]);
 });
 
+test("legacy search only continues to local arithmetic and time tools", async () => {
+  const search = { type: "web_search_call", status: "completed" };
+  const task = { ...request, searchMode: "on", imageSearch: true };
+  const local = call("calculate", { expression: "2+3" });
+  for (const action of [call("request_python", { file_numbers: [], export_file: true }), call("generate_image", { prompt: "cat" })]) {
+    for (const steps of [[stream([search, action])], [stream([search, local]), stream([action])]]) {
+      const { run, requests } = simulate(steps);
+      await assert.rejects(run({ orderedParts: false, request: task, openSandbox: assert.fail }), { code: "SEARCH_INCOMPLETE" });
+      if (requests.length === 2) {
+        assert.deepEqual(requests[1].tool_choice.tools.map(t => t.name).sort(), ["calculate", "get_current_time"]);
+      }
+    }
+  }
+});
+
+test("filtered Responses preserve the confirmed token counts across tool rounds", async () => {
+  const { run } = simulate([stream([call("calculate", { expression: "3*4" })]),
+    new Response("data: " + JSON.stringify({ type: "response.incomplete", response: {
+      incomplete_details: { reason: "content_filter" }, usage: { input_tokens: 31, output_tokens: 3 },
+    } }) + "\n\n", { headers: { "content-type": "text/event-stream" } })]);
+  await assert.rejects(run(), { code: "OPENAI_INCOMPLETE", usage: { inputTokens: 39, outputTokens: 5 } });
+});
+
 test("native search collects evidence before opening an export sandbox and preserves the original sources", async () => {
   const plan = stream([call("request_web_search", { next_step: "export" })]);
   const search = stream([{ type: "web_search_call", status: "completed", action: { sources: [{ type: "url", url }] } }], "核实过的数字为 24");
@@ -205,7 +228,7 @@ test("native search collects evidence before opening an export sandbox and prese
     { type: "message", content: [{ type: "output_text", text: "已导出", annotations: [file] }] }], "已导出");
   const { run, requests } = simulate([plan, search, python, result]);
   let reservations = 0;
-  const first = { ...request, messages: [{ role: "user", parts: [
+  const first = { ...request, reasoningEffort: "high", messages: [{ role: "user", parts: [
     { ...request.messages[0].parts[0], handoff: "私密背景，不分发给文件处理工具。" },
   ] }] };
   const events = await run({ request: first, reserveSearchStep: async () => ++reservations === 1, openSandbox: async ids => {
@@ -216,6 +239,7 @@ test("native search collects evidence before opening an export sandbox and prese
   assert.deepEqual(requests[1].tools.map(t => t.type), ["web_search"]);
   assert.match(requests[2].input.at(-1).output, /核实过的数字/);
   assert.equal(requests[3].tools[0].type, "code_interpreter");
+  assert.equal(requests[3].reasoning.effort, "high");
   assert.match(JSON.stringify(requests[0].input), /私密背景/);
   assert.doesNotMatch(JSON.stringify(requests[3].input), /私密背景/);
   assert.ok(!events.some(e => e.event === "delta"));

@@ -1,8 +1,8 @@
 import { maxDocumentBytes, maxDocumentTokens } from "@kuroneko/protocol/documents";
 import type { DocumentMime } from "@kuroneko/protocol/documents";
 import { documentValidator, invalidDocument } from "./document-validation.ts";
-import { geminiOrigin, isCount } from "./gemini-api.ts";
-import { ProviderError } from "./provider.ts";
+import { geminiOrigin, isCount, validateGeminiModelId } from "./gemini-api.ts";
+import { ProviderError, readProviderJson } from "./provider.ts";
 import type { ProviderFiles } from "./provider.ts";
 
 const filePattern = /^files\/[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
@@ -44,12 +44,24 @@ async function validatedBytes(source: ReadableStream<Uint8Array>, mime: Document
   }
 }
 
+type UploadedFile = { name?: string; expirationTime?: string; state?: string };
+
+function waitForProcessing(signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, 500);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 export function createGeminiFiles(apiKey: string, modelId: string, fetcher: typeof fetch): ProviderFiles {
+  validateGeminiModelId(modelId);
   const auth = { "x-goog-api-key": apiKey };
   const jsonHeaders = { ...auth, "Content-Type": "application/json" };
   async function remove(id: string, signal: AbortSignal) {
     const response = await fetcher(fileUrl(id), { method: "DELETE", headers: auth, redirect: "manual", signal });
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => undefined);
     if (!response.ok && response.status !== 404) throw new ProviderError("FILE_DELETE_FAILED", "暂时无法删除 Gemini 附件。", true);
   }
   return {
@@ -64,7 +76,7 @@ export function createGeminiFiles(apiKey: string, modelId: string, fetcher: type
         },
         body: JSON.stringify({ file: { displayName: "KuroChat attachment" } }),
       });
-      await start.body?.cancel();
+      await start.body?.cancel().catch(() => undefined);
       const url = URL.parse(start.headers.get("X-Goog-Upload-URL") ?? "");
       if (!start.ok || !url || url.origin !== geminiOrigin || url.username || url.password || url.hash ||
           url.pathname !== "/upload/v1beta/files" || !url.searchParams.get("upload_id")) throw uploadFailed();
@@ -73,19 +85,33 @@ export function createGeminiFiles(apiKey: string, modelId: string, fetcher: type
         headers: { "X-Goog-Upload-Command": "upload, finalize", "X-Goog-Upload-Offset": "0" },
       });
       if (!response.ok) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => undefined);
         throw uploadFailed();
       }
-      const { file } = await response.json() as { file?: { name?: string; expirationTime?: string } };
+      let { file } = await readProviderJson<{ file?: UploadedFile }>(response, signal);
       const id = file?.name;
       if (typeof id !== "string" || !filePattern.test(id)) throw uploadFailed();
       try {
+        for (let poll = 0; file?.state === "PROCESSING" && poll < 8; poll++) {
+          await waitForProcessing(signal);
+          const status = await fetcher(fileUrl(id), { method: "GET", headers: auth, redirect: "manual", signal });
+          if (!status.ok) {
+            await status.body?.cancel().catch(() => undefined);
+            throw uploadFailed();
+          }
+          const next = await readProviderJson<UploadedFile>(status, signal);
+          if (next?.name !== id || !next.state) throw uploadFailed();
+          file = { ...file, ...next };
+        }
+        if (file?.state === "FAILED") throw new ProviderError("FILE_UNREADABLE", "Gemini 无法处理这个文件，请检查格式。");
+        if (file?.state !== undefined && file.state !== "ACTIVE") throw uploadFailed();
+        signal.throwIfAborted();
         const count = await fetcher(`${geminiOrigin}/v1beta/models/${modelId}:countTokens`, {
           method: "POST", redirect: "manual", signal, headers: jsonHeaders,
           body: JSON.stringify({ contents: [{ role: "user", parts: [geminiFileInput(id, mime)] }] }),
         });
         if (!count.ok) {
-          await count.body?.cancel();
+          await count.body?.cancel().catch(() => undefined);
           if (count.status === 400) throw new ProviderError("FILE_UNREADABLE", "Gemini 无法解析这个文件，请检查格式或加密状态。");
           throw uploadFailed();
         }

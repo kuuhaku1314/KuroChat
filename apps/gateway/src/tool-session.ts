@@ -7,20 +7,20 @@ import { ProviderError } from "./provider.ts";
 import { searchQuery, searchQueryParameters } from "./search-service.ts";
 
 // A single model choice covers both finding images and optionally inspecting their pixels.
-export const imageSearchParameters = {
+export const imageSearchParameters = (limit = maxWebImages) => ({
   ...searchQueryParameters, required: ["query", "inspect_numbers"],
   properties: { ...searchQueryParameters.properties, inspect_numbers: {
-    type: "array", items: { type: "integer" },
-    description: "Use [] to show pictures. Only if the user also asks to inspect their visual contents, select result positions 1 to 3 to view before answering.",
+    type: "array", maxItems: limit, items: { type: "integer", minimum: 1, maximum: maxWebImages },
+    description: `Use [] to show pictures. Only if the user also asks to inspect their visual contents, select up to ${limit} result positions (1 to ${maxWebImages}) to view before answering.`,
   } },
-};
+});
 
-export function parseImageSearch(args: unknown) {
+export function parseImageSearch(args: unknown, limit = maxWebImages) {
   if (!args || typeof args !== "object" || !("query" in args) || !("inspect_numbers" in args) ||
       Object.keys(args).length !== 2) return;
   const query = searchQuery({ query: args.query });
   const numbers = args.inspect_numbers;
-  if (!query || !Array.isArray(numbers) || numbers.length > maxWebImages ||
+  if (!query || !Array.isArray(numbers) || numbers.length > limit ||
       !numbers.every(n => Number.isSafeInteger(n) && n >= 1 && n <= maxWebImages)) return;
   return { query, numbers: [...new Set<number>(numbers)] };
 }

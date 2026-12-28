@@ -8,14 +8,18 @@ export function CopyButton({ text, reply, variant = "reply" }: { text: string; r
   const [state, setState] = useState<"idle" | "copied" | "error">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current++; clearTimeout(timer.current); }, []);
 
   async function copy() {
+    const id = ++revision.current;
     clearTimeout(timer.current);
     try {
       await storage.copy(reply ? replyMarkdown(reply) : text);
+      if (revision.current !== id) return;
       setState("copied");
     } catch {
+      if (revision.current !== id) return;
       setState("error");
     }
     timer.current = setTimeout(() => setState("idle"), 2000);
@@ -44,7 +48,7 @@ export function CopyButton({ text, reply, variant = "reply" }: { text: string; r
       <button className={state === "copied" ? "user-copy copied" : "user-copy"} type="button"
         title={label} aria-label={state === "copied" ? "已复制消息" : "复制这条消息"} onClick={() => void copy()}>
         {state === "copied" ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.9} />}
-        <span>{state === "copied" ? "已复制" : "复制"}</span>
+        <span>{label}</span>
       </button>
     );
   }

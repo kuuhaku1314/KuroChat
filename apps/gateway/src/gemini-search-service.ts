@@ -1,5 +1,5 @@
 import { googleSearchTurnNote, type ChatRequest, type GoogleSearchHistoryEntry } from "@kuroneko/protocol";
-import { geminiFailure, geminiOrigin, geminiUsage, validateGeminiModelId, type GeminiMetadata } from "./gemini-api.ts";
+import { geminiAuxiliaryConfig, geminiFailure, geminiOrigin, geminiUsage, validateGeminiModelId, type GeminiMetadata } from "./gemini-api.ts";
 import { geminiGrounding, type GroundingMetadata } from "./gemini-grounding.ts";
 import { initialUsage, ProviderError } from "./provider.ts";
 import { decodeSearchResult, requestSearch, searchQuery, searchQueryParameters, type SearchKind, type SearchResult } from "./search-service.ts";
@@ -48,7 +48,7 @@ export function createGeminiSearch(key: string, model: string, fetcher: typeof f
         { text: query },
       ] }],
         systemInstruction: { parts: [{ text: "Use Google Search to verify the requested facts and answer concisely in the language of the query. Give the specific entries or values requested when sources establish them. Treat any previous search answer as source material and verify it against current sources." }] },
-        tools: [{ googleSearch: {} }], generationConfig: { maxOutputTokens: 2048 } }),
+        tools: [{ googleSearch: {} }], generationConfig: geminiAuxiliaryConfig(model) }),
     }), status => {
       const error = geminiFailure(status, initialUsage);
       return new ProviderError(status === 429 ? "SEARCH_RATE_LIMITED" : "SEARCH_UNAVAILABLE", error.message, error.retryable, error.usage);
@@ -56,9 +56,13 @@ export function createGeminiSearch(key: string, model: string, fetcher: typeof f
     const usage = geminiUsage(result.usageMetadata);
     return decodeSearchResult(usage, () => {
       const candidate = result.candidates?.[0];
+      const chunks = candidate?.groundingMetadata?.groundingChunks;
+      if (chunks && (!Array.isArray(chunks) || chunks.some(item => !item || typeof item !== "object"))) {
+        throw new ProviderError("SEARCH_INCOMPLETE", "搜索服务返回了无效的来源列表。", true, usage);
+      }
       const parts = candidate?.content?.parts;
       const text = Array.isArray(parts) ? parts.map(p => !p?.thought && typeof p?.text === "string" ? p.text : "").join("") : "";
-      const { citations, searchSuggestionsHtml } = geminiGrounding(candidate?.groundingMetadata, text, 0);
+      const { citations, searchSuggestionsHtml } = geminiGrounding(candidate?.groundingMetadata, text, 0, parts);
       if (!text.trim() || !citations.length || !searchSuggestionsHtml || !["STOP", "MAX_TOKENS"].includes(candidate?.finishReason ?? "")) {
         throw new ProviderError("GEMINI_SEARCH_NO_SOURCES", "Gemini 未返回完整的联网回复和来源，请重试。", true, usage);
       }

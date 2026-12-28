@@ -60,6 +60,10 @@ export class StreamingMarkdownBlocks {
   private nextScan = 0;
   private wholeDocument = false;
 
+  snapshot() {
+    return Object.assign(new StreamingMarkdownBlocks(), this);
+  }
+
   update(source: string): StreamingMarkdown {
     if (source === this.previous) return this.view;
     if (!source.startsWith(this.previous)) {
@@ -91,7 +95,8 @@ export class StreamingMarkdownBlocks {
     if (this.wholeDocument) {
       stable = empty.stable;
       start = 0;
-    } else if (source.length >= this.nextScan) {
+    } else if (source.length >= this.nextScan ||
+        /(?:\r?\n|\r)[\t ]*\r?\n/.test(source.slice(Math.max(start, appendedFrom - 3)))) {
       const added = source.slice(appendedFrom);
       const newLine = Math.max(added.lastIndexOf("\n"), added.lastIndexOf("\r"));
       if (newLine >= 0) {

@@ -96,7 +96,8 @@ export const summaryRequestSchema = z.strictObject({
   turns: z.array(z.strictObject({
     question: summaryText, handoff: handoffText.optional(), answer: summaryText.optional(), reasoningEffort: reasoningEffort.optional(),
   })).min(1).max(Math.floor(maxChatMessages / 2)),
-}).refine(({ turns }) => turns.every((turn, index) => !index || !turn.handoff)).refine(({ turns }) => {
+}).refine(({ turns }) => turns.every((turn, index) =>
+  (!index || !turn.handoff) && (index === turns.length - 1 || turn.answer !== undefined))).refine(({ turns }) => {
   const encoder = new TextEncoder();
   let bytes = 0;
   for (const { question, handoff, answer } of turns) {
@@ -194,6 +195,25 @@ export type ChatRequest = z.infer<typeof chatRequestSchema>;
 export type Usage = { inputTokens: number; outputTokens: number; cachedInputTokens?: number; cacheWriteInputTokens?: number };
 export type FinishReason = "stop" | "length";
 export const maxSearchSuggestionsHtml = 24_000;
+
+export function searchSuggestionLink(href: string) {
+  try {
+    const url = new URL(href);
+    return url.protocol === "https:" && !url.username && !url.password && !url.port &&
+      ["google.com", "www.google.com", "vertexaisearch.cloud.google.com"].includes(url.hostname);
+  } catch { return false; }
+}
+
+// Reject unexpected active content at the service boundary. The WebView
+// separately validates the parsed DOM before mounting the search widget.
+export function safeSearchSuggestions(value: unknown) {
+  if (typeof value !== "string" || !value.trim() || value.length > maxSearchSuggestionsHtml ||
+      /<\s*(?:base|meta|link|script|iframe|object|embed|form|input|foreignobject)\b|\s(?:on\w+|srcdoc)\s*=/i.test(value)) return;
+  for (const link of value.matchAll(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))/gi)) {
+    if (!searchSuggestionLink(link[1] ?? link[2] ?? link[3])) return;
+  }
+  return value;
+}
 export type GatewayError = { code: string; safeMessage: string; retryable: boolean; requestId: string; usage?: Usage };
 export type Model = {
   key: string;

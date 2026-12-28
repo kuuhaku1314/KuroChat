@@ -43,7 +43,6 @@ export function useAppUpdate() {
   const check = useCallback(async (interactive = false) => {
     if (!supported || checkRunning.current || installRunning.current) return;
     if (!interactive && Date.now() - lastCheck.current < 15 * 60_000) return;
-    lastCheck.current = Date.now();
     checkRunning.current = true;
     setChecking(true);
     if (interactive) setStatus("");
@@ -55,6 +54,7 @@ export function useAppUpdate() {
       if (known && known.versionCode > installed) setRelease(known);
       else rememberRelease(null);
       const latest = await fetchAndroidRelease();
+      lastCheck.current = Date.now();
       const newRelease = latest && latest.versionCode > installed ? latest : null;
       setRelease(newRelease);
       rememberRelease(newRelease);
@@ -71,11 +71,17 @@ export function useAppUpdate() {
   useEffect(() => {
     if (!supported) return;
     void check();
+    const reconnect = () => { void check(); };
+    window.addEventListener("online", reconnect);
     const foreground = App.addListener("appStateChange", ({ isActive }) => { if (isActive) void check(); });
     const download = Updater.addListener("updateProgress", ({ percent }) => {
       if (installRunning.current) setProgress(percent);
     });
-    return () => { void foreground.then((handle) => handle.remove()); void download.then((handle) => handle.remove()); };
+    return () => {
+      window.removeEventListener("online", reconnect);
+      void foreground.then((handle) => handle.remove()).catch(() => undefined);
+      void download.then((handle) => handle.remove()).catch(() => undefined);
+    };
   }, [check]);
 
   async function install() {

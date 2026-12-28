@@ -22,6 +22,8 @@ export function imageBackend(env: GatewayEnv["Bindings"], chat: ImageGrant, gran
   if (grant === "gemini") {
     const apiKey = env.GEMINI_API_KEY?.trim();
     if (!apiKey || (configured === "native" && env.GEMINI_IMAGE_ENABLED !== "true")) return;
-    return { grant, generate: createGeminiImage(apiKey, env.GEMINI_IMAGE_MODEL?.trim() || defaultGeminiImageModel, fetch) };
+    // A malformed optional image setting should not hide the chat catalogue.
+    try { return { grant, generate: createGeminiImage(apiKey, env.GEMINI_IMAGE_MODEL?.trim() || defaultGeminiImageModel, fetch) }; }
+    catch { return; }
   }
 }

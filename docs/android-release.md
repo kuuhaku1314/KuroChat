@@ -48,7 +48,9 @@ npm run android:release -- --notes "改进聊天和文件下载"
 npm run android:publish
 ```
 
-脚本默认读取 `apps/gateway/wrangler.production.json` 和 `dist/android`。已有线上版本时，它会核对签名并确认新包的 `versionCode` 更高，再上传按 SHA-256 命名的新 APK。回读校验通过后，脚本切换 `android/latest.json` 并从公开网关验证下载。终端最后打印的下载链接可以用于首次安装。
+脚本默认读取 `apps/gateway/wrangler.production.json` 和 `dist/android`。发布前会校验 APK 签名、包内网关地址和前端内容安全策略。已有线上版本时，还会核对签名是否一致及新包的 `versionCode` 是否更高。APK 以 SHA-256 命名，上传并回读校验通过后，脚本才切换 `android/latest.json`。
+
+切换后，脚本从公开网关检查下载响应的类型、长度和摘要。校验明确失败且清单仍指向本次发布时，脚本会尝试回滚。仅遇到网络中断时请先核对线上清单和实际下载，再决定是否重试。终端最后打印的下载链接可以用于首次安装。
 
 旧版本 App 会在启动、回到前台或手动检查更新时获取清单。检测到更高版本后会进入强制更新页。Android 校验下载大小、摘要、包名、版本和签名，再打开系统安装界面。Android 8 及以上首次通过 KuroChat 更新时，需要在系统设置中允许该应用安装未知应用。Android 10 及以上会尝试在「下载」中保留安装包副本，更早的版本允许通过系统文件选择器保存副本。
 

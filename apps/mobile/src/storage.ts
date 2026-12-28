@@ -48,6 +48,18 @@ type Attempt = { user: Message; reply: Message };
 type Snapshot = { conversations: Conversation[]; messages: Record<string, Message[]>; preferences: Preferences; attempts?: Record<string, Attempt>; imageOffsets?: true };
 const lostAttempt = "重新发送时应用已关闭，已保留原来的问答。";
 
+function parseStored<T>(value: string): T | undefined {
+  try { return JSON.parse(value); }
+  catch { return; }
+}
+
+function readAttempt(value: unknown, id: string) {
+  const row = (typeof value === "string" ? parseStored(value) : value) as Attempt | undefined;
+  if (row?.user?.role !== "user" || typeof row.user.id !== "string" || typeof row.user.text !== "string" ||
+      row.reply?.role !== "assistant" || row.reply.id !== id || typeof row.reply.text !== "string") return;
+  return row;
+}
+
 function attemptForStorage(user: Message, reply: Message): Attempt {
   const { replacing: _previous, ...candidate } = reply;
   return { user, reply: candidate };
@@ -64,8 +76,8 @@ function showAttempts(messages: Message[], attempts: Record<string, Attempt>) {
   for (let i = 1; i < history.length; i++) {
     const reply = history[i];
     const user = history[i - 1];
-    const pending = attempts[reply.id];
-    if (pending?.user.id !== user.id || pending.reply.id !== reply.id) continue;
+    const pending = readAttempt(attempts[reply.id], reply.id);
+    if (!pending || pending.user.id !== user.id) continue;
     history[i - 1] = editedQuestion(user, pending.user);
     history[i] = { ...pending.reply, status: "interrupted", replacing: { user, reply } };
   }
@@ -109,7 +121,17 @@ export function queueReplyCheckpoint(run: ReplyWriter, onReplaced: () => void) {
 
 function readBrowser(): Snapshot {
   const raw = localStorage.getItem(browserKey);
-  return raw ? JSON.parse(raw) : { conversations: [], messages: {}, preferences: defaultPreferences };
+  if (raw) {
+    const data = parseStored<Snapshot>(raw);
+    if (Array.isArray(data?.conversations) && data.messages && typeof data.messages === "object" &&
+        Object.values(data.messages).every(Array.isArray)) return data;
+    // Keep the original snapshot and its files available for recovery. If
+    // the copy cannot be stored, fail before any write can overwrite it.
+    if (localStorage.getItem(browserKey + ":unreadable") !== raw) {
+      localStorage.setItem(browserKey + ":unreadable", raw);
+    }
+  }
+  return { conversations: [], messages: {}, preferences: defaultPreferences };
 }
 
 function writeBrowser(update: (data: Snapshot) => void) {
@@ -159,7 +181,7 @@ export const drafts = new DraftBook({
     const raw = native ? (await query<{ value: string }>("SELECT value FROM settings WHERE key=?", [key]))[0]?.value
       : localStorage.getItem(key);
     if (!raw) return emptyDraft;
-    const draft = JSON.parse(raw);
+    const draft = parseStored<Draft>(raw);
     const handoff = key === draftKey(null) ? readHandoff(draft?.handoff) : undefined;
     return typeof draft?.text === "string" ? { text: draft.text, fromVoice: draft.fromVoice === true,
       ...(typeof draft.shareId === "string" ? { shareId: draft.shareId } : {}),
@@ -240,22 +262,24 @@ export const storage = {
   async open() {
     if (native) {
       const { customInstructions } = await storage.preferences();
-      const abandoned = await query<{ id: string; data: string; details: string | null }>(
-        "SELECT reply_id AS id, data, details_json AS details FROM reply_attempts JOIN messages ON messages.id=reply_id WHERE request_id IS NULL");
+      const attempts = await query<{ id: string; data: string; requestId: string | null; details: string | null }>(
+        "SELECT reply_id AS id, data, request_id AS requestId, details_json AS details FROM reply_attempts JOIN messages ON messages.id=reply_id");
+      const abandoned = attempts.flatMap(row => {
+        const attempt = readAttempt(row.data, row.id);
+        if (row.requestId && attempt?.reply.resumeRequestId === row.requestId) return [];
+        return [{ id: row.id, details: readReplyDetails(row.details), failedAttempt: readReplyDetails(attempt?.reply.details) }];
+      });
       await transaction(
-        ...abandoned.map(row => ({
+        ...abandoned.flatMap(row => [{
           sql: "UPDATE messages SET error=CASE WHEN error=? THEN error ELSE ? END,details_json=? WHERE id=?",
           params: [liveSearchHistoryNotice, lostAttempt,
-            JSON.stringify({ ...readReplyDetails(row.details), failedAttempt: readReplyDetails(JSON.parse(row.data).reply.details) }), row.id],
-        })),
-        { sql: "DELETE FROM reply_attempts WHERE request_id IS NULL" },
+            JSON.stringify({ ...row.details, failedAttempt: row.failedAttempt }), row.id],
+        }, { sql: "DELETE FROM reply_attempts WHERE reply_id=?", params: [row.id] }]),
         { sql: "UPDATE messages SET status='interrupted' WHERE status='streaming'" },
         { sql: "UPDATE conversations SET custom_instructions=? WHERE custom_instructions IS NULL", params: [customInstructions] },
       );
       // A failed migration rolls back independently and can retry on the next launch.
       await upgradeImagePositions().catch(() => undefined);
-      const { images, documents } = await attachments();
-      await Promise.all([imageFiles.prune(new Set(images)), documentFiles.prune(new Set(documents.map(({ id }) => id)))]);
     } else {
       writeBrowser((data) => {
         const customInstructions = readCustomInstructions(data.preferences?.customInstructions);
@@ -263,10 +287,10 @@ export const storage = {
         for (const messages of Object.values(data.messages)) {
           for (const message of messages) {
             if (message.status === "streaming") message.status = "interrupted";
-            const attempt = data.attempts?.[message.id];
-            if (attempt && !attempt.reply.resumeRequestId) {
-              Object.assign(message, retainedReply(message, attempt.reply, lostAttempt));
-              delete data.attempts![message.id];
+            const attempt = readAttempt(data.attempts?.[message.id], message.id);
+            if (data.attempts?.[message.id] && !attempt?.reply.resumeRequestId) {
+              if (attempt) Object.assign(message, retainedReply(message, attempt.reply, lostAttempt));
+              delete data.attempts[message.id];
             }
             if (!data.imageOffsets && message.role === "assistant" && message.imageGeneration &&
                 message.image && !message.resumeRequestId && message.details?.imageAt === undefined) {
@@ -276,7 +300,10 @@ export const storage = {
         }
         data.imageOffsets = true;
       });
+      if (localStorage.getItem(browserKey + ":unreadable")) return;
     }
+    const { images, documents } = await attachments();
+    await Promise.all([imageFiles.prune(new Set(images)), documentFiles.prune(new Set(documents.map(({ id }) => id)))]);
   },
   async conversations() {
     const list = native ? (await query<Conversation & { effort: string | null }>(`
@@ -315,7 +342,10 @@ export const storage = {
              a.data AS attemptJson
       FROM messages LEFT JOIN reply_attempts a ON a.reply_id=messages.id WHERE conversation_id=? ORDER BY ordinal
     `, [conversationId]);
-    const attempts = Object.fromEntries(rows.filter(row => row.attemptJson).map(row => [row.id, JSON.parse(row.attemptJson!)]));
+    const attempts = Object.fromEntries(rows.flatMap(row => {
+      const attempt = row.attemptJson && readAttempt(row.attemptJson, row.id);
+      return attempt ? [[row.id, attempt] as const] : [];
+    }));
     const messages = rows.map(({ imageJson, citationsJson, documentJson, artifactsJson, imageGeneration, effort, cancelling, detailsJson, attemptJson: _attempt, voiceReply, ...message }) => ({
       voiceReply: voiceReply === 1,
       cancelRequested: cancelling === 1,
@@ -342,7 +372,7 @@ export const storage = {
     let saved: Partial<Preferences>;
     if (native) {
       const [row] = await query<{ value: string }>("SELECT value FROM settings WHERE key='preferences'");
-      saved = row ? JSON.parse(row.value) : {};
+      saved = row ? parseStored<Partial<Preferences>>(row.value) ?? {} : {};
     } else {
       saved = readBrowser().preferences;
     }
@@ -505,6 +535,7 @@ export const storage = {
     if (native) await transaction({ sql: "DELETE FROM conversations" }, { sql: "DELETE FROM settings WHERE key LIKE 'composer:%'" });
     else {
       writeBrowser((data) => { data.conversations = []; data.messages = {}; data.attempts = {}; });
+      localStorage.removeItem(browserKey + ":unreadable");
       for (const key of Object.keys(localStorage)) if (key.startsWith("composer:")) localStorage.removeItem(key);
     }
     await drafts.clearMemory();

@@ -12,7 +12,11 @@ export async function* readEvents(stream, onActivity, maxEventChars = 65_536) {
     while (true) {
       const { done, value } = await reader.read();
       if (value?.byteLength) onActivity?.();
-      let chunk = decoder.decode(value, { stream: !done });
+      let chunk;
+      try { chunk = decoder.decode(value, { stream: !done }); }
+      catch {
+        throw Object.assign(new Error("回复流包含无法解析的 UTF-8 数据。"), { code: "INVALID_SSE_ENCODING" });
+      }
       if (chunk.length && skipLineFeed) {
         if (chunk.startsWith("\n")) chunk = chunk.slice(1);
         skipLineFeed = false;
@@ -47,7 +51,7 @@ export async function* readEvents(stream, onActivity, maxEventChars = 65_536) {
         if (value.startsWith(" ")) value = value.slice(1);
         if (field === "event") event = value;
         if (field === "data") {
-          dataLength += value.length + 1;
+          dataLength += value.length + Number(data.length > 0);
           if (dataLength > maxEventChars) throw new Error("SSE 事件超过大小限制。");
           data.push(value);
         }

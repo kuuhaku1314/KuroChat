@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { voiceBelongsTo, voiceMaxSeconds } from "@kuroneko/protocol/voice";
+import type { Model } from "@kuroneko/protocol";
+import { transcriptionProvider, voiceBelongsTo, voiceMaxSeconds } from "@kuroneko/protocol/voice";
 import type { Citation } from "@kuroneko/protocol/citations";
 import type { Voice } from "@kuroneko/protocol/voice";
 import { synthesize, transcribe } from "./api";
@@ -10,11 +11,20 @@ import { conversationVoices, forgetVoiceReply, onVoiceCacheClearing, recordedAud
 import type { VoiceReceipt } from "./voice-cache";
 import { voiceScript } from "./voice-script";
 
-type Recording = { controller: AbortController; timer?: ReturnType<typeof setTimeout>; finish?: () => Promise<Blob> };
+type Recording = {
+  controller: AbortController;
+  modelKey: string;
+  conversationId: string | null;
+  timer?: ReturnType<typeof setTimeout>;
+  finish?: () => Promise<Blob>;
+};
 export type Playback = { id: string; truncated: boolean; url?: string; replaying?: boolean; previewVoice?: Voice };
 export const voicePreviewId = "voice-preview";
 
-export function useVoice(token: string | null, conversationId: string | null, modelKey: string | undefined, onTranscript: (text: string) => void, onError: (message: string) => void) {
+export function useVoice(token: string | null, conversationId: string | null, model: Model | undefined,
+  onTranscript: (text: string) => void, onError: (message: string) => void) {
+  const modelKey = model?.key;
+  const recordingKey = transcriptionProvider(model) ? modelKey : undefined;
   const recording = useRef<Recording | null>(null);
   const speech = useRef<{ id: string; conversationId?: string; abort?: AbortController; url?: string } | null>(null);
   const [capture, setCapture] = useState<"requesting" | "recording" | "transcribing" | null>(null);
@@ -45,6 +55,12 @@ export function useVoice(token: string | null, conversationId: string | null, mo
     }
     setCapture(null);
   }, []);
+  useEffect(() => {
+    const run = recording.current;
+    if (!run || (token && recordingKey === run.modelKey && conversationId === run.conversationId)) return;
+    cancelRecording();
+    onError("对话或语音服务已变更，本次录音已取消。");
+  }, [token, recordingKey, conversationId, cancelRecording, onError]);
   const stopSpeech = useCallback(() => {
     const run = speech.current;
     speech.current = null;
@@ -74,7 +90,12 @@ export function useVoice(token: string | null, conversationId: string | null, mo
 
   async function finish() {
     const run = recording.current;
-    if (!run?.finish || !token || !modelKey) return;
+    if (!run?.finish) return;
+    if (!token || recordingKey !== run.modelKey || conversationId !== run.conversationId) {
+      cancelRecording();
+      onError("对话或语音服务已变更，本次录音已取消。");
+      return;
+    }
     const collect = run.finish;
     run.finish = undefined;
     clearTimeout(run.timer);
@@ -82,7 +103,8 @@ export function useVoice(token: string | null, conversationId: string | null, mo
     try {
       const { signal } = run.controller;
       const wav = await collect();
-      const text = await transcribe(createId(), wav, token, signal, modelKey);
+      if (recording.current !== run) return;
+      const text = await transcribe(createId(), wav, token, signal, run.modelKey);
       if (recording.current === run) onTranscript(text);
     } catch (error) {
       if (recording.current === run) onError(errorText(error));
@@ -92,17 +114,17 @@ export function useVoice(token: string | null, conversationId: string | null, mo
   }
 
   async function record() {
-    if (!token || !modelKey || recording.current) return;
+    if (!token || !recordingKey || recording.current) return;
     stopSpeech();
     onError("");
-    const run = { controller: new AbortController() } as Recording;
+    const run: Recording = { controller: new AbortController(), modelKey: recordingKey, conversationId };
     recording.current = run;
     setCapture("requesting");
     try {
       run.finish = await startRecording(run.controller.signal);
       if (recording.current !== run) return;
       setCapture("recording");
-      run.timer = setTimeout(() => { void finish(); }, voiceMaxSeconds * 1000);
+      run.timer = setTimeout(() => { if (recording.current === run) void finish(); }, voiceMaxSeconds * 1000);
     } catch (error) {
       if (recording.current !== run) return;
       cancelRecording();

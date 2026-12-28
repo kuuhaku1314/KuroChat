@@ -51,7 +51,8 @@ function normalize(text: string) {
     .replace(/(\d)\s*(?:点|point)\s*(?=\d)/g, "$1.")
     .replace(/百分之\s*(\d+(?:\.\d+)?)/g, "$1%")
     .replace(/(\d)\s*(?:%|percent\b)/g, "$1%")
-    .replace(/(?:负|\bminus\b|\bnegative\b|-)\s*(?=\d)/g, "-")
+    .replace(/(?:负|\bminus\b|\bnegative\b|-)\s*(?=\p{Sc}?\s*\d)/gu, "-")
+    .replace(/(\p{Sc})\s+(?=\d)/gu, "$1")
     .replace(/(\d)\s*(?:摄氏度|°\s*c\b|degrees? celsius\b)/g, "$1°C")
     .replace(/(\d)\s*(?:公斤|kilograms?\b)/g, "$1kg")
     .replace(/(\d)\s*(?:公里|kilometers?\b)/g, "$1km")
@@ -61,7 +62,7 @@ function normalize(text: string) {
 
 function spokenParts(text: string) {
   const normalized = normalize(text);
-  const amounts = normalized.match(/[+-]?\d+(?:[.:/-]\d+)*%?/g) ?? [];
+  const amounts = normalized.match(/[+-]?\p{Sc}?\d+(?:[.:/-]\d+)*%?/gu) ?? [];
   const words = normalized.replace(/[^\p{L}\p{M}\p{N}\p{Sc}]/gu, "");
   return { amounts: amounts.join("|"), words };
 }

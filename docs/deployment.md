@@ -20,11 +20,13 @@ npx wrangler whoami
 
 只启用一家时，网页阅读、语音转写和朗读默认使用该供应商。两家都启用时，脚本使用 Google 阅读网页，使用 OpenAI 转写和朗读。可在网关中分别调整[网页阅读](gateway-local.md#选择网页阅读供应商)和[语音设置](gateway-local.md#语音输入与朗读)。
 
+脚本会为启用的供应商打开相应的图片与代码执行开关。跨供应商使用工具时，请同时配置工具供应商的密钥和设备权限。部署前会检查所选服务需要的密钥。
+
 ```sh
 npm run selfhost -- setup --name my-kurochat --domain chat.example.org --provider gemini --apply
 ```
 
-脚本创建或复用以部署名命名的 D1 数据库及两个 R2 桶。它为新建的 `my-kurochat-artifacts` 桶设置 7 天过期规则，供导出的文件使用。`my-kurochat-releases` 单独存放 APK 与更新清单。[R2 生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
+脚本创建或复用以部署名命名的 D1 数据库及两个 R2 桶。它为新建的 `my-kurochat-artifacts` 桶设置 7 天过期规则，供导出的文件使用。复用已有桶时，脚本会检查这项规则。规则缺失时，请先确认桶中只有临时文件，再按提示配置过期时间。`my-kurochat-releases` 单独存放 APK 与更新清单。[R2 生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
 
 脚本在本机生成以下文件，均已列入 Git 忽略规则。
 

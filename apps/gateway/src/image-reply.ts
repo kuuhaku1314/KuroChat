@@ -47,7 +47,7 @@ async function review(turn: ImageTurn, event: Completion, jpeg: string) {
   try {
     signal.throwIfAborted();
     // A fresh, tool-free turn keeps even a long history out of this request.
-    if (!provider.model.vision || !await turn.reserveReview(inputBytes + imageContextUnits + 2048)) {
+    if (!provider.model.vision || !await turn.reserveReview(inputBytes + imageContextUnits + 1024 + (provider.imageReviewTokens ?? 1024))) {
       event.data.followupIncomplete = true;
       return;
     }
@@ -109,12 +109,13 @@ export async function deliverImage(turn: ImageTurn, event: Completion) {
     source = editingSource(request);
     if (!source) throw new ProviderError("IMAGE_EDIT_SOURCE_REQUIRED", "找不到要编辑的图片，请重新选择。");
   }
+  signal.throwIfAborted();
+  if (!await turn.claim()) throw new ProviderError("DAILY_IMAGE_QUOTA", "今日生图次数已达上限，或设备的生图权限已变更。");
+  signal.throwIfAborted();
   if (plan?.before && !turn.hasText) {
     await emit({ event: "delta", data: { itemId: messageId, partIndex: 0, text: plan.before } });
   }
   await emit({ event: "status", data: { phase: recipe ? "reading_web_images" : "image", webImageEdit: recipe } });
-  signal.throwIfAborted();
-  if (!await turn.claim()) throw new ProviderError("DAILY_IMAGE_QUOTA", "今日生图次数已达上限，或设备的生图权限已变更。");
   signal.throwIfAborted();
   let preview = 0;
   const previewImage = async (jpeg: Uint8Array) => {
@@ -135,8 +136,9 @@ export async function deliverImage(turn: ImageTurn, event: Completion) {
   }
   if (recipe) await emit({ event: "status", data: { phase: "image", webImageEdit: recipe } });
   const encoded: string[] = [];
+  // Once the final JPEG exists, checkpoint it in full before honoring a
+  // stop during the optional follow-up. Previews remain cancellable.
   for (const frame of chunks(bytes)) {
-    signal.throwIfAborted();
     if (plan?.review) encoded.push(frame.base64);
     await emit({ event: "image", data: frame });
   }
@@ -145,7 +147,8 @@ export async function deliverImage(turn: ImageTurn, event: Completion) {
   if (!ordered) return;
   await emit({ event: "image_ready", data: { partIndex: 1, imageBytes: bytes.length, webImageEdit: recipe } });
   if (plan?.review) await review(turn, event, encoded.join(""));
-  else if (plan?.after && !signal.aborted) {
-    await emit({ event: "delta", data: { itemId: messageId, partIndex: 2, text: plan.after } });
+  else if (plan?.after) {
+    if (signal.aborted) event.data.followupIncomplete = true;
+    else await emit({ event: "delta", data: { itemId: messageId, partIndex: 2, text: plan.after } });
   }
 }

@@ -8,7 +8,8 @@ let opening: Promise<IDBDatabase> | undefined;
 function database() {
   if (!opening) {
     const request = indexedDB.open("kurochat-voice", 1);
-    opening = new Promise<IDBDatabase>((resolve, reject) => {
+    const pending = new Promise<IDBDatabase>((resolve, reject) => {
+      const reset = () => { if (opening === pending) opening = undefined; };
       request.onupgradeneeded = () => {
         const receipts = request.result.createObjectStore("receipts", { keyPath: "id" });
         receipts.createIndex("conversation", "conversationId");
@@ -16,11 +17,15 @@ function database() {
       };
       request.onsuccess = () => {
         const db = request.result;
-        db.onversionchange = () => { db.close(); opening = undefined; };
+        if (opening !== pending) { db.close(); return; }
+        db.onversionchange = () => { db.close(); reset(); };
+        db.onclose = reset;
         resolve(db);
       };
-      request.onerror = () => { opening = undefined; reject(request.error); };
+      request.onerror = () => { reset(); reject(request.error); };
+      request.onblocked = () => { reset(); reject(new Error("本机朗读缓存暂时不可用。")); };
     });
+    opening = pending;
   }
   return opening;
 }
@@ -54,6 +59,7 @@ export function onVoiceCacheClearing(stop: (conversationId?: string) => void) {
 }
 
 export async function voiceDigest(text: string) {
+  if (!globalThis.crypto?.subtle) throw new Error("当前环境无法校验朗读缓存。");
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, "0")).join("");
 }
@@ -74,7 +80,7 @@ export async function recordedAudio(receipt: Omit<VoiceReceipt, "voice"> & { voi
   }
 }
 
-export function saveVoice(receipt: VoiceReceipt, blob: Blob, signal: AbortSignal) {
+export async function saveVoice(receipt: VoiceReceipt, blob: Blob, signal: AbortSignal) {
   if (!blob.size || blob.size > speechByteLimit(blob.type)) throw new Error("无法保存这段朗读。");
   return write((receipts, audio) => {
     if (signal.aborted) return;

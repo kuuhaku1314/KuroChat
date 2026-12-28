@@ -14,6 +14,7 @@ const contentBlocks = new Set(["safety", "prohibited_content", "blocklist", "jai
 function imageFailure(errors: UpstreamError[], webImage: boolean) {
   const codes = errors.flatMap(error => typeof error?.code === "string" ? [error.code] : []);
   if (codes.some(code => contentBlocks.has(code))) return imageContentRejected();
+  if (webImage && codes.includes("invalid_request")) return new ProviderError("WEB_IMAGE_UNAVAILABLE", "未能编辑所选网页原图，请下载原图后上传。", true);
   if (codes.includes("image_other")) return imageRequestRejected();
   if (codes.includes("language")) return new ProviderError("IMAGE_PROMPT_REJECTED", "图片服务不支持这次请求的语言。");
   if (codes.includes("parameter_unknown") || codes.includes("out_of_range") || !webImage && codes.includes("invalid_request")) {
@@ -65,9 +66,10 @@ export function createGeminiImage(apiKey: string, modelId: string, fetcher: type
           if (failure) throw failure;
           return;
         }
+        if (status !== undefined && status !== "completed") return;
         return steps?.flatMap(({ type, content }) => type === "model_output" ? content ?? [] : [])
-          .find(({ type, mime_type }) => type === "image" && mime_type === "image/jpeg")?.data;
-      }, maxImageInteractionBytes, size);
+          .findLast(({ type, mime_type }) => type === "image" && mime_type === "image/jpeg")?.data;
+      }, maxImageInteractionBytes, size, signal);
     }
     if (response.status === 400 || response.status === 416) {
       const error = await readUpstreamError(response);
@@ -78,7 +80,7 @@ export function createGeminiImage(apiKey: string, modelId: string, fetcher: type
       }
       if (response.status === 400) throw imageRequestRejected();
     } else {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => undefined);
     }
     if ([401, 403, 404].includes(response.status)) {
       throw new ProviderError("IMAGE_ACCESS_DENIED", "Gemini 项目当前无法使用该生图模型，请检查权限。");

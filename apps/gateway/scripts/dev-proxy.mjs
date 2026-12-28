@@ -9,7 +9,7 @@ async function upgrade(request) {
   const secure = url.protocol === "https:";
   url.protocol = secure ? "wss:" : "ws:";
   const headers = new Headers(request.headers);
-  const protocols = headers.get("sec-websocket-protocol")?.split(",").map(p => p.trim());
+  const protocols = headers.get("sec-websocket-protocol")?.split(",").map(p => p.trim()).filter(Boolean);
   for (const name of [...headers.keys()]) {
     if (name === "connection" || name === "upgrade" || name.startsWith("sec-websocket-")) headers.delete(name);
   }
@@ -56,13 +56,15 @@ const worker = await unstable_startWorker({
   },
 });
 
+const stopped = Promise.withResolvers();
+const signals = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
+for (const signal of signals) process.on(signal, stopped.resolve);
 try {
-  await worker.ready;
-  console.log(`Kuroneko Gateway with environment proxy: ${await worker.url}`);
-  await new Promise((resolve) => {
-    process.once("SIGINT", resolve);
-    process.once("SIGTERM", resolve);
-  });
+  if (await Promise.race([worker.ready.then(() => true), stopped.promise.then(() => false)])) {
+    console.log(`Kuroneko Gateway with environment proxy: ${await worker.url}`);
+    await stopped.promise;
+  }
 } finally {
-  await worker.dispose();
+  try { await worker.dispose(); }
+  finally { for (const signal of signals) process.off(signal, stopped.resolve); }
 }

@@ -10,12 +10,12 @@ import { reserve, settleMedia } from "./repository.ts";
 export async function generateImage(c: GatewayContext) {
   const device = c.get("device");
   const parsed = imageRequestSchema.safeParse(await c.req.json().catch(() => null));
-  const modelKey = parsed.success ? parsed.data.modelKey ?? "openai" : "openai";
+  if (!parsed.success) return fail(c, 400, "INVALID_IMAGE_REQUEST", "请输入 2000 字以内的图片描述。");
+  const modelKey = parsed.data.modelKey ?? "openai";
   const provider = availableProviders(c.env, device.modelKeys).find(({ model }) => model.key === modelKey);
   if (!provider?.generateImage || !device.modelKeys.includes(modelGrant(modelKey))) {
     return fail(c, 403, "IMAGE_FORBIDDEN", "这台设备未开通生图。");
   }
-  if (!parsed.success) return fail(c, 400, "INVALID_IMAGE_REQUEST", "请输入 2000 字以内的图片描述。");
   const { requestId, prompt } = parsed.data;
   c.set("requestId", requestId);
   c.header("X-Request-Id", requestId);

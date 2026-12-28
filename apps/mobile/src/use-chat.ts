@@ -5,7 +5,7 @@ import type { ChatRequest, GatewayConfig, ReasoningEffort } from "@kuroneko/prot
 import { deviceTokenSchema, protocolVersion, titleExcerptLength } from "@kuroneko/protocol";
 import { textContextLimit } from "@kuroneko/protocol/context-budget";
 import { imageContextUnits } from "@kuroneko/protocol/images";
-import { ApiError, ChatConnectionError, cancelChat, deleteUploadedDocument, ensureDocument, fetchConfig, fetchTitle, pairDevice, resumeChat, streamChat, updateDeviceName } from "./api";
+import { ApiError, ChatConnectionError, cancelChat, deleteUploadedDocument, ensureDocument, fetchConfig, fetchTitle, onDeviceUnauthorized, pairDevice, resumeChat, streamChat, updateDeviceName } from "./api";
 import { attachmentPrompt, buildContext, ContextLimitError, createId, defaultPreferences, effectiveSearchMode,
   initialTitle, recentArtifactReferences, replySnapshot, retainedReply, wasCompletedReply } from "./chat-model";
 import type { Conversation, Message, Preferences } from "./chat-model";
@@ -18,6 +18,7 @@ import { draftKey, modelForDraft, type SubmittedDraft } from "./drafts";
 import { replyDiagnostics } from "./message-details";
 import { hasDeliveredImage, replyContextText } from "./reply-parts";
 import { ReplyTextReveal, finishRevealMs } from "./reply-text-reveal";
+import { reconcileAttempt, ReplyBackoff } from "./reply-recovery";
 
 type Run = {
   conversationId: string;
@@ -32,6 +33,7 @@ type Run = {
   persisted: boolean;
   submitted: boolean;
   attemptUser?: Message;
+  savingStop?: Promise<boolean>;
 };
 
 const titleExcerpt = (text: string) => text.trim().slice(0, titleExcerptLength).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
@@ -105,8 +107,20 @@ export function useChat() {
   const connecting = useRef(0);
   const lastConfigAttempt = useRef(0);
   const checkingReplies = useRef(false);
-  const nextResumeAt = useRef(0);
+  const backoff = useRef(new ReplyBackoff());
+  const historyVersion = useRef(0);
+  const changingHistory = useRef(false);
+  const [resumeCheck, setResumeCheck] = useState(0);
   const recentStop = useRef<{ requestId: string; acknowledged: Promise<boolean> } | null>(null);
+
+  const invalidateDevice = useCallback(() => {
+    ++connecting.current;
+    setToken(null);
+    setConfig(null);
+    setConnectionError("");
+    void storage.unpair().catch(() => setNotice("设备已失效，本机凭证暂未清除。"));
+  }, []);
+  useEffect(() => token ? onDeviceUnauthorized(token, invalidateDevice) : undefined, [token, invalidateDevice]);
 
   const connect = useCallback(async (credential: string, refresh = false) => {
     const attempt = ++connecting.current;
@@ -126,15 +140,10 @@ export function useChat() {
       setConnectionError(models?.length ? "" : "这台设备目前没有可用模型，请联系管理员。");
     } catch (error) {
       if (attempt !== connecting.current) return;
-      if (error instanceof ApiError && error.status === 401) {
-        await storage.unpair().catch(() => undefined);
-        if (attempt === connecting.current) {
-          setToken(null);
-          setConfig(null);
-        }
-      } else if (!refresh) setConnectionError(errorText(error));
+      if (error instanceof ApiError && error.status === 401) invalidateDevice();
+      else if (!refresh) setConnectionError(errorText(error));
     }
-  }, []);
+  }, [invalidateDevice]);
 
   const initialize = useCallback(async () => {
     setReady(false);
@@ -238,6 +247,7 @@ export function useChat() {
     if (current.current) return;
     ++connecting.current;
     await storage.unpair();
+    ++connecting.current;
     setToken(null);
     setConfig(null);
     setConnectionError("");
@@ -259,13 +269,15 @@ export function useChat() {
       return;
     }
     try {
-      const found = await storage.messages(id);
+      const before = current.current;
+      let found = await storage.messages(id);
+      if (load !== selection.current) return;
+      // The last checkpoint may have finished while SQLite was serving a stale snapshot.
+      if (before?.conversationId === id && before !== current.current) found = await storage.messages(id);
       if (load !== selection.current) return;
       const running = current.current;
       if (running?.conversationId === id && running.reveal) running.reveal = new ReplyTextReveal(running.reply.text.length);
-      setMessages(running?.conversationId === id
-        ? found.map((message) => message.id === running.reply.id ? { ...running.reply } : message)
-        : found);
+      setMessages(running?.persisted && running.conversationId === id ? reconcileAttempt(found, running) : found);
       loadingSelection.current = false;
       setLoadingHistory(false);
     } catch (error) {
@@ -334,15 +346,18 @@ export function useChat() {
   }
 
   const resumePending = useEffectEvent(async () => {
-    if (!token || checkingReplies.current || current.current || document.hidden || !navigator.onLine) return;
+    if (!token || !config || checkingReplies.current || current.current || changingHistory.current || document.hidden || !navigator.onLine) return;
     const connection = connecting.current;
+    const version = historyVersion.current;
+    const stale = () => current.current || changingHistory.current || version !== historyVersion.current ||
+      connection !== connecting.current || document.hidden || !navigator.onLine;
     checkingReplies.current = true;
     try {
       const [pending] = await storage.pendingReplies();
-      if (!pending) return;
+      if (!pending || stale()) return;
       const history = await storage.messages(pending.conversationId);
       const saved = history.find(({ id }) => id === pending.id);
-      if (!saved?.resumeRequestId || current.current || document.hidden || connection !== connecting.current) return;
+      if (!saved?.resumeRequestId || stale()) return;
       // Before separate attempts were stored, a pending web edit kept its old image in the reply row itself.
       const legacyEdit = !saved.replacing && saved.webImageEdit && saved.image && !hasDeliveredImage(saved) ? saved : undefined;
       const reply: Message = { ...saved, status: "streaming", error: null };
@@ -369,7 +384,7 @@ export function useChat() {
           saved.replacing.user.text === run.attemptUser?.text ? saved.replacing.reply : legacyEdit;
         reply.text = progress.text;
         reply.citations = citations.length ? citations : undefined;
-        reply.webImages = webImages.length ? webImages : previousEdit?.webImages;
+        reply.webImages = webImages.length ? webImages : previousEdit?.webImages ?? reply.webImages;
         reply.artifacts = artifacts.length ? artifacts : undefined;
         reply.status = "completed";
         reply.finishReason = finishReason;
@@ -385,13 +400,15 @@ export function useChat() {
           run.reply = { ...retainedReply(legacyEdit, reply, reply.error ?? "已停止重新生成。"), status: "completed",
             resumeRequestId: undefined, cancelRequested: undefined };
         }
-        nextResumeAt.current = Date.now() + 5_000;
       } finally {
+        if (run.savingStop) await run.savingStop;
         if (!reply.resumeRequestId && recentStop.current?.requestId === saved.resumeRequestId) recentStop.current = null;
         finishAttempt(run);
         paint(run, true);
+        let persisted = false;
         try {
           await flush(run);
+          persisted = true;
           const previous = saved.replacing?.reply ?? legacyEdit;
           if (legacyEdit && (accepted || hasDeliveredImage(reply))) forgetReplacedMedia(legacyEdit, reply);
           const conversation = conversations.find(({ id }) => id === run.conversationId);
@@ -402,27 +419,33 @@ export function useChat() {
           }
         }
         catch {
-          nextResumeAt.current = Date.now() + 5_000;
           setNotice("本地保存失败，请检查设备存储。");
         }
+        if (!persisted || run.reply.resumeRequestId) backoff.current.defer(saved.resumeRequestId);
+        else backoff.current.reset();
         current.current = null;
         setBusyId(null);
         setPhase("");
+        // Busy and idle can be batched into a single render on a fast retry.
+        setResumeCheck(value => value + 1);
       }
     } catch {
       setNotice("暂时无法读取本地的待恢复回复。");
     } finally {
       checkingReplies.current = false;
+      // A history change or configuration refresh may have overtaken the read.
+      if (version !== historyVersion.current || connection !== connecting.current) setResumeCheck(value => value + 1);
     }
   });
 
   useEffect(() => {
     if (!token || !config || busyId) return;
     let timer: ReturnType<typeof setTimeout>;
-    const wake = () => {
+    const wake = (event?: Event) => {
       clearTimeout(timer);
       if (!document.hidden && navigator.onLine) {
-        timer = setTimeout(() => { void resumePending(); }, Math.max(80, nextResumeAt.current - Date.now()));
+        if (event) backoff.current.reset();
+        timer = setTimeout(() => { void resumePending(); }, backoff.current.wait());
       }
     };
     wake();
@@ -433,7 +456,7 @@ export function useChat() {
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("online", wake);
     };
-  }, [busyId, config, token]);
+  }, [busyId, config, token, resumeCheck]);
 
   function scheduleCheckpoint(run: Run) {
     run.checkpoint ??= setTimeout(() => {
@@ -454,6 +477,7 @@ export function useChat() {
     const generated = await imageFiles.putGenerated(jpeg);
     run.reply.imageGeneration = true;
     run.reply.image = generated;
+    run.reply.details = { ...run.reply.details, imageAt: 0 };
     delete run.reply.imagePreview;
   }
 
@@ -467,7 +491,7 @@ export function useChat() {
         if (phase === "searching" && liveSearch) reply.googleSearch = true;
         if (replaceText && reply.googleSearch) {
           text = reply.text = "";
-          run.reveal = new ReplyTextReveal();
+          if (run.reveal) run.reveal = new ReplyTextReveal();
           paint(run, true);
           void flush(run).catch(() => setNotice("本地保存失败，请检查设备存储。"));
         }
@@ -497,6 +521,10 @@ export function useChat() {
         }
         await saveGeneratedImage(run, jpeg);
         if (edit !== undefined) reply.webImageEdit = edit;
+        const original = reply.replacing;
+        if (edit && original?.reply.webImageEdit && original.user.text === run.attemptUser?.text) {
+          reply.webImages = original.reply.webImages;
+        }
         reply.details = { ...reply.details, imageAt: text.length };
         // Checkpoint the delivered image before waiting for optional commentary.
         paint(run, true);
@@ -516,7 +544,7 @@ export function useChat() {
 
   async function send(value: string, regenerate = false, prepared?: PreparedImage | PreparedDocument, continueIncomplete = false,
     submission?: SubmittedDraft, edited = false) {
-    if (!config || !token || !model || loadingSelection.current || current.current || (!value.trim() && !prepared)) return false;
+    if (!config || !token || !model || changingHistory.current || loadingSelection.current || current.current || (!value.trim() && !prepared)) return false;
     const newImage = prepared && "image" in prepared ? prepared : undefined;
     const newDocument = prepared && "document" in prepared ? prepared : undefined;
     const text = attachmentPrompt(value, Boolean(newImage), Boolean(newDocument));
@@ -600,6 +628,7 @@ export function useChat() {
       reveal: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? undefined : new ReplyTextReveal(),
       persisted: false, submitted: false, attemptUser: lastUser ? user : undefined,
     };
+    ++historyVersion.current;
     current.current = run;
     setBusyId(conversation.id);
     setPhase(context.attachments.some((attachment) => "document" in attachment) ? "uploading" : "thinking");
@@ -744,14 +773,10 @@ export function useChat() {
       } else {
         failRun(run, error);
         accepted = run.reply.status === "completed";
-        if (error instanceof ApiError && error.status === 401) {
-          await storage.unpair().catch(() => undefined);
-          setToken(null);
-          setConfig(null);
-        }
       }
     } finally {
       if (run.persisted) {
+        if (run.savingStop) await run.savingStop;
         finishAttempt(run);
         const draining = accepted ? waitForPaint(run) : undefined;
         if (!draining) paint(run, true);
@@ -761,7 +786,7 @@ export function useChat() {
             requestTitle(conversation, user.text, run.reply.googleSearch ? "" : replyContextText(run.reply), token);
           }
         } catch {
-          nextResumeAt.current = Date.now() + 5_000;
+          backoff.current.defer(requestId);
           setNotice(run.reply.replacing ? "新回复暂未保存，原问答仍在。请检查设备存储。" : "本地保存失败，请检查设备存储。");
         }
         if (draining) await draining;
@@ -785,11 +810,21 @@ export function useChat() {
   function requestStop(run: Run) {
     const requestId = run.reply.resumeRequestId;
     run.reply.cancelRequested = true;
-    nextResumeAt.current = 0;
-    const saved = flush(run).catch(() => setNotice("取消请求保存失败，请再试一次。"));
+    backoff.current.reset();
+    const saved = run.savingStop = flush(run).then(() => true, () => {
+      run.reply.cancelRequested = undefined;
+      if (requestId) backoff.current.defer(requestId);
+      paint(run, true);
+      setNotice("取消请求保存失败，请再试一次。");
+      return false;
+    });
     if (requestId && token && navigator.onLine) {
       // Dispatch even if the app is backgrounded before the next replay. After process death DELETE is safe to repeat.
-      recentStop.current = { requestId, acknowledged: saved.then(() => cancelChat(requestId, token)).then(() => true, () => false) };
+      recentStop.current = { requestId, acknowledged: saved.then(async ok => {
+        if (!ok) return false;
+        await cancelChat(requestId, token);
+        return true;
+      }).catch(() => false) };
     }
     return saved;
   }
@@ -798,18 +833,20 @@ export function useChat() {
     const run = current.current;
     if (!run) {
       const saved = messages[messages.length - 1];
-      if (!activeId || !saved?.resumeRequestId || saved.cancelRequested) return;
+      if (changingHistory.current || !activeId || !saved?.resumeRequestId || saved.cancelRequested) return;
       const reply = { ...saved, cancelRequested: true };
       const user = saved.replacing ? messages[messages.length - 2] : undefined;
       // Claim the pending record while the cancellation intent is being saved, before a foreground replay can start.
       const pending: Run = { conversationId: activeId, reply, attemptUser: user, controller: new AbortController(),
         writes: Promise.resolve(), userStopped: true, persisted: true, submitted: true };
+      ++historyVersion.current;
       current.current = pending;
       setBusyId(activeId);
       paint(pending, true);
       void requestStop(pending).finally(() => {
         current.current = null;
         setBusyId(null);
+        setResumeCheck(value => value + 1);
       });
       return;
     }
@@ -862,22 +899,24 @@ export function useChat() {
     setConversations(items => items.map(item => item.id === id ? { ...item, pinnedAt } : item));
   }
 
-  async function remove(id: string) {
-    if (current.current?.conversationId === id) return;
-    const { documents, voiceCacheCleared } = await storage.remove(id);
-    setConversations((items) => items.filter((item) => item.id !== id));
-    if (selected.current === id) await select(null);
-    if (!voiceCacheCleared) setNotice("对话已删除，未能确认本机朗读缓存已清理。");
-    void removeRemoteFiles(documents);
-  }
-
-  async function clear() {
-    if (current.current) return;
-    const { documents, voiceCacheCleared } = await storage.clear();
-    setConversations([]);
-    await select(null);
-    if (!voiceCacheCleared) setNotice("聊天记录已清空，未能确认本机朗读缓存已清理。");
-    void removeRemoteFiles(documents);
+  async function removeHistory(id: string | null) {
+    if (changingHistory.current || current.current && (id === null || current.current.conversationId === id)) {
+      throw new Error("当前对话仍在处理，请稍后再试。");
+    }
+    // Invalidate pending reads before the first await. While removal owns
+    // the slot, neither a new submission nor a replay may create a journal.
+    ++historyVersion.current;
+    changingHistory.current = true;
+    try {
+      const { documents, voiceCacheCleared } = id !== null ? await storage.remove(id) : await storage.clear();
+      setConversations(items => id !== null ? items.filter(item => item.id !== id) : []);
+      if (id === null || selected.current === id) await select(null);
+      if (!voiceCacheCleared) setNotice("已删除对话，未能确认本机朗读缓存已清理。");
+      void removeRemoteFiles(documents);
+    } finally {
+      changingHistory.current = false;
+      setResumeCheck(value => value + 1);
+    }
   }
 
   async function restoreBackup(previewId: string) {
@@ -901,6 +940,7 @@ export function useChat() {
     reconnect: () => { if (token) void connect(token); }, pair, disconnect, renameDevice,
     preferences, savePreferences, model, defaultModel, chooseModel, reasoningEffort, chooseReasoning, searchMode, conversations, activeId, messages, loadingHistory,
     busyId, phase, notice, contextLimited, contextFull, select, send, slotKey, draftSlot,
-    editLastQuestion: (text: string) => send(text, true, undefined, false, undefined, true), stop, rename, setPinned, remove, clear, restoreBackup,
+    editLastQuestion: (text: string) => send(text, true, undefined, false, undefined, true), stop, rename, setPinned,
+    remove: (id: string) => removeHistory(id), clear: () => removeHistory(null), restoreBackup,
   };
 }

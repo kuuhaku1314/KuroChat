@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
-import { getPlatformProxy } from "wrangler";
+import { gatewayFixture, resetDatabase } from "./gateway-fixture.mjs";
 import { googleSearchTurnNote } from "@kuroneko/protocol";
 import { attachmentContextUnits, defaultTextContextUnits, messageContextUnits } from "@kuroneko/protocol/context-budget";
 import { maxDocumentBytes, maxDocumentTokens } from "@kuroneko/protocol/documents";
@@ -12,7 +10,7 @@ import app from "../apps/gateway/src/app.ts";
 import { responseBudgets } from "../apps/gateway/src/provider.ts";
 import { reserveReply } from "../apps/gateway/src/chat.ts";
 import { generationLimitMs, deliveryLimitMs, generationIdleMs, queueLimitMs, replyLeaseMs, replyWatchdogMs } from "../apps/gateway/src/reply-limits.ts";
-import { dailyUsage, extendChatReservation, issuePairCode, reserve, settle } from "../apps/gateway/src/repository.ts";
+import { allowPairAttempt, dailyUsage, extendChatReservation, issuePairCode, reserve, settle } from "../apps/gateway/src/repository.ts";
 
 let platform;
 const tasks = new Set();
@@ -25,31 +23,27 @@ const execution = {
 };
 
 before(async () => {
-  const configPath = fileURLToPath(new URL("../apps/gateway/wrangler.jsonc", import.meta.url));
-  platform = await getPlatformProxy({ configPath, persist: false, remoteBindings: false });
-  const migrations = new URL("../apps/gateway/migrations/", import.meta.url);
-  const files = (await readdir(migrations)).filter((name) => name.endsWith(".sql")).sort();
-  for (const file of files) {
-    const migration = await readFile(new URL(file, migrations), "utf8");
-    await platform.env.DB.batch(migration.split(";").map((sql) => sql.trim()).filter(Boolean)
-      .map((sql) => platform.env.DB.prepare(sql)));
-  }
+  platform = await gatewayFixture();
 });
 
 beforeEach(async () => {
   await Promise.all([...tasks]);
-  const db = platform.env.DB;
-  await db.batch([
-    db.prepare("DELETE FROM requests"),
-    db.prepare("DELETE FROM pairing_codes"),
-    db.prepare("DELETE FROM pair_attempts"),
-    db.prepare("DELETE FROM devices"),
-  ]);
+  await resetDatabase(platform.env.DB);
 });
 
 after(async () => {
   await Promise.all([...tasks]);
   await platform?.dispose();
+});
+
+test("pairing shares an IPv6 prefix budget and discards stale windows", async () => {
+  const { DB } = platform.env;
+  const start = 60_000 * 10;
+  for (let n = 1; n <= 8; n++) assert.equal(await allowPairAttempt(DB, "2001:db8:3::" + n, start), 0);
+  assert.equal(await allowPairAttempt(DB, "2001:0db8:3:0:1::9", start + 2_000), 58);
+  assert.equal(await allowPairAttempt(DB, "2001:db8:3:1::1", start), 0);
+  assert.equal(await allowPairAttempt(DB, "2001:db8:3::1", start + 120_000), 0);
+  assert.equal(await DB.prepare("SELECT COUNT(*) AS total FROM pair_attempts").first("total"), 1);
 });
 
 function call(path, { body, raw, method, token, headers, globalUnits, bindings } = {}) {
@@ -1063,7 +1057,9 @@ test("Gemini-only devices route files, titles and chat images to Gemini under th
   const generated = await Array.fromAsync(readEvents(image.body));
   assert.ok(generated.some(({ event }) => event === "image"));
   assert.equal(JSON.parse(generated.at(-1).data).imageBytes, sampleJpeg.length);
-  assert.equal((await request(`/v1/attachments/${attachmentId}`, { method: "DELETE" })).status, 204);
+  // Turning off a model must not strand files already stored with the provider.
+  const disabled = { ...bindings, GEMINI_ENABLED: "false" };
+  assert.equal((await request(`/v1/attachments/${attachmentId}`, { method: "DELETE", bindings: disabled })).status, 204);
   assert.equal(sequence.filter(([method, path]) => method === "DELETE" && path === "/v1beta/" + id).length, 2);
   const usage = await (await request("/v1/usage")).json();
   assert.equal(usage.imageRequestCount, 1);
@@ -1165,7 +1161,8 @@ test("Gemini selects native Python as needed, returns charts, and saves Markdown
 
   const result = await run("运行 Python 并保存 Markdown 和图表");
   assert.ok(result.some(({ event, data }) => event === "status" && data.phase === "processing_file"));
-  assert.ok(result.some(({ event, data }) => event === "delta" && data.text.includes("4913")));
+  assert.ok(result.some(({ event, data }) => event === "delta" && data.text === "已生成 Markdown 文件。"));
+  assert.ok(!result.some(({ event, data }) => event === "delta" && data.text.includes("4913")));
   const [report, chart] = result.at(-1).data.artifacts;
   assert.deepEqual([report.name, chart.name], ["结果.md", "图表-1.png"]);
   assert.deepEqual(result.at(-1).data.usage, { inputTokens: 37, outputTokens: 11 });
@@ -1434,6 +1431,8 @@ test("uploaded files are scoped to the device, reused, bounded in chat, re-uploa
   assert.equal(JSON.stringify(receipt).includes("file-test"), false);
   assert.equal((await upload()).status, 200);
   assert.equal(uploads, 1);
+  const counters = await (await call("/v1/usage", { token, bindings })).json();
+  assert.deepEqual([counters.requestCount, counters.usedUnits, counters.pendingUnits], [1, 0, 0]);
   assert.equal((await call(target, { token: other, bindings })).status, 404);
   assert.equal((await call(target, { method: "DELETE", token: other, bindings })).status, 204);
   assert.equal(deletes, 0);
@@ -1813,6 +1812,22 @@ test("conversation titles use Luna once per conversation without blocking chat o
   assert.deepEqual([usage.requestCount, usage.voiceRequestCount, usage.usedUnits, usage.pendingUnits], [2, 1, 183, 0]);
 });
 
+test("a custom OpenAI catalogue can generate a title without exposing Luna in the model list", async ({ mock }) => {
+  const { token } = await pair("标题", ["openai"]);
+  const key = "openai-chat";
+  const bindings = { OPENAI_ENABLED: "true", OPENAI_API_KEY: "fixture",
+    MODEL_CATALOG: JSON.stringify({ models: [{ provider: "openai", key, id: "gpt-6.1-terra", label: "Terra" }] }) };
+  const upstream = mock.method(globalThis, "fetch", async () => Response.json({
+    status: "completed", usage: { input_tokens: 10, output_tokens: 2 },
+    output: [{ type: "message", content: [{ type: "output_text", text: '{"title":"雨天散步"}' }] }],
+  }));
+  const body = { conversationId: crypto.randomUUID(), modelKey: key, question: "雨天散步要带什么？" };
+  const response = await call("/v1/chat/title", { token, bindings, body });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { title: "雨天散步" });
+  assert.equal(JSON.parse(upstream.mock.calls[0].arguments[1].body).model, "gpt-6-luna");
+});
+
 test("gateway accepts a bounded user image and reserves units before streaming", async () => {
   const { token } = await pair();
   const body = question("这张图里有什么？");
@@ -1869,6 +1884,13 @@ test("gateway exposes health and CORS while requiring pairing for app routes", a
     method: "OPTIONS", headers: { Origin: "https://localhost", "Access-Control-Request-Method": "POST" },
   });
   assert.equal(allowed.headers.get("access-control-allow-origin"), "https://localhost");
+  const headers = { Origin: "http://127.0.0.1:5179", "Access-Control-Request-Method": "POST" };
+  for (const enabled of [true, false]) {
+    const response = await call("/v1/chat/stream", {
+      method: "OPTIONS", headers, bindings: enabled ? { DEV_WEB_ENABLED: "true" } : {},
+    });
+    assert.equal(response.headers.get("access-control-allow-origin"), enabled ? headers.Origin : null);
+  }
   const foreign = await call("/v1/config", { headers: { Origin: "https://example.test" } });
   assert.equal(foreign.headers.get("access-control-allow-origin"), null);
 });

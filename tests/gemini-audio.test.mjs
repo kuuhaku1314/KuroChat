@@ -41,7 +41,7 @@ test("Gemini transcription sends the supplied PCM recording and extracts only th
   const silent = await transcribeGemini("fixture", asBuffer(bytes), signal, async () =>
     Response.json({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: "" }] }] }));
   assert.equal(silent, "");
-  for (const steps of [undefined, []]) {
+  for (const steps of [undefined, [], [{ type: "user_input" }]]) {
     assert.equal(await transcribeGemini("fixture", asBuffer(bytes), signal, async () =>
       Response.json({ status: "completed", steps, usage: { total_output_tokens: 0 } })), "");
   }

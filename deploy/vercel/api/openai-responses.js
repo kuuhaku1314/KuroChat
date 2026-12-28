@@ -19,6 +19,30 @@ function digest(value) {
   return createHash("sha256").update(value).digest();
 }
 
+async function speechBody(request) {
+  const maxBytes = 16_384;
+  const reader = request.body?.getReader();
+  if (!reader) return new Response(null, { status: 400 });
+  const bytes = new Uint8Array(maxBytes);
+  let size = 0;
+  try {
+    if (Number(request.headers.get("Content-Length")) > maxBytes) return new Response(null, { status: 413 });
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (size + value.length > maxBytes) return new Response(null, { status: 413 });
+      bytes.set(value, size);
+      size += value.length;
+    }
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+  } catch {
+    return new Response(null, { status: 400 });
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 export default {
   async fetch(request) {
     if (!["POST", "DELETE", "GET"].includes(request.method)) {
@@ -38,11 +62,8 @@ export default {
     if (path === "/kurochat/realtime-speech") {
       if (request.method !== "POST") return new Response(null, { status: 405 });
       if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json") return new Response(null, { status: 415 });
-      if (Number(request.headers.get("Content-Length")) > 16_384) return new Response(null, { status: 413 });
-      const body = await request.text();
-      if (body.length > 16_384) return new Response(null, { status: 413 });
-      let script;
-      try { script = JSON.parse(body); } catch { return new Response(null, { status: 400 }); }
+      const script = await speechBody(request);
+      if (script instanceof Response) return script;
       if (typeof script?.text !== "string" || !script.text.trim() || script.text.length > 1200 ||
           !["alloy", "coral", "sage", "verse"].includes(script.voice)) return new Response(null, { status: 400 });
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(60_000)]);

@@ -95,6 +95,11 @@ test("Vercel streams Responses and forwards files, audio, and images with separa
 
   const unauthorized = await vercelRelay.fetch(new Request(relayUrl, { method: "POST", body: "{}" }));
   assert.equal(unauthorized.status, 401);
+  const large = await vercelRelay.fetch(new Request(relayUrl + "?path=/kurochat/realtime-speech", {
+    method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: new Response("字".repeat(6000)).body, duplex: "half",
+  }));
+  assert.equal(large.status, 413);
   assert.equal(requests.mock.callCount(), 0);
   const provider = createOpenAIProvider(fixtureKey, modelId, relay, true);
   const textInput = { ...input, request: { ...input.request, messages: input.request.messages.slice(0, 1) } };
@@ -315,10 +320,8 @@ test("the automatic search request loads web search once and preserves native ci
   assert.deepEqual(sent[1].input.at(-1), {
     type: "function_call_output", call_id: "call_search", output: '{"webSearchAvailable":true}',
   });
-  assert.deepEqual(sent[1].tools.slice(0, -1), sent[0].tools);
-  assert.equal(sent[1].tools.at(-1).type, "web_search");
-  assert.equal(sent[1].tool_choice.mode, "required");
-  assert.equal(sent[1].tool_choice.tools.some(({ name }) => name === requestSearch.name), false);
+  assert.deepEqual(sent[1].tools.map(tool => tool.type), ["web_search"]);
+  assert.deepEqual(sent[1].tool_choice, { type: "web_search" });
   assert.equal(sent[1].max_tool_calls, 1);
   assert.deepEqual(events.filter(({ event }) => event === "status").map(({ data }) => data.phase),
     ["thinking", "searching", "generating"]);
@@ -335,9 +338,9 @@ const photoJob = (searchMode, settings = {}) => ({ ...input, request: {
 
 test("auto and required search only enable OpenAI's native image results after the model asks for photos", async () => {
   for (const mode of ["auto", "on"]) {
-    const sourceUrl = "https://parks.example/bridge";
-    const photo = { type: "image_result", image_url: "https://photos.example/bridge.jpg", source_website_url: sourceUrl,
-      thumbnail_url: "https://photos.example/thumb.jpg", caption: "Golden Gate Bridge" };
+    const sourceUrl = "https://parks.example.org/bridge";
+    const photo = { type: "image_result", image_url: "https://photos.example.org/bridge.jpg", source_website_url: sourceUrl,
+      thumbnail_url: "https://photos.example.org/thumb.jpg", caption: "Golden Gate Bridge" };
     let calls = 0;
     const provider = createOpenAIProvider(fixtureKey, modelId, async (_url, init) => {
       const body = JSON.parse(init.body);
@@ -381,12 +384,12 @@ test("old clients and search-off requests get no image search tool; ordinary web
     const provider = createOpenAIProvider(fixtureKey, modelId, async (_url, init) => {
       const body = JSON.parse(init.body);
       const acceptsImages = job.request.searchMode !== "off" && job.request.imageSearch === true;
-      assert.equal(body.tools.some(({ name }) => name === chooseWebImages.name), acceptsImages);
+      assert.equal(body.tools.some(({ name }) => name === chooseWebImages.name), acceptsImages && calls === 0);
       assert.ok(!body.include.includes("web_search_call.results"));
       assert.ok(!body.tools.some(({ search_content_types }) => search_content_types));
       if (++calls === 1 && wantsWeb) return finishSearch([{ ...chooseWebImages, name: "request_web_search" }]);
       return finishSearch([{ type: "web_search_call", status: "completed", results: [{ type: "image_result",
-        image_url: "https://photos.example/unasked.jpg", source_website_url: "https://photos.example/page" }] }]);
+        image_url: "https://photos.example.org/unasked.jpg", source_website_url: "https://photos.example.org/page" }] }]);
     });
     const events = await Array.fromAsync(provider.generate(job, new AbortController().signal));
     assert.equal(events.at(-1).data.webImages, undefined);
@@ -397,7 +400,7 @@ test("old clients and search-off requests get no image search tool; ordinary web
 test("a model rejecting image options falls back once to source pages; missing previews keep the actual sources", async () => {
   for (const rejectsOptions of [false, true]) {
     const calls = [];
-    const source = "https://parks.example/bridge-photos";
+    const source = "https://parks.example.org/bridge-photos";
     const provider = createOpenAIProvider(fixtureKey, modelId, async (_url, init) => {
       const body = JSON.parse(init.body);
       calls.push(body);
@@ -430,8 +433,8 @@ test("a general upstream error while searching for photos is reported without a 
 });
 
 const webImageRefs = ["one", "two", "three"].map((name) => ({
-  imageUrl: "https://photos.example/" + name + ".jpg", sourceUrl: "https://gallery.example/" + name,
-  thumbnailUrl: "https://thumbs.example/" + name + ".jpg", caption: "Result " + name,
+  imageUrl: "https://photos.example.org/" + name + ".jpg", sourceUrl: "https://gallery.example.org/" + name,
+  thumbnailUrl: "https://thumbs.example.org/" + name + ".jpg", caption: "Result " + name,
 }));
 const priorInspectionUsage = { inputTokens: 7, outputTokens: 2 };
 const inspectCall = (numbers) => ({ type: "function_call", name: "inspect_web_images", call_id: "call_view",

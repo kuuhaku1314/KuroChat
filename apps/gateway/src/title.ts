@@ -26,7 +26,8 @@ function titleService(c: GatewayContext, chatKey: string | undefined) {
   }
   if (selected !== "native") return;
   const key = chatKey && modelGrant(chatKey) !== "openai" ? chatKey : lunaModel.key;
-  const provider = models.find(({ model }) => model.key === key) ?? (!chatKey ? models.find(({ title }) => title) : undefined);
+  const provider = models.find(({ model }) => model.key === key)
+    ?? models.find(({ model, title }) => title && (!chatKey || model.key === chatKey));
   if (provider?.title) return { key: provider.model.key, service: provider.title };
 }
 
@@ -60,13 +61,13 @@ export async function generateTitle(c: GatewayContext) {
   try {
     const result = await selected.service.generate(input, AbortSignal.any([deadline, c.req.raw.signal]));
     usage = result.usage;
-    if (typeof result.title !== "string") return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。", true);
+    if (typeof result.title !== "string") return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。");
     const checked = titleResponseSchema.safeParse(JSON.parse(result.title));
-    if (!checked.success) return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。", true);
+    if (!checked.success) return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。");
     return c.json(checked.data);
   } catch (error) {
     if (error instanceof ProviderError) usage ??= error.usage;
-    return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。", true);
+    return fail(c, 502, "TITLE_FAILED", "暂时无法生成标题。");
   } finally {
     const settlement = settle(db, device.id, requestId, usage).catch(() => {
       console.error(JSON.stringify({ requestId: c.get("requestId"), code: "TITLE_SETTLEMENT_FAILED" }));

@@ -1,4 +1,5 @@
-import type { Model } from "@kuroneko/protocol";
+import { safeSearchSuggestions, searchSuggestionLink, type Model } from "@kuroneko/protocol";
+import { maxTextPartLength } from "@kuroneko/protocol/context-budget";
 import type { Citation } from "@kuroneko/protocol/citations";
 import {
   AlertCircle, ArrowDown, Calculator, CalendarDays,
@@ -7,6 +8,7 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
+import { useTranscriptScroll } from "./use-transcript-scroll";
 import { BrandMark } from "./BrandMark";
 import { ArtifactCard } from "./ArtifactCard";
 import { WebImageResults } from "./WebImageResults";
@@ -31,15 +33,40 @@ import type { VoiceReceipt } from "./voice-cache";
 
 export { BrandMark };
 
+const suggestionTags = new Set(["style", "div", "span", "a", "p", "strong", "b", "br", "svg", "g", "path",
+  "rect", "circle", "ellipse", "polygon", "polyline", "line", "title", "defs", "clipPath", "linearGradient", "stop"]);
+
 function GoogleSearchSuggestions({ html }: { html: string }) {
-  const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
-  return <iframe
-    className="search-suggestions"
-    title="Google 搜索建议"
-    sandbox="allow-popups allow-popups-to-escape-sandbox"
-    referrerPolicy="no-referrer"
-    srcDoc={`<!doctype html><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank">${html}`}
-  />;
+  const host = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const box = host.current;
+    if (!box || !safeSearchSuggestions(html)) return;
+    // Keep provider styling local. Parse in an inert template and move only
+    // validated nodes, never reparsing the fragment as a browsing context.
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const elements = template.content.querySelectorAll("*");
+    if (elements.length > 512) return;
+    for (const element of elements) {
+      if (!suggestionTags.has(element.localName)) return;
+      for (const attr of element.attributes) {
+        if (/^(?:on|src|ping|is$|href$|xlink:|target$|download$|popover|slot$|part$)/i.test(attr.name) &&
+            !(element instanceof HTMLAnchorElement && ["href", "target"].includes(attr.name))) return;
+      }
+      const css = element.localName === "style" ? element.textContent : element.getAttribute("style");
+      if (css && /@import|:host|::slotted|url\s*\(|image-set\s*\(|\\/i.test(css)) return;
+      if (element instanceof HTMLAnchorElement) {
+        if (!searchSuggestionLink(element.getAttribute("href") ?? "")) return;
+        element.target = "_blank";
+        element.rel = "noopener noreferrer";
+        element.referrerPolicy = "no-referrer";
+      }
+    }
+    const root = box.shadowRoot ?? box.attachShadow({ mode: "open" });
+    root.append(template.content);
+    return () => { root.textContent = ""; };
+  }, [html]);
+  return <div ref={host} className="search-suggestions" role="group" aria-label="Google 搜索建议" />;
 }
 
 const phaseIcons = {
@@ -192,7 +219,7 @@ function PreviousTurn({ turn, token, openImage, openSources, openDetails, expand
   </details>;
 }
 
-export function ChatContent({
+export const ChatContent = memo(function ChatContent({
   messageTarget, selectedMessage, selectMessage,
   messages, conversationId, phase, busyId, ready, contextFull, hasHandoff, model, imageReady, searchReady, playback, stopPlayback,
   suggest, regenerate, editLastQuestion, stopReply, continueReply, openImage, openDetails, openSources, openModels, token, receipts, replay,
@@ -228,13 +255,11 @@ export function ChatContent({
   openSources: OpenSources;
   openModels(): void;
 }) {
-  const element = useRef<HTMLElement>(null);
-  const pinned = useRef(true);
-  const lastJump = useRef<typeof messageTarget>(null);
-  const [showJump, setShowJump] = useState(false);
+  const { element, showJump, jump, update } = useTranscriptScroll(conversationId, messages[messages.length - 1], messageTarget);
   const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
   const longPress = useRef(false);
   useEffect(() => { setEdit(null); }, [conversationId, busyId]);
+  useEffect(() => { setEdit(current => current?.id === selectedMessage ? current : null); }, [selectedMessage]);
   useEffect(() => {
     if (!selectedMessage) return;
     const dismiss = (event: KeyboardEvent) => {
@@ -250,44 +275,18 @@ export function ChatContent({
   const cards = useMemo(() => welcomeCards(model, searchReady), [model, searchReady]);
   const capabilities = useMemo(() => (model ? modelCapabilities(model) : []), [model]);
 
-  useLayoutEffect(() => { pinned.current = true; setShowJump(false); }, [conversationId]);
-  useLayoutEffect(() => {
-    const box = element.current;
-    if (!box) return;
-    if (messageTarget && messageTarget.conversationId === conversationId && lastJump.current !== messageTarget) {
-      const row = document.getElementById(`message-${messageTarget.messageId}`);
-      if (row && box.contains(row)) {
-        lastJump.current = messageTarget;
-        pinned.current = false;
-        row.scrollIntoView({ block: "start", behavior: "instant" });
-        row.classList.add("search-target");
-        updatePin();
-        return;
-      }
-    }
-    if (messages.length === 0) box.scrollTop = 0;
-    else if (pinned.current) box.scrollTop = box.scrollHeight;
-  }, [messages, messageTarget, conversationId]);
-
-  function updatePin() {
-    const box = element.current;
-    if (!box || messages.length === 0) return;
-    pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 96;
-    setShowJump(!pinned.current);
-  }
-
   function selectFromContent(event: MouseEvent<HTMLElement>) {
     const range = window.getSelection();
     if (longPress.current || event.detail > 1 || (range && !range.isCollapsed)) return;
     const target = event.target;
-    if (!(target instanceof Element) || target.closest("a, button, form, input, textarea, select, label, details, audio, iframe, [contenteditable=true], [role=button]")) return;
+    if (!(target instanceof Element) || target.closest("a, button, form, input, textarea, select, label, details, audio, .search-suggestions, [contenteditable=true], [role=button]")) return;
     const id = target.closest<HTMLElement>("[data-select-message]")?.dataset.selectMessage;
     selectMessage(id && id !== selectedMessage ? id : null);
   }
 
   return (
     <div className="transcript-shell">
-      <section ref={element} className="transcript" aria-label="聊天消息" onScroll={updatePin}
+      <section ref={element} className="transcript" aria-label="聊天消息" onScroll={update}
         onPointerDown={() => { longPress.current = false; }} onContextMenu={() => { longPress.current = true; }}
         onClick={selectFromContent}>
         {messages.length === 0 ? (
@@ -344,7 +343,7 @@ export function ChatContent({
                           event.preventDefault();
                           if (edit.text.trim() && edit.text.trim() !== message.text) editLastQuestion(edit.text);
                         }}>
-                          <label>编辑提问<textarea value={edit.text} rows={3}
+                          <label>编辑提问<textarea value={edit.text} rows={3} autoFocus maxLength={maxTextPartLength}
                             onChange={event => setEdit({ id: message.id, text: event.target.value })} /></label>
                           <div><button type="button" className="action-chip" onClick={() => setEdit(null)}>取消</button>
                             <button type="submit" className="continue-button"
@@ -406,7 +405,7 @@ export function ChatContent({
                     {canSelect && <MessageActionToggle selected={selected} timeOnly={last} toggle={toggle}
                       visible={!last && !message.text && !selected} />}
                     {!streaming && (
-                      <div className="message-actions" hidden={!showActions}>
+                      <div className="message-actions" hidden={!showActions && !voiceReply}>
                         {last && message.resumeRequestId && !message.cancelRequested && !busyId &&
                           <button className="action-chip" type="button" onClick={stopReply}>取消原请求</button>}
                         {showActions && message.text && <CopyButton variant="reply" text={message.text} reply={message} />}
@@ -418,7 +417,7 @@ export function ChatContent({
                         {readable && !message.voiceReply && receipt && (
                           <ReplayVoice receipt={receipt} text={voiceInput(message).text} replay={replay} />
                         )}
-                        {voiceReply && <ActiveVoiceAction playback={voiceReply} visible={showActions} stop={stopPlayback} />}
+                        {voiceReply && <ActiveVoiceAction playback={voiceReply} visible stop={stopPlayback} />}
                         {last && !message.resumeRequestId && (
                           <button
                             className="action-chip"
@@ -456,13 +455,10 @@ export function ChatContent({
       </section>
       {showJump && (
         <button className="jump-button" type="button" aria-label="回到底部"
-          onClick={() => {
-            pinned.current = true;
-            element.current?.scrollTo({ top: element.current.scrollHeight, behavior: "smooth" });
-          }}>
+          onClick={jump}>
           <ArrowDown size={18} strokeWidth={2.1} />
         </button>
       )}
     </div>
   );
-}
+});

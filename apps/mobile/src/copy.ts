@@ -6,6 +6,7 @@ import type { Message } from "./chat-model";
 // Live search answers stay in the open conversation, including on voice turns.
 export function canReadReply(reply: Message) {
   return reply.role === "assistant" && reply.status === "completed" && !reply.imageGeneration &&
+    !reply.replacing && !reply.resumeRequestId && !reply.cancelRequested &&
     !reply.googleSearch && !reply.details?.googleSearch && !reply.searchSuggestionsHtml && Boolean(reply.text.trim());
 }
 

@@ -6,7 +6,7 @@ import { maxArtifactBytes, readArtifacts } from "@kuroneko/protocol/artifacts";
 import type { Artifact } from "@kuroneko/protocol/artifacts";
 import { androidReleaseSchema } from "@kuroneko/protocol/android-release";
 import { maxDocumentTokens } from "@kuroneko/protocol/documents";
-import { imageChunkBytes, inlineImageMime, maxInlineImageBytes } from "@kuroneko/protocol/images";
+import { imageChunkBytes, maxInlineImageBytes } from "@kuroneko/protocol/images";
 import { readEvents } from "@kuroneko/protocol/sse";
 import { speechByteLimit } from "@kuroneko/protocol/voice";
 import type { ChatDocument } from "./documents";
@@ -44,9 +44,22 @@ const maxChatEventChars = 256 * 1024;
 const bodyHeaders = { "Content-Type": "application/json" };
 const authorize = (token: string) => ({ Authorization: `Bearer ${token}` });
 
+// A late HTTP response from an old pairing must not disconnect a new device.
+const unauthorized = new Set<(authorization: string) => void>();
+export function onDeviceUnauthorized(token: string, disconnect: () => void) {
+  const header = authorize(token).Authorization;
+  const handle = (authorization: string) => { if (authorization === header) disconnect(); };
+  unauthorized.add(handle);
+  return () => { unauthorized.delete(handle); };
+}
+
 async function request(path: string, init: RequestInit) {
   const response = await fetch(__GATEWAY__ + path, { ...init, cache: "no-store", redirect: "error" });
   if (response.ok) return response;
+  if (response.status === 401) {
+    const header = new Headers(init.headers).get("Authorization");
+    if (header) for (const handle of unauthorized) handle(header);
+  }
   const body = await response.json().catch(() => null) as GatewayError | null;
   const fallback = response.status === 401 ? "设备需重新配对。" : `服务暂时不可用（HTTP ${response.status}）。`;
   throw new ApiError(typeof body?.safeMessage === "string" ? body.safeMessage : fallback, response.status, body?.code, body?.requestId);
@@ -224,6 +237,7 @@ export async function deleteUploadedDocument(id: string, token: string) {
 }
 
 const invalidImage = () => new ApiError("服务返回的图片不可用，请重试。", 502, "IMAGE_INVALID_RESULT");
+const invalidStream = (message: string) => new ApiError(message, 502, "INVALID_CHAT_STREAM");
 
 function decodeImageChunk(base64: unknown) {
   if (typeof base64 !== "string" || !base64 || base64.length > imageChunkBytes * 4 / 3) throw invalidImage();
@@ -244,10 +258,6 @@ class ImageChunks {
     if (!chunk.length || this.size + chunk.length > maxInlineImageBytes) throw invalidImage();
     this.chunks.push(chunk);
     this.size += chunk.length;
-  }
-
-  blob() {
-    return new Blob(this.chunks, { type: inlineImageMime });
   }
 
   async verifiedJpeg(preview = false) {
@@ -327,7 +337,8 @@ async function receiveChat(
     }
     connecting = false;
     if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
-      throw new ApiError("服务返回的流格式有误。", 502);
+      await response.body?.cancel().catch(() => undefined);
+      throw invalidStream("服务返回的流格式有误。");
     }
     arm(40_000);
     let started = false;
@@ -338,15 +349,17 @@ async function receiveChat(
     for await (const { event, data } of readEvents(response.body, () => arm(40_000), maxChatEventChars)) {
       let payload;
       try { payload = JSON.parse(data); }
-      catch { throw new ApiError("服务返回了无法读取的流式事件。", 502); }
+      catch { throw invalidStream("服务返回了无法读取的流式事件。"); }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw invalidStream("回复数据有误。");
       if (event === "error") {
         throw new ApiError(typeof payload?.safeMessage === "string" ? payload.safeMessage : "生成失败。", 502,
-          payload?.code, payload?.requestId, readReplyUsage(payload?.usage));
+          payload.code || "GENERATION_FAILED", payload.requestId, readReplyUsage(payload.usage));
       }
       if (event === "start") {
-        if (started || payload?.requestId !== requestId) throw new ApiError("回复编号不匹配。", 502);
+        if (started || payload.requestId !== requestId) throw invalidStream("回复编号不匹配。");
         started = true;
-      } else if (started) {
+      } else {
+        if (!started) throw invalidStream("未收到回复起始事件。");
         if (event === "status" && typeof payload?.phase === "string") {
           progress.onStatus(payload.phase, allowImage ? readEditState(payload.webImageEdit) : undefined,
             payload.phase === "searching" && payload.replaceText === true);
@@ -386,10 +399,8 @@ async function receiveChat(
         if (event === "done") {
           if ((payload?.imageBytes ?? 0) !== image.size) throw invalidImage();
           // A retry must not replace a saved image with text, a preview or a truncated result.
-          if (imageMode === "retry" && !delivered) {
-            if (!image.size) throw new ApiError("未收到新的图片。", 502, "IMAGE_MISSING");
-            delivered = await image.verifiedJpeg();
-          }
+          if (imageMode === "retry" && !image.size) throw new ApiError("未收到新的图片。", 502, "IMAGE_MISSING");
+          if (!delivered && image.size) delivered = await image.verifiedJpeg();
           return {
             finishReason: payload?.finishReason === "length" ? "length" as const : "stop" as const,
             citations: readCitations(payload?.citations),
@@ -399,7 +410,7 @@ async function receiveChat(
             artifacts: readArtifacts(payload?.artifacts),
             searchSuggestionsHtml: typeof payload?.searchSuggestionsHtml === "string" &&
               payload.searchSuggestionsHtml.length <= maxSearchSuggestionsHtml ? payload.searchSuggestionsHtml : undefined,
-            image: delivered ?? (image.size ? image.blob() : undefined),
+            image: delivered,
             followupIncomplete: delivered && payload?.followupIncomplete === true ? true as const : undefined,
           };
         }
@@ -410,6 +421,9 @@ async function receiveChat(
     if (timedOut) throw new ChatConnectionError(connecting
       ? "连接聊天服务超时，请检查网络后重新生成。"
       : "回复传输超时，已收到的内容会保留。");
+    if (error && typeof error === "object" && "code" in error && error.code === "INVALID_SSE_ENCODING") {
+      throw invalidStream("服务返回的文字编码有误。");
+    }
     if (retried && error instanceof ApiError && error.code === "DUPLICATE_REQUEST") {
       throw new Error("原请求已送达，但回复连接中断。可在稍后重新生成。");
     }

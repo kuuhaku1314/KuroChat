@@ -61,6 +61,41 @@ test("local initialization selects provider, database and HTTPS origin without o
   assert.throws(() => selfhost(init, options), /已存在/);
 });
 
+for (const selected of ["openai", "gemini", "both"]) {
+  test("new " + selected + " setups enable only the selected providers' native image and file tools", t => {
+    const { root, gateway } = workspace(t);
+    selfhost(init.map(v => v === "gemini" ? selected : v), { root, run: offline, log: quiet });
+    const { vars } = JSON.parse(readFileSync(join(gateway, "wrangler.production.json"), "utf8"));
+    const hasOpenAI = selected !== "gemini";
+    const hasGemini = selected !== "openai";
+    assert.equal(vars.OPENAI_VISION, String(hasOpenAI));
+    assert.equal(vars.OPENAI_IMAGE_ENABLED, String(hasOpenAI));
+    assert.equal(vars.OPENAI_FILE_OUTPUT_ENABLED, String(hasOpenAI));
+    assert.equal(vars.GEMINI_IMAGE_ENABLED, String(hasGemini));
+    assert.equal(vars.GEMINI_CODE_EXECUTION_ENABLED, String(hasGemini));
+    const models = modelsForDevice({ ...vars, ARTIFACTS: {}, OPENAI_API_KEY: "fixture", GEMINI_API_KEY: "fixture" }, ["gemini", "openai"]);
+    assert.equal(models.some(model => model.key.startsWith("openai") && model.fileOutput && model.chatImageGeneration), hasOpenAI);
+    assert.equal(models.some(model => model.key.startsWith("gemini") && model.fileOutput && model.chatImageGeneration), hasGemini);
+  });
+}
+
+test("explicitly selected tool providers and relay settings are validated before deployment", t => {
+  const { root, gateway } = workspace(t);
+  const options = { root, run: offline, log: quiet };
+  selfhost(init, options);
+  const path = join(gateway, "wrangler.production.json");
+  const config = JSON.parse(readFileSync(path, "utf8"));
+  const save = overrides => writeFileSync(path, JSON.stringify({ ...config, vars: { ...config.vars, ...overrides } }));
+  writeFileSync(join(gateway, ".dev.vars.production"), "GEMINI_API_KEY=fixture\n");
+  for (const tool of ["IMAGE_PROVIDER", "TITLE_PROVIDER", "IMAGE_SEARCH_PROVIDER", "PAGE_READER_PROVIDER",
+    "SPEECH_PROVIDER", "TRANSCRIPTION_PROVIDER", "WEB_SEARCH_PROVIDER"]) {
+    save({ [tool]: tool === "WEB_SEARCH_PROVIDER" ? "shared-openai" : "openai" });
+    assert.throws(() => selfhost(["deploy", "--apply"], options), /OPENAI_API_KEY/);
+  }
+  save({ OPENAI_TEXT_RELAY_ORIGIN: "https://api.example.org" });
+  assert.throws(() => selfhost(["deploy", "--apply"], options), /OPENAI_TEXT_RELAY_TOKEN/);
+});
+
 test("deploy only runs migrations and deploy after keys are present and apply is explicit", (t) => {
   const { root, gateway } = workspace(t);
   const calls = [];

@@ -4,7 +4,7 @@ import { maxWebImages, type WebImage } from "@kuroneko/protocol/web-images";
 import { openAICitations, verifiedMarkdownCitations, webSearchImages, webSearchPages, type OutputItem } from "./openai-citations.ts";
 import { openAIHeaders } from "./openai-headers.ts";
 import { readOpenAIUsage } from "./openai-usage.ts";
-import { initialUsage, ProviderError } from "./provider.ts";
+import { initialUsage, ProviderError, readProviderJson } from "./provider.ts";
 import { hasUnsafePageLink } from "./page-links.ts";
 
 export type SearchKind = "web" | "images";
@@ -32,7 +32,7 @@ export async function requestSearch<T>(signal: AbortSignal, send: () => Promise<
       await response.body?.cancel().catch(() => undefined);
       throw httpError(response.status);
     }
-    const result = await response.json<T>();
+    const result = await readProviderJson<T>(response, signal);
     signal.throwIfAborted();
     if (!result || typeof result !== "object" || Array.isArray(result)) throw incomplete();
     return result;

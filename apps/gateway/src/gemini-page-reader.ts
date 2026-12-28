@@ -1,7 +1,7 @@
 import type { Usage } from "@kuroneko/protocol";
-import { geminiFailure, geminiOrigin, geminiUsage, validateGeminiModelId, type GeminiMetadata } from "./gemini-api.ts";
+import { geminiAuxiliaryConfig, geminiFailure, geminiOrigin, geminiUsage, validateGeminiModelId, type GeminiMetadata } from "./gemini-api.ts";
 import type { PageReader } from "./page-reader.ts";
-import { initialUsage, ProviderError } from "./provider.ts";
+import { initialUsage, ProviderError, readProviderJson } from "./provider.ts";
 
 type Retrieval = { retrievedUrl?: string; urlRetrievalStatus?: string };
 type PageResponse = {
@@ -31,6 +31,7 @@ function verifiedPages(urls: string[], entries?: Retrieval[]) {
   for (const entry of entries) {
     if (entry?.urlRetrievalStatus !== "URL_RETRIEVAL_STATUS_SUCCESS" || typeof entry.retrievedUrl !== "string") return false;
     const page = URL.parse(entry.retrievedUrl);
+    if (page) page.hash = "";
     if (!page || !urls.includes(page.href)) return false;
     retrieved.add(page.href);
   }
@@ -47,7 +48,7 @@ export function createGeminiPageReader(apiKey: string, model: string, fetcher: t
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: instructions }] },
         contents: [{ role: "user", parts: [{ text: JSON.stringify({ urls, question }) }] }],
-        tools: [{ urlContext: {} }], generationConfig: { maxOutputTokens: 2048 },
+        tools: [{ urlContext: {} }], generationConfig: geminiAuxiliaryConfig(model),
       }),
     }).catch(() => {
       signal.throwIfAborted();
@@ -59,7 +60,7 @@ export function createGeminiPageReader(apiKey: string, model: string, fetcher: t
       const error = geminiFailure(response.status, initialUsage);
       throw new ProviderError("PAGE_UNAVAILABLE", error.message, error.retryable, error.usage);
     }
-    const result = await response.json<PageResponse>().catch(() => undefined);
+    const result = await readProviderJson<PageResponse>(response, signal).catch(() => undefined);
     signal.throwIfAborted();
     const usage = geminiUsage(result?.usageMetadata);
     const candidate = result?.candidates?.[0];

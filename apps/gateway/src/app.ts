@@ -21,7 +21,6 @@ import { generateTitle } from "./title.ts";
 import { speak, transcribe } from "./voice.ts";
 
 const app = new Hono<GatewayEnv>();
-const allowedOrigins = ["https://localhost", "http://127.0.0.1:5179"];
 
 const requireJson = createMiddleware<GatewayEnv>(async (c, next) => {
   if (c.req.header("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
@@ -52,7 +51,10 @@ app.use("*", async (c, next) => {
 });
 
 app.use("/v1/*", cors({
-  origin: allowedOrigins,
+  origin: (origin, c) => {
+    if (origin === "https://localhost") return origin;
+    return c.env.DEV_WEB_ENABLED === "true" && origin === "http://127.0.0.1:5179" ? origin : null;
+  },
   allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
   allowHeaders: ["Content-Type", "Authorization"],
   exposeHeaders: ["X-Request-Id", "Retry-After"],

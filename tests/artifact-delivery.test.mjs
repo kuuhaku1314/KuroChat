@@ -111,8 +111,12 @@ test("an abort during the final R2 write rolls back the entire export", async ()
 test("file delivery gets a fresh clock and a timeout cannot emit a successful caption", async ({ mock }) => {
   const options = delivery();
   const clocks = new Map();
-  mock.method(globalThis, "setTimeout", (fn, ms) => { clocks.set(ms, fn); return ms; });
-  mock.method(globalThis, "clearTimeout", ms => clocks.delete(ms));
+  mock.method(globalThis, "setTimeout", (fn, ms) => {
+    const handle = Symbol();
+    clocks.set(handle, { fn, ms });
+    return handle;
+  });
+  mock.method(globalThis, "clearTimeout", handle => clocks.delete(handle));
   const observed = [];
   const controller = new AbortController();
   const DB = { prepare: () => ({ bind: () => ({ first: () => ({ models_json: '["mock"]' }), run() {} }) }) };
@@ -124,8 +128,8 @@ test("file delivery gets a fresh clock and a timeout cannot emit a successful ca
   const put = options.bucket.put;
   let active;
   options.bucket.put = async (...args) => {
-    active = [...clocks.keys()];
-    clocks.get(deliveryLimitMs)?.();
+    active = Array.from(clocks.values(), timer => timer.ms);
+    for (const timer of clocks.values()) if (timer.ms === deliveryLimitMs) timer.fn();
     await put(...args);
   };
   await runReply({ DB, MOCK_ENABLED: "true", ARTIFACTS: options.bucket },

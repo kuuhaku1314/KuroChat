@@ -51,7 +51,10 @@ export function createPageTool(request: ChatRequest, reader: PageReader | undefi
         !numbers.every(n => Number.isSafeInteger(n) && n > 0 && n <= urls.length) ||
         new Set(numbers).size !== numbers.length) throw invalid();
     const selected = numbers.map(n => urls[n - 1]);
-    const question = args.question.replace(/\b(?:https?|ftp):\/\/\S+/gi, "").trim() || "Summarize the requested pages.";
+    // The numbered links are the only targets the reader receives. Model
+    // questions must not introduce additional destinations.
+    const question = args.question.trim() || "Summarize the requested pages.";
+    if (/:\/\/|(?:https?|ftp|file):|(?:[a-z\d-]{1,63}\.)+[a-z]{2,63}[/?#]/i.test(question)) throw invalid();
     const limit = await reserve(selected.length).catch(error => {
       signal.throwIfAborted();
       if (error instanceof ProviderError) throw new ProviderError(error.code, error.message, error.retryable, usage);

@@ -46,6 +46,21 @@ test("Gemini accepts a compact output image in a larger multi-step interaction",
   await assert.rejects(readImageResult(Response.json(result), () => jpeg.toString("base64")), { code: "IMAGE_INVALID_RESULT" });
 });
 
+test("image downloads honor cancellation while awaiting a body and only return a completed final image", async () => {
+  const abort = new AbortController();
+  let cancelled = false;
+  const stalled = new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+  const receive = readImageResult(stalled, assert.fail, undefined, undefined, abort.signal);
+  abort.abort();
+  await assert.rejects(receive, { name: "AbortError" });
+  assert.ok(cancelled && !stalled.body.locked);
+  const steps = [outputPart("earlier-preview"), outputPart(jpeg.toString("base64"))];
+  assert.deepEqual(Buffer.from(await edit(Response.json({ status: "completed", steps }))), jpeg);
+  await assert.rejects(edit(Response.json({ status: "in_progress", steps })), { code: "IMAGE_INVALID_RESULT" });
+  await assert.rejects(edit(Response.json({ status: "failed", errors: [{ code: "invalid_request" }] })),
+    { code: "WEB_IMAGE_UNAVAILABLE" });
+});
+
 test("larger Gemini envelopes still enforce JPEG dimensions and decoded size and bound the response body", async () => {
   const wrongSize = Buffer.from(jpeg);
   wrongSize.writeUInt16BE(512, 7);

@@ -43,6 +43,8 @@ Do not translate, paraphrase, omit any text, or add words of your own.`;
 
 export const realtimeSpeechUrl = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini";
 const encoder = new TextEncoder();
+// Keep the WAV header plus PCM within the client's voiceMaxWavSpeechBytes.
+const pcmLimit = 12 * 1024 * 1024 - 44;
 
 // Both the Worker and the Node relay use the same single-turn Realtime session.
 // The relay streams deltas immediately, including an explicit terminal event.
@@ -62,12 +64,13 @@ export function realtimeSpeechStream(socket, { text, voice }, signal) {
     socket.removeEventListener("error", disconnected);
     try { socket.close(1000, "Finished"); } catch { /* Already closed. */ }
   }
-  function fail(code) {
+  function finish(event, data) {
     if (finished) return;
-    emit("error", code);
     close();
-    controller.close();
+    try { emit(event, data); controller.close(); }
+    catch { /* A cancelled reader no longer accepts terminal events. */ }
   }
+  function fail(code) { finish("error", code); }
   function abort() { fail("cancelled"); }
   function disconnected() { fail("disconnected"); }
   function configure() {
@@ -76,7 +79,7 @@ export function realtimeSpeechStream(socket, { text, voice }, signal) {
         instructions: speechInstructions, audio: { output: { format: { type: "audio/pcm", rate: 24000 }, speed: 1.15, voice } } } });
     } catch { disconnected(); }
   }
-  let transcript = "";
+  let transcript = "", pcmBytes = 0;
   function onMessage(event) {
     try {
       if (typeof event.data !== "string" || event.data.length > 1_048_576) return fail("invalid_result");
@@ -91,7 +94,11 @@ export function realtimeSpeechStream(socket, { text, voice }, signal) {
         const code = message.error?.code;
         fail(code === "rate_limit_exceeded" || code === "insufficient_quota" ? "rate_limited" : "invalid_result");
       } else if (requested && message.type === "response.output_audio.delta") {
-        if (typeof message.delta !== "string" || !message.delta) return fail("invalid_result");
+        const chunk = message.delta;
+        if (typeof chunk !== "string" || !chunk || chunk.length > 786_432 || chunk.length % 4 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(chunk)) return fail("invalid_result");
+        pcmBytes += chunk.length / 4 * 3 - (chunk.endsWith("==") ? 2 : chunk.endsWith("=") ? 1 : 0);
+        if (pcmBytes > pcmLimit) return fail("invalid_result");
         emit("audio", message.delta);
       } else if (requested && message.type === "response.output_audio_transcript.done") {
         if (typeof message.transcript !== "string") return fail("invalid_result");
@@ -99,9 +106,7 @@ export function realtimeSpeechStream(socket, { text, voice }, signal) {
         if (transcript.length > 8192) return fail("invalid_result");
       } else if (requested && message.type === "response.done") {
         if (message.response?.status !== "completed") return fail("incomplete");
-        emit("done", transcript);
-        close();
-        controller.close();
+        finish("done", transcript);
       }
     } catch { fail("invalid_result"); }
   }
@@ -109,6 +114,7 @@ export function realtimeSpeechStream(socket, { text, voice }, signal) {
     start(stream) {
       controller = stream;
       if (signal.aborted) return abort();
+      if (socket.readyState !== 0 && socket.readyState !== 1) return disconnected();
       signal.addEventListener("abort", abort, { once: true });
       socket.addEventListener("message", onMessage);
       socket.addEventListener("error", disconnected);

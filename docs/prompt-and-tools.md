@@ -14,7 +14,9 @@ KuroChat 在网关组装模型请求。聊天提示词约定回答语言、格�
 
 这项调整使用固定提示词和现有对话历史，无需额外的模型请求，也不会保存跨会话的风格档案。
 
-会话标题与语音朗读使用独立提示词。首轮标题接口只接收首轮问题和可选的回答摘录，每段最多 600 个字符。同一设备的同一会话最多受理一次。OpenAI 使用 Luna，Gemini 使用所选模型。朗读提示词控制发音和语速。客户端从回复中提取可见文字，省略来源标签和链接背后的网址。[朗读文本](../apps/mobile/src/voice-script.ts) · [标题生成](../apps/gateway/src/title.ts) · [语音合成](../apps/gateway/src/openai-voice.ts)
+会话标题与语音朗读使用独立提示词。标题接口只接收首轮问题和可选的回答摘录，每段最多 600 个字符。同一设备的同一会话最多受理一次。默认的 `TITLE_PROVIDER=native` 让 OpenAI 会话用 GPT-6 Luna 拟定标题，Gemini 会话用当前聊天模型。指定 `openai` 或 `gemini` 时，标题服务分别固定使用 GPT-6 Luna 或 Gemini 3.1 Flash-Lite。`off` 保留本地标题。[标题生成](../apps/gateway/src/title.ts)
+
+朗读提示词控制发音和语速。客户端从回复中提取可见文字，省略来源标签和链接背后的网址。[朗读文本](../apps/mobile/src/voice-script.ts) · [语音合成](../apps/gateway/src/openai-voice.ts)
 
 ## 一轮对话怎样送到模型
 

@@ -1,7 +1,7 @@
 import type { SpeechRequest } from "@kuroneko/protocol";
 import { voiceBelongsTo, voiceMaxRecordingBytes, voiceMaxWavSpeechBytes, voiceSampleRate } from "@kuroneko/protocol/voice";
 import { geminiOrigin } from "./gemini-api.ts";
-import { ProviderError } from "./provider.ts";
+import { ProviderError, readProviderJson } from "./provider.ts";
 
 const readStyle = "Use a warm, naturally brisk conversational voice with clear pronunciation and short pauses. " +
   "Read the supplied text verbatim in its original language. Keep Mandarin and English natural. Do not add introductions, explanations or translations.";
@@ -26,36 +26,14 @@ async function audioRequest(key: string, body: object, limit: number, signal: Ab
     if (response.status === 429) throw new ProviderError("VOICE_RATE_LIMITED", "Gemini 语音额度或请求频率受限，请稍后重试。", true);
     throw invalidResult();
   }
-  if (!response.body || !response.headers.get("Content-Type")?.toLowerCase().startsWith("application/json") ||
-    Number(response.headers.get("Content-Length")) > limit) {
+  if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("application/json")) {
     await response.body?.cancel().catch(() => undefined);
     throw invalidResult();
   }
-  const reader = response.body.getReader();
-  const cancel = () => { void reader.cancel().catch(() => undefined); };
-  signal.addEventListener("abort", cancel, { once: true });
-  const chunks: string[] = [];
-  const decoder = new TextDecoder();
-  let size = 0;
-  try {
-    signal.throwIfAborted();
-    for (;;) {
-      const { value, done } = await reader.read();
-      signal.throwIfAborted();
-      if (done) break;
-      size += value.byteLength;
-      if (size > limit) throw invalidResult();
-      chunks.push(decoder.decode(value, { stream: true }));
-    }
-    chunks.push(decoder.decode());
-    return JSON.parse(chunks.join("")) as Interaction;
-  } catch {
+  try { return await readProviderJson<Interaction>(response, signal, limit); }
+  catch {
     signal.throwIfAborted();
     throw invalidResult();
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
   }
 }
 
@@ -105,7 +83,7 @@ export async function transcribeGemini(key: string, wav: ArrayBuffer, signal: Ab
   if (result?.status !== "completed") throw invalidResult();
   // A successful silent recording can have zero output tokens and no model step.
   if (result.usage?.total_output_tokens === 0 && (result.steps === undefined ||
-      (Array.isArray(result.steps) && !result.steps.length))) return "";
+      (Array.isArray(result.steps) && result.steps.every(step => step?.type === "user_input")))) return "";
   if (!Array.isArray(result.steps)) throw invalidResult();
   const parts = result.steps.filter(step => step?.type === "model_output" && Array.isArray(step.content))
     .flatMap(step => step.content ?? []).filter(part => part?.type === "text");

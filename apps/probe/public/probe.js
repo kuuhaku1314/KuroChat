@@ -68,7 +68,7 @@ export async function runProbe({ baseUrl, seconds, token = "", signal, onUpdate 
     const health = await request(origin, "/health", { signal: controller.signal });
     const healthMs = Math.round(performance.now() - start);
     const status = await health.json();
-    if (status.ok !== true || typeof status.version !== "string" || typeof status.requestId !== "string") {
+    if (status?.ok !== true || typeof status.version !== "string" || typeof status.requestId !== "string") {
       throw new Error("健康检查返回格式异常。");
     }
     report.health = { headersMs: healthMs, requestId: status.requestId, version: status.version, colo: status.colo };
@@ -88,7 +88,7 @@ export async function runProbe({ baseUrl, seconds, token = "", signal, onUpdate 
     const input = new TextEncoder().encode(sample);
     const digest = await crypto.subtle.digest("SHA-256", input);
     const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    if (echoed.bytes !== input.byteLength || echoed.sha256 !== sha256 || typeof echoed.requestId !== "string") {
+    if (echoed?.bytes !== input.byteLength || echoed.sha256 !== sha256 || typeof echoed.requestId !== "string") {
       throw new Error("POST 返回的样本摘要不匹配。");
     }
     report.post = { headersMs: postMs, requestId: echoed.requestId, sampleBytes: echoed.bytes };
@@ -114,6 +114,7 @@ export async function runProbe({ baseUrl, seconds, token = "", signal, onUpdate 
       const arrived = performance.now();
       if (arrived - streamStart > (seconds + 45) * 1_000) throw new Error("SSE 总时长超出预期。");
       const payload = JSON.parse(data);
+      if (!payload || typeof payload !== "object") throw new Error("服务器返回了无法识别的事件。");
       if (event === "done") {
         if (stream.count !== seconds || payload.count !== seconds || payload.requestId !== stream.requestId) {
           throw new Error("SSE 结束事件与已收到的序号不匹配。");

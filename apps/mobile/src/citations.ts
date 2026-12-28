@@ -23,8 +23,11 @@ const marker = /\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201|\uE200(?:c(?:i(?:t(?
 const shortHost = (hostname: string) => hostname.toLowerCase().replace(/^www\./, "");
 
 export function sourceSiteLabel(url: string, siteName?: string) {
-  const host = shortHost(new URL(url).hostname);
-  return siteName || knownCitationSite(host) || host;
+  if (siteName) return siteName;
+  try {
+    const host = shortHost(new URL(url).hostname);
+    return knownCitationSite(host) || host || "来源";
+  } catch { return "来源"; }
 }
 
 function sourceChip(sources: Citation[]): Node {
@@ -110,9 +113,6 @@ function normalizeCitations(tree: Node, source: string, citations: Citation[], p
       const start = n.position?.start.offset, end = n.position?.end.offset;
       if (start == null || end == null) continue;
       if (n.type === "text" && n.value !== undefined) {
-        const matches = located.filter(r => r.end > start && r.end <= end &&
-          /[\p{L}\p{N}\p{S}]/u.test(source.slice(Math.max(r.start, start), r.end)));
-        hits.unshift(...matches.map(r => ({ at: r.end, citation: r.citation })));
         if (n.value.includes("\uE200")) {
           for (const m of source.slice(start, end).matchAll(marker)) {
             removed.push({ start: start + m.index, end: start + m.index + m[0].length });
@@ -161,6 +161,23 @@ function normalizeCitations(tree: Node, source: string, citations: Citation[], p
     if (blockTypes.has(node.type)) {
       const hits: Hit[] = [], removed: Span[] = [];
       block(node, hits, removed);
+      // Providers count the closing Markdown delimiters in a span. Match
+      // against the block, including emphasis, inline code and inline math.
+      const start = node.position?.start.offset, end = node.position?.end.offset;
+      if (!omitted && start !== undefined && end !== undefined) {
+        for (const r of located) {
+          if (r.end <= start || r.end > end) continue;
+          if (removed.some(span => r.end > span.start && r.end <= span.end && source[span.start] !== "\uE200")) continue;
+          // A literal citation example inside code isn't a link. A reference
+          // covering the code including its closing delimiter is still valid.
+          if (node.children?.some(child => child.type === "inlineCode" && child.position &&
+              child.position.start.offset! < r.start && child.position.end.offset! > r.end)) continue;
+          if (/[\p{L}\p{N}\p{S}]/u.test(source.slice(Math.max(r.start, start), r.end))) {
+            hits.push({ at: r.end, citation: r.citation });
+          }
+        }
+        hits.sort((a, b) => a.at - b.at);
+      }
       if (omitted) omitted.push(...removed);
       else if (hits.length) insertChips(node, source, hits, removed);
     } else {

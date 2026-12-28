@@ -1,6 +1,8 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { useEffect, useRef, useState } from "react";
 import { Share2, X } from "lucide-react";
+import { maxOriginalImageBytes } from "@kuroneko/protocol/images";
+import { maxDocumentBytes } from "@kuroneko/protocol/documents";
 
 export type SharedItem = { id: string; text?: string; name?: string; mime?: string; uri?: string; error?: string };
 const bridge = registerPlugin<{
@@ -11,10 +13,28 @@ const bridge = registerPlugin<{
 
 export async function sharedFile(item: SharedItem) {
   if (!item.name) return;
-  if (!item.uri) throw new Error("分享文件已过期，请重新分享。");
+  if (!item.uri || !item.uri.startsWith("file:///")) throw new Error("分享文件已过期，请重新分享。");
   const response = await fetch(Capacitor.convertFileSrc(item.uri));
-  if (!response.ok) throw new Error("无法读取分享文件，请重新分享。");
-  return new File([await response.blob()], item.name, { type: item.mime });
+  if (!response.ok || !response.body) throw new Error("无法读取分享文件，请重新分享。");
+  const image = item.mime?.startsWith("image/") || /\.(?:jpe?g|png|webp|gif|heic|heif)$/i.test(item.name);
+  const limit = image ? maxOriginalImageBytes : maxDocumentBytes;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw new Error("分享文件过大，请压缩后再试。");
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  if (!size) throw new Error("分享文件内容为空。");
+  return new File(chunks, item.name, { type: item.mime });
 }
 
 export function IncomingShare({ receive, disabled, hasAttachment }: {

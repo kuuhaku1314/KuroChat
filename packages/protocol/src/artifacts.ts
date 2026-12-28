@@ -16,6 +16,12 @@ export type Artifact = { id: string; name: string; mimeType: ArtifactMime; size:
 
 export const containerFileName = /^cfile_[\da-z_-]+\.[a-z0-9]+$/i;
 
+export function validArtifactName(name: unknown): name is string {
+  return typeof name === "string" && name.length <= 120 && name.lastIndexOf(".") > 0 &&
+    Boolean(name.slice(0, name.lastIndexOf(".")).trim()) &&
+    !/[\\/\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}\p{Cs}]/u.test(name);
+}
+
 export function exportName(name: string, number?: number) {
   if (!containerFileName.test(name)) return name;
   const description = artifactMime(name)?.startsWith("image/") ? "导出图片" : "导出文件";
@@ -33,8 +39,7 @@ export function artifactMime(name: string): ArtifactMime | undefined {
 export function readArtifacts(value: unknown): Artifact[] {
   if (!Array.isArray(value)) return [];
   return value.slice(0, maxArtifactsPerReply).flatMap((item) => {
-    if (typeof item?.id !== "string" || !artifactIdPattern.test(item.id) || typeof item.name !== "string" ||
-        !item.name || item.name.length > 120 || /[\\/\p{Cc}]/u.test(item.name) ||
+    if (typeof item?.id !== "string" || !artifactIdPattern.test(item.id) || !validArtifactName(item.name) ||
         !Number.isSafeInteger(item.expiresAt) || item.expiresAt < 1 ||
         !Number.isSafeInteger(item.size) || item.size < 1 || item.size > maxArtifactBytes) return [];
     const mimeType = artifactMime(item.name);

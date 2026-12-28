@@ -40,13 +40,18 @@ export function javaTool(name) {
   return process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", executable) : executable;
 }
 
-export function sdkTools() {
+export function sdkDirectory() {
   const defaultSdk = windows && process.env.LOCALAPPDATA
     ? join(process.env.LOCALAPPDATA, "Android", "Sdk")
     : join(homedir(), process.platform === "darwin" ? "Library/Android/sdk" : "Android/Sdk");
-  const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || defaultSdk;
+  return process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || defaultSdk;
+}
+
+export function sdkTools() {
+  const sdk = sdkDirectory();
   const buildTools = join(sdk, "build-tools");
-  const versions = existsSync(buildTools) ? readdirSync(buildTools).filter(name => /^\d+\.\d+\.\d+$/.test(name)) : [];
+  const versions = existsSync(buildTools) ? readdirSync(buildTools).filter(name =>
+    /^\d+\.\d+\.\d+$/.test(name) && Number.parseInt(name, 10) >= 35) : [];
   versions.sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
   const path = versions.map(name => join(buildTools, name)).find(path => existsSync(join(path, "lib", "apksigner.jar")));
   if (!path) throw new Error("请在 Android SDK 安装 Build Tools 36，并设置 ANDROID_HOME。");
@@ -66,27 +71,40 @@ export function artifactHash(file) {
   return { size, sha256: createHash("sha256").update(readFileSync(file)).digest("hex") };
 }
 
-export function inspectApk(file, tools, origin, tempDir, allowLegacyGateway = false) {
+export function checkBundledGateway(config, html, origin, legacy = false) {
+  const packedOrigin = config.plugins?.KuroChatUpdater?.gatewayOrigin;
+  if (config.appId !== packageName || config.server?.url || config.android?.allowMixedContent ||
+      (packedOrigin !== origin && !(legacy && packedOrigin === undefined))) throw new Error("APK 内的正式网关地址与发布配置不符。");
+  if (legacy) return;
+  const csp = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i)?.[1];
+  const allowed = csp?.split(";").map(rule => rule.trim()).filter(rule => /^connect-src\s/.test(rule));
+  if (allowed?.length !== 1 || allowed[0] !== "connect-src 'self' " + origin) {
+    throw new Error("APK 内的网页连接策略与正式网关不符，请重新构建。");
+  }
+}
+
+export function inspectApk(file, tools, origin, tempDir, expectedSigner) {
   const apk = resolve(file);
   const fingerprint = artifactHash(apk);
   const verify = run(javaTool("java"), ["-jar", tools.apksigner, "verify", "--print-certs", apk], { capture: true });
   const signers = [...verify.matchAll(/^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-f]{64})\s*$/gmi)];
   if (signers.length !== 1) throw new Error("需要一个有效的发行签名证书。");
+  const signer = signers[0][1].toLowerCase();
+  if (expectedSigner && signer !== expectedSigner) throw new Error("新旧 APK 签名证书不同，现有设备无法覆盖升级。");
   const info = run(tools.aapt, ["dump", "badging", apk], { capture: true });
   const version = /^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'/m.exec(info);
   if (!version || version[1] !== packageName || /^application-debuggable/m.test(info)) throw new Error("包名或构建类型有误。");
   const extractDir = mkdtempSync(join(tempDir, "apk-config-"));
   try {
-    run(javaTool("jar"), ["xf", apk, "assets/capacitor.config.json"], { cwd: extractDir });
-    const config = JSON.parse(readFileSync(join(extractDir, "assets/capacitor.config.json"), "utf8"));
-    const packedOrigin = config.plugins?.KuroChatUpdater?.gatewayOrigin;
-    if (config.appId !== packageName || config.server?.url || config.android?.allowMixedContent ||
-        (packedOrigin !== origin && !(allowLegacyGateway && packedOrigin === undefined))) throw new Error("APK 内的正式网关地址与发布配置不符。");
+    const reader = fileURLToPath(new URL("./ReadApkAssets.java", import.meta.url));
+    run(javaTool("java"), [reader, apk], { cwd: extractDir, capture: true });
+    const config = JSON.parse(readFileSync(join(extractDir, "config.json"), "utf8"));
+    checkBundledGateway(config, readFileSync(join(extractDir, "index.html"), "utf8"), origin, Boolean(expectedSigner));
   } finally {
     rmSync(extractDir, { recursive: true, force: true });
   }
   const release = androidReleaseSchema.parse({ ...fingerprint, versionCode: Number(version[2]), versionName: version[3] });
-  return { release, signer: signers[0][1].toLowerCase() };
+  return { release, signer };
 }
 
 export function sameRelease(first, second) {
@@ -100,6 +118,6 @@ export function readManifest(file) {
 }
 
 export function tempWithin(parent, prefix) {
-  mkdirSync(parent, { recursive: true });
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
   return mkdtempSync(join(parent, prefix));
 }

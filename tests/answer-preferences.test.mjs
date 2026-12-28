@@ -219,6 +219,6 @@ test("image reviews receive the actual task and pixels without history, handoff,
     assert.match(raw, /检查图里的颜色/);
     assert.match(raw, /\/9j\/2Q==/);
     assert.doesNotMatch(raw, /私密|按我保存的偏好|fuller explanations|short replies|verbosity|answerDetail/);
-    assert.equal(sent[0].max_output_tokens ?? sent[0].generationConfig.maxOutputTokens, 1024);
+    assert.equal(sent[0].max_output_tokens ?? sent[0].generationConfig.maxOutputTokens, model === astra ? 1024 : 4096);
   }
 });

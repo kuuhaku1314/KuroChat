@@ -47,21 +47,33 @@ export function ActiveVoiceAction({ playback, visible, stop }: { playback: Playb
   }
   return <>
     <audio hidden ref={player} src={playback.url} onPlaying={() => setPaused(false)} onError={stop}
-      onPause={() => setPaused(true)} onEnded={() => setPaused(true)} />
+      onPause={() => setPaused(true)} onEnded={stop} />
     {visible && <button type="button" className="action-chip" aria-label={label} onClick={activate}>
       <Icon className={loading ? "spin" : undefined} size={15} strokeWidth={1.9} /><span>{label}{playback.truncated && "（仅前段）"}</span>
     </button>}
   </>;
 }
 
-export function VoicePreviewAudio({ playback, stop }: { playback: Playback; stop(): void }) {
+export function VoicePreviewAudio({ playback, stop, onError }: { playback: Playback; stop(): void; onError(message: string): void }) {
+  const player = useRef<HTMLAudioElement>(null);
   useEffect(() => {
+    const audio = player.current;
+    if (!audio || !playback.url) return;
+    let active = true;
     const pauseInBackground = () => {
       if (document.hidden) stop();
     };
-    pauseInBackground();
+    if (document.hidden) stop();
+    else void audio.play().catch(() => {
+      if (active) { onError("试听播放失败，请重试。"); stop(); }
+    });
     document.addEventListener("visibilitychange", pauseInBackground);
-    return () => document.removeEventListener("visibilitychange", pauseInBackground);
-  }, [stop]);
-  return <audio key={playback.url} hidden autoPlay src={playback.url} onEnded={stop} onError={stop} />;
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", pauseInBackground);
+      audio.pause();
+    };
+  }, [stop, playback.url, onError]);
+  return <audio ref={player} key={playback.url} hidden src={playback.url} onEnded={stop}
+    onError={() => { onError("试听播放失败，请重试。"); stop(); }} />;
 }

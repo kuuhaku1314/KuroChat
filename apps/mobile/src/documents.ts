@@ -11,11 +11,14 @@ const folder = "chat-documents";
 // Stored references may come from an older app or backup with a larger upload limit.
 const maxStoredDocumentBytes = 20 * 1024 * 1024;
 
-export function documentMime(name: string): DocumentMime | undefined {
+export function documentMime(name: string, type = ""): DocumentMime | undefined {
   if (/\.pdf$/i.test(name)) return "application/pdf";
   if (/\.txt$/i.test(name)) return "text/plain";
   if (/\.csv$/i.test(name)) return "text/csv";
   if (/\.(?:md|markdown)$/i.test(name)) return "text/markdown";
+  const mime = type.split(";", 1)[0].trim().toLowerCase();
+  if (mime === "application/csv") return "text/csv";
+  if (isDocumentMime(mime)) return mime;
 }
 
 export async function prepareDocument(file: File, mimeType: DocumentMime): Promise<PreparedDocument> {

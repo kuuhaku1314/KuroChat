@@ -25,6 +25,7 @@ function passwordArgs(tool) {
 
 function createKey(path, alias) {
   if (existsSync(path)) throw new Error("密钥文件已存在，请直接使用已有密钥构建。");
+  if (process.platform === "win32") console.warn("请将签名文件保存在仅本人可访问的目录中。Windows 会继承目录的访问权限。");
   const temp = tempWithin(dirname(path), ".kurochat-key-");
   try {
     const generated = join(temp, "release.p12");
@@ -57,7 +58,7 @@ function build(path, alias, out, notes) {
       ...passArgs, "--v4-signing-enabled", "false", "--out", signed, aligned], { signing: true });
     run(tools.zipalign, ["-c", "-P", "16", "4", signed]);
     const { release, signer } = inspectApk(signed, tools, origin, temp);
-    const manifest = androidReleaseSchema.parse({ ...release, ...(notes ? { notes } : {}) });
+    const manifest = androidReleaseSchema.parse({ ...release, ...(notes?.trim() ? { notes: notes.trim() } : {}) });
     const json = JSON.stringify(manifest) + "\n";
     if (Buffer.byteLength(json) > 4096) throw new Error("更新说明过长，清单超过 4096 字节。");
     const output = join(out, "KuroChat-" + release.versionName + ".apk");
@@ -79,6 +80,7 @@ try {
     out: { type: "string" }, notes: { type: "string" } } });
   if (values.help) console.log(help);
   else {
+    if (!values.alias.trim() || values.alias.trimStart().startsWith("-")) throw new Error("签名别名不能为空或以 - 开头。");
     const key = resolve(values.keystore ?? defaultKeystore);
     if (values["init-key"]) createKey(key, values.alias);
     else build(key, values.alias, resolve(values.out ?? defaultOutput), values.notes);

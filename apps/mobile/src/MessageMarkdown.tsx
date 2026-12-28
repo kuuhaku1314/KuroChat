@@ -1,5 +1,5 @@
 import { readCitations, type Citation } from "@kuroneko/protocol/citations";
-import { Children, PureComponent, createContext, createRef, isValidElement, memo, useContext, useDeferredValue, useState } from "react";
+import { Children, PureComponent, createContext, createRef, isValidElement, memo, useContext, useDeferredValue, useLayoutEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import Markdown, { type Components, type Options as MarkdownOptions } from "react-markdown";
 import rehypeKatex from "rehype-katex";
@@ -39,7 +39,8 @@ const markdownComponents: Components = {
   a({ href, children, className, title, node }) {
     const group = node?.properties.dataSourceGroup;
     if (className === "source-chip" && typeof group === "string") {
-      return <SourceChip sources={readCitations(JSON.parse(group))} />;
+      try { return <SourceChip sources={readCitations(JSON.parse(group))} />; }
+      catch { return null; }
     }
     return <ExternalLink href={href} className={className} title={title}>{children}</ExternalLink>;
   },
@@ -60,7 +61,7 @@ const markdownComponents: Components = {
 };
 const markdownPlugins = [remarkGfm, remarkMath];
 const livePlugins = [...markdownPlugins, remarkPendingMath, remarkHidePendingCitations];
-const mathPlugins: MarkdownOptions["rehypePlugins"] = [[rehypeKatex, { trust: false, maxExpand: 200, maxSize: 12 }]];
+const mathPlugins: MarkdownOptions["rehypePlugins"] = [[rehypeKatex, { trust: false, strict: "ignore", maxExpand: 200, maxSize: 12 }]];
 
 function renderedMarkdown(source: string, citations?: Citation[], live = false) {
   const base = live ? livePlugins : markdownPlugins;
@@ -78,6 +79,13 @@ class MarkdownReply extends PureComponent<{ source: string; citations?: Citation
 
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+
+  componentDidUpdate(previous: Readonly<MarkdownReply["props"]>, state: { failed: boolean }) {
+    if (state.failed && this.state.failed &&
+        (previous.source !== this.props.source || previous.citations !== this.props.citations || previous.live !== this.props.live)) {
+      this.setState({ failed: false });
+    }
   }
 
   render() {
@@ -98,8 +106,10 @@ const StreamingBlock = memo(function StreamingBlock({ source, active }: { source
 });
 
 function StreamingReplyMarkdown({ source }: { source: string }) {
-  const [blocks] = useState(() => new StreamingMarkdownBlocks());
+  const committed = useRef<StreamingMarkdownBlocks | null>(null);
+  const blocks = committed.current?.snapshot() ?? new StreamingMarkdownBlocks();
   const { stable, active } = blocks.update(source);
+  useLayoutEffect(() => { committed.current = blocks; });
   const children = stable.map(block => <StreamingBlock key={block.start} source={block.source} active={false} />);
   if (active.source) children.push(<StreamingBlock key={active.start} source={active.source} active />);
   return <>{children}</>;

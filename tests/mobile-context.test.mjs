@@ -8,6 +8,17 @@ import { maxDocumentTokens } from "@kuroneko/protocol/documents";
 const message = (role, text, status = "completed") => ({ role, text, status, id: createId(), error: null, createdAt: 1 });
 const turn = (text, answer, status = "completed") => [message("user", text), message("assistant", answer, status)];
 
+test("仅带附件的旧问题也有可通过网关校验的文字", () => {
+  const picture = turn(" ", "图里有只猫。");
+  picture[0].image = { id: createId() };
+  const file = turn("", "报告有三页。");
+  file[0].document = { id: createId(), inputTokens: 30 };
+  const { messages } = buildContext([...picture, ...file], "继续", { vision: true, files: true, maxInputBytes: defaultTextContextUnits });
+  assert.equal(messages[0].parts[0].text, "请描述这张图片。");
+  assert.equal(messages[2].parts[0].text, "请概括这份文件的主要内容。");
+  chatRequestSchema.parse({ requestId: createId(), conversationId: createId(), modelKey: "openai", messages });
+});
+
 test("同一轮搜索在当前会话、重开、重试失败和关闭联网时都保留原问题与相同的前缀", () => {
   const model = { maxInputBytes: defaultTextContextUnits, liveSearch: true, files: true };
   const [user, reply] = turn("这份名单里排名前三的是谁？", "第一项、第二项、第三项");

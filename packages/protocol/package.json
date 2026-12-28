@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./citations": "./src/citations.ts",
@@ -12,6 +15,7 @@
     "./context-budget": "./src/context-budget.ts",
     "./documents": "./src/documents.ts",
     "./images": "./src/images.ts",
+    "./public-url": "./src/public-url.ts",
     "./voice": "./src/voice.ts",
     "./web-images": "./src/web-images.ts",
     "./sse": "./src/sse.js"

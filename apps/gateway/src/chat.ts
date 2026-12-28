@@ -26,7 +26,7 @@ import { ProviderError } from "./provider.ts";
 import type { ChatProvider, ProviderEvent, ResolvedDocument } from "./provider.ts";
 import { availableProviders } from "./providers.ts";
 import { googleRefinement } from "./gemini-search-service.ts";
-import { claimChatImage, extendChatReservation, reserve, settle } from "./repository.ts";
+import { allowEarlyCancellation, claimChatImage, extendChatReservation, reserve, settle } from "./repository.ts";
 import { deliveryLimitMs, generationIdleMs, generationLimitMs, idleTimer, replyLeaseMs } from "./reply-limits.ts";
 
 const encoder = new TextEncoder();
@@ -134,7 +134,7 @@ export async function runReply(
       }, orderedParts),
       refineGoogleSearch: provider.refineGoogleSearch && request.searchMode !== "off" && !retry
         ? googleRefinement(request.messages, googleHistory, provider.refineGoogleSearch) : undefined,
-      webImageReadLimit: readLimit, replaceGroundingText,
+      webImageReadLimit: readLimit, searchImageSlots, replaceGroundingText,
       webImageEditing: Boolean(webImageEditing && canEditWebImages(provider, request)),
       reserveWebImageRead: readLimit && webImageRoundUnits !== undefined ? async (count: number) => {
         signal.throwIfAborted();
@@ -283,9 +283,13 @@ function legacyStream(c: GatewayContext, input: ReplyInput, googleHistory?: Chat
     writer.onAbort(cancel);
     signal?.addEventListener("abort", cancel, { once: true });
     if (signal?.aborted) cancel();
-    const heartbeat = setInterval(() => { void writer.write(": keep-alive\n\n"); }, 15_000);
+    const write = async (data: string) => {
+      if (writer.aborted || signal?.aborted) return;
+      try { await writer.write(data); } catch { cancel(); }
+    };
+    const heartbeat = setInterval(() => { void write(": keep-alive\n\n"); }, 15_000);
     const task = runReply(c.env, input, controller, (event, finalText) => {
-      if (!writer.aborted && !signal?.aborted) return writer.write(deltaFrames(finalText).join("") + replyEvent(event));
+      return write(deltaFrames(finalText).join("") + replyEvent(event));
     }, googleHistory).finally(() => {
       clearInterval(heartbeat);
       signal?.removeEventListener("abort", cancel);
@@ -316,11 +320,11 @@ export function deltaFrames(delta?: ChatEvent<"delta">) {
   return frames;
 }
 
-export async function reserveReply(env: GatewayEnv["Bindings"], { request, deviceId, units }: ReplyInput) {
+export async function reserveReply(env: GatewayEnv["Bindings"], { request, deviceId, units }: ReplyInput, leaseMs = replyLeaseMs) {
   const globalUnits = Number(env.GLOBAL_DAILY_UNITS);
   if (!Number.isSafeInteger(globalUnits) || globalUnits < 1) throw new Error("Invalid gateway quota configuration");
   const now = Date.now();
-  const result = await reserve(env.DB, { requestId: request.requestId, deviceId, modelKey: request.modelKey, units, globalUnits, now, leaseMs: replyLeaseMs });
+  const result = await reserve(env.DB, { requestId: request.requestId, deviceId, modelKey: request.modelKey, units, globalUnits, now, leaseMs });
   if (result === "reserved") return;
   const errors = {
     revoked: [401, "DEVICE_UNAUTHORIZED", "请重新配对设备。"],
@@ -336,7 +340,7 @@ export async function reserveReply(env: GatewayEnv["Bindings"], { request, devic
 }
 
 function replyStub(c: GatewayContext, requestId: string) {
-  const namespace = c.env.REPLIES;
+  const namespace = c.env.RESUMABLE_CHAT === "false" ? undefined : c.env.REPLIES;
   return namespace?.get(namespace.idFromName(c.get("device").id + ":" + requestId));
 }
 
@@ -348,6 +352,13 @@ export async function chatReply(c: GatewayContext) {
   c.header("X-Request-Id", requestId);
   const stub = replyStub(c, requestId);
   if (!stub) return fail(c, 404, "REPLY_UNAVAILABLE", "服务端暂存的回复已过期或不存在。");
+  if (c.req.method === "DELETE") {
+    const retry = await allowEarlyCancellation(c.env.DB, c.get("device").id, requestId);
+    if (retry) {
+      c.header("Retry-After", String(retry));
+      return fail(c, 429, "CANCEL_RATE_LIMITED", "取消请求过于频繁，请稍后再试。", true);
+    }
+  }
   const url = new URL("https://reply.internal/" + requestId);
   return stub.fetch(url, { method: c.req.method });
 }
@@ -464,12 +475,13 @@ export async function chat(c: GatewayContext) {
     + (request.imageMode ? imageToolReservationUnits : 0) + (provider.outputBudget?.(request.reasoningEffort) ?? model.maxOutputTokens);
   const otherRounds = provider.additionalReservation?.(request, initialUnits, 0) ?? 0;
   const orderedParts = c.req.query("parts") === "1";
+  const slots = Math.min(maxWebImages, maxContextImages - contextImages, Math.floor(fileRoom / imageContextUnits));
   const input: ReplyInput = {
     deviceId: device.id, request, inputBytes, documents: [...documents], artifactTextBudget,
     ...(orderedParts ? { orderedParts: true } : {}),
-    ...(orderedParts && model.vision && generatedImageSource(request)
-      ? { generatedImageBudget: contextImages < maxContextImages ? fileRoom : 0 } : {}),
-    ...(orderedParts && request.imageSearch && provider.model.webImageReading ? { searchImageSlots: maxContextImages - contextImages } : {}),
+    ...(orderedParts && slots > 0 && model.vision && generatedImageSource(request)
+      ? { generatedImageBudget: fileRoom } : {}),
+    ...(orderedParts && slots > 0 && request.imageSearch && provider.model.webImageReading ? { searchImageSlots: slots } : {}),
     ...((provider.pageReader || orderedParts && request.imageSearch) && request.searchMode !== "off" ? { pageTextBudget: fileRoom } : {}),
     ...(liveSearch && c.req.query("replaceText") === "1" ? { replaceGroundingText: true } : {}),
     ...(webImages.editing ? { webImageEditing: true } : {}),

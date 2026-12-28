@@ -56,7 +56,11 @@ test("reading forwards only selected URLs, charges failed attempts and rejects e
     return { text: "示例资料", usage };
   };
   const tool = createPageTool(request, reader, async count => { assert.equal(count, 1); return 1024; });
-  const result = await tool.read({ ...args, question: args.question + " https://unrelated.org" }, usage, signal);
+  for (const extra of ["https://unrelated.org", "example.org/extra", "file:///extra"]) {
+    await assert.rejects(tool.read({ ...args, question: args.question + " " + extra }, usage, signal),
+      { code: "PAGE_SELECTION_INVALID", usage });
+  }
+  const result = await tool.read(args, usage, signal);
   const total = { inputTokens: 20, outputTokens: 10 };
   assert.deepEqual(result.usage, total);
   assert.deepEqual(result.citations.map(c => c.url), ["https://example.org/two"]);

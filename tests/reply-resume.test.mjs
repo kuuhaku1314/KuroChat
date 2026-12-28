@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { migrate, resetDatabase } from "./gateway-fixture.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
@@ -19,7 +19,7 @@ before(async () => {
   const { outputFiles } = await build({ entryPoints: [entry], bundle: true, write: false, format: "esm", external: ["cloudflare:workers"] });
   worker = new Miniflare(convertV4MiniflareOptions({
     modules: [{ type: "ESModule", path: "worker.mjs", contents: outputFiles[0].text }],
-    compatibilityDate: "2026-11-30",
+    compatibilityDate: "2026-11-27",
     bindings: { GLOBAL_DAILY_UNITS: "10000000", OPENAI_ENABLED: "true", OPENAI_VISION: "true",
       OPENAI_IMAGE_ENABLED: "true", OPENAI_FILE_OUTPUT_ENABLED: "true", OPENAI_API_KEY: "local-test-only" },
     outboundService: (request) => imageUpstream(request),
@@ -28,13 +28,9 @@ before(async () => {
     r2Buckets: { ARTIFACTS: "resume-tests-artifacts" },
   }));
   db = await worker.getD1Database("DB");
-  const directory = new URL("../apps/gateway/migrations/", import.meta.url);
-  for (const file of (await readdir(directory)).filter((name) => name.endsWith(".sql")).sort()) {
-    const sql = await readFile(new URL(file, directory), "utf8");
-    await db.batch(sql.split(";").map((statement) => statement.trim()).filter(Boolean).map((statement) => db.prepare(statement)));
-  }
+  await migrate(db);
 });
-beforeEach(async () => { await db.prepare("DELETE FROM pair_attempts").run(); });
+beforeEach(() => resetDatabase(db));
 after(async () => { await worker?.dispose(); });
 
 function call(path, token, method = "GET", body) {
@@ -62,6 +58,17 @@ async function events(response) {
   assert.equal(response.status, 200);
   return Array.fromAsync(readEvents(response.body), ({ event, data }) => ({ event, data: JSON.parse(data) }));
 }
+
+test("an early stop prevents a delayed submission without starting or billing a generation", async () => {
+  const { token } = await pair("取消");
+  const input = question();
+  const route = "/v1/chat/stream/" + input.requestId;
+  assert.equal((await call(route, token, "DELETE")).status, 204);
+  const frames = await events(await call("/v1/chat/stream?resume=1", token, "POST", input));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].data.code, "GENERATION_STOPPED");
+  assert.equal(await db.prepare("SELECT COUNT(*) AS total FROM requests").first("total"), 0);
+});
 
 test("closing the stream leaves the reply running, replays the same output, and settles once", { timeout: 15_000 }, async () => {
   const { token, deviceId } = await pair("接收设备");
@@ -206,7 +213,6 @@ test("stopping before dispatch releases the token hold, while an unconfirmed cal
 });
 
 test("a pending PDF export survives disconnect and replays its delivery outcome exactly once", { timeout: 20_000 }, async t => {
-  const { token, deviceId } = await pair("文件补收", ["openai"]);
   const stream = "/v1/chat/stream?resume=1&parts=1";
   const pdf = Buffer.from("%PDF-1.4\n% test report\n%%EOF\n");
   const analysis = "测试数据分析结果。".repeat(1500);
@@ -215,6 +221,7 @@ test("a pending PDF export survives disconnect and replays its delivery outcome 
   const content = container + "/files/cfile_report/content";
   for (const success of [true, false]) {
     await t.test(success ? "downloadable file" : "failed transfer", async subtest => {
+      const { token, deviceId } = await pair("文件补收", ["openai"]);
       // The first journal frame boundary falls inside the supplementary character.
       const text = success ? notice.padEnd(8191, "a") + "🐈" : notice;
       const caption = text + "\n\n[点击下载](sandbox:/mnt/data/report.pdf)";
@@ -403,7 +410,6 @@ test("replayed image rejections expose only confirmed chat usage and preserve se
 });
 
 test("ordered image replies survive a disconnect during visual review without re-running the tools", { timeout: 20_000 }, async t => {
-  const { token, deviceId } = await pair("图文补收", ["openai"]);
   const stream = "/v1/chat/stream?resume=1&parts=1";
   const before = "我会用几何图案来表现。";
   const after = "成图中间有一个圆。";
@@ -419,6 +425,7 @@ test("ordered image replies survive a disconnect during visual review without re
   });
   for (const outcome of ["completed", "failed", "cancelled"]) {
     await t.test("review " + outcome, async subtest => {
+      const { token, deviceId } = await pair("图文补收", ["openai"]);
       const input = { ...question(), modelKey: "openai", imageMode: "auto" };
       const route = "/v1/chat/stream/" + input.requestId;
       const started = Promise.withResolvers();
@@ -534,7 +541,8 @@ test("follow-up image inspection is resumable, billed as text and limited by the
     [...pairWithImage, ...pairWithImage, turn("user", text, { type: "document", attachmentId }), ...messages.slice(1)],
   ]) {
     const limited = await events(await send(full));
-    assert.equal(limited.at(-1).data.code, "IMAGE_CONTEXT_LIMIT");
+    assert.ok(!requests.at(-1).tools.some(tool => tool.name === "inspect_generated_image"));
+    assert.equal(limited.at(-1).data.code, "ASSISTANT_TOOL_INVALID");
   }
   assert.equal(requests.length, 4);
 });

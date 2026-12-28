@@ -1,7 +1,8 @@
 import { closeSync, openSync, unlinkSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { hashCredential, randomCredential } from "../src/identity.ts";
 import { modelGrants } from "../src/model-access.ts";
 import { defaultDeviceDailyRequests, defaultDeviceDailyTokens, pairLifetimeMs } from "../src/repository.ts";
@@ -28,6 +29,15 @@ export async function pairProduction(args, directory, execute = executeD1) {
   const expiresAt = now.getTime() + pairLifetimeMs;
   const name = values.output ?? `kurochat-pair-codes-${now.toISOString().replace(/[:.]/g, "-")}.txt`;
   const file = resolve(directory, name);
+  if (values.output) {
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const path = relative(root, file);
+    if (!isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep)) {
+      const ignored = spawnSync("git", ["check-ignore", "-q", "--", path], { cwd: root, windowsHide: true });
+      if (ignored.status !== 0) throw new Error("配对码文件可能被提交到仓库。请省略 --output 或使用仓库外的私有文件路径。");
+    }
+  }
+  if (process.platform === "win32") console.warn("Windows 会继承目录权限，请将配对码保存在私人目录中。");
   const codes = await Promise.all(labels.map(async (label) => {
     const code = randomCredential("pair");
     return { label, code, hash: await hashCredential(code) };
@@ -55,7 +65,10 @@ export async function pairProduction(args, directory, execute = executeD1) {
     registered = true;
   } finally {
     closeSync(handle);
-    if (!registered) unlinkSync(file);
+    if (!registered) {
+      try { unlinkSync(file); }
+      catch { console.warn("未能清理未确认的配对码文件，请妥善删除：" + file); }
+    }
   }
   console.log(`已生成 ${codes.length} 个生产配对码，保存于 ${file}`);
 }

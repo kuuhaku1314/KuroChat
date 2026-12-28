@@ -92,6 +92,22 @@ test("image transport failures stay scoped to the image tool, preserving explici
   }
 });
 
+test("drawing waits for quota and preserves a paid JPEG if the user stops during delivery", async () => {
+  const controller = new AbortController();
+  const events = [];
+  const turn = {
+    provider: { async generateImage() { return new Uint8Array(imageChunkBytes + 10); } },
+    request: { imageMode: "auto" }, ordered: true, signal: controller.signal,
+    emit(event) { events.push(event); if (event.event === "image") controller.abort(); },
+  };
+  const done = { imagePrompt: "黑猫", imagePlan: { before: "开始画。", after: "完成。" }, data: {} };
+  await assert.rejects(deliverImage({ ...turn, claim: async () => false }, done), { code: "DAILY_IMAGE_QUOTA" });
+  assert.deepEqual(events, []);
+  await deliverImage({ ...turn, claim: async () => true }, done);
+  assert.deepEqual(events.map(e => e.event), ["delta", "status", "image", "image", "image_ready"]);
+  assert.equal(done.data.followupIncomplete, true);
+});
+
 test("preview and final packets preserve every byte without spreading a full packet onto the stack", async ({ mock }) => {
   const bytes = Uint8Array.from({ length: imageChunkBytes * 2 + 5 }, (_, i) => i & 255);
   const events = [];

@@ -35,6 +35,7 @@ export type ProviderInput = {
   reviewingImage?: boolean;
   reserveSearchStep?(): Promise<boolean>;
   reserveSearchImageRead?(count: number): Promise<boolean>;
+  searchImageSlots?: number;
   reserveGeneratedImageRead?(): Promise<boolean>;
   messageId: string;
   inputBytes: number;
@@ -63,6 +64,7 @@ export type ChatProvider = {
   refineGoogleSearch?: RefineGoogleSearch;
   pageReader?: PageReader;
   imageGrant?: "openai" | "gemini";
+  imageReviewTokens?: number;
   generateImage?(prompt: string, signal: AbortSignal, source?: ProviderImageSource, options?: ImageOptions,
     preview?: (jpeg: Uint8Array<ArrayBuffer>) => Promise<void>): Promise<Uint8Array<ArrayBuffer>>;
   title?: {
@@ -77,6 +79,40 @@ export type ChatProvider = {
 // All counts start at zero. A missing count in any provider round makes
 // that aggregate unknown for the rest of the request.
 export const initialUsage: Readonly<Usage> = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
+
+// Read the decoded response stream too: Content-Length may be absent or may
+// refer to compressed bytes. Abort must also wake a pending reader.read().
+export async function readProviderJson<T>(response: Response, signal: AbortSignal, limit = maxProviderEventChars): Promise<T> {
+  if (!response.body || signal.aborted || Number(response.headers.get("Content-Length")) > limit) {
+    await response.body?.cancel().catch(() => undefined);
+    signal.throwIfAborted();
+    throw new Error("Missing or oversized response");
+  }
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener("abort", cancel, { once: true });
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+  const chunks: string[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit || chunks.length >= 65_536) throw new Error("Oversized response");
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    const text = chunks.join("");
+    chunks.length = 0;
+    return JSON.parse(text) as T;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
 
 export function combineUsage(total: Usage | undefined, next: Usage | undefined): Usage | undefined {
   if (!total || !next) return;
